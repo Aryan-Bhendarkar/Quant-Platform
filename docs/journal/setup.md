@@ -20,7 +20,7 @@ Measured on 2026-12-08. Windows 11, i5-12500H, 16 GB RAM, RTX 3050 Laptop GPU (4
 - Scheduled task "QuantPlatform Daily Run" is registered with 3 triggers.
 - The protect-paths hook blocked a test write to `config/_hook_probe.txt`; no file was created.
 - `run_daily.ps1` failed at its "not built yet" check under Windows PowerShell 5.1. Fixed; it now
-  logs one line and exits 0. Tested by hand, not yet through Task Scheduler.
+  logs one line and exits 0. Task Scheduler ran it at log-on after a restart (result 0).
 
 ## Toy fits
 
@@ -37,11 +37,15 @@ Measured on 2026-12-08. Windows 11, i5-12500H, 16 GB RAM, RTX 3050 Laptop GPU (4
 | Defender exclusions | Run 1 | Run 2 | Run 3 |
 | --- | --- | --- | --- |
 | Before | 7.3 s | 11.1 s | 10.9 s |
-| After | pending | | |
+| After | 13.0 s | 12.9 s | 7.1 s |
 
-## Manual steps (pending)
+No measurable difference at this project size: both sets range from about 7 to 13 s.
 
-- Idle RAM before turning off Docker autostart: pending.
-- Docker Desktop autostart turned off: pending (it was on when measured).
-- Defender exclusions for the repo, data folder and uv cache: pending (needs Administrator).
-- Idle RAM after: pending.
+## Manual steps
+
+- Done: Defender exclusions for the repo, data folder and uv cache (added by the owner; not
+  readable without Administrator rights, so not re-checked).
+- Idle RAM: 7.7 to 8 GB used, with Docker autostart still on and Docker Desktop failing to start.
+- Pending: turn off Docker Desktop autostart, then record idle RAM again.
+- Pending: Docker Desktop fails to start because `%USERPROFILE%\.docker\daemon.json` holds only
+  null bytes. The project does not use Docker.
