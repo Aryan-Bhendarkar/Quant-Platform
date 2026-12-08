@@ -45,10 +45,11 @@ No measurable difference at this project size: both sets range from about 7 to 1
 
 - Done: Defender exclusions for the repo, data folder and uv cache (added by the owner; not
   readable without Administrator rights, so not re-checked).
-- Idle RAM: 7.7 to 8 GB used, with Docker autostart still on and Docker Desktop failing to start.
+- Idle RAM before: 7.7 to 8 GB used, with Docker autostart still on and Docker Desktop failing to
+  start, so Docker was not running for this reading.
+- Idle RAM after a restart with the changes below: 7.6 GB used, both WSL distros stopped.
 - Done: Docker Desktop autostart is off (setting unchecked, sign-in entry disabled).
 - Fixed: Docker Desktop failed to start because `%USERPROFILE%\.docker\daemon.json` held only null
   bytes. It runs again. The project does not use Docker.
 - Done: the Ubuntu WSL distro was starting because it was VS Code's default terminal; the default is
   now PowerShell.
-- Pending: idle RAM after a restart with these changes.
