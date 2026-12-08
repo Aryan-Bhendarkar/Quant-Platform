@@ -1,0 +1,30 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Data, state and experiment output (anchored: src/qp/data/ is source code)
+/data/
+mlruns/
+mlartifacts/
+*.parquet
+*.duckdb
+logs/
+
+# UI
+node_modules/
+ui/.next/
+
+# Local only
+.claude/settings.local.json
+/_incoming/
+/_to_delete/
