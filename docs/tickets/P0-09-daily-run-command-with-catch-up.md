@@ -1,7 +1,7 @@
 # P0-09: Daily run command with catch-up
 
 - Phase: 0
-- Status: review
+- Status: done
 - Depends on: P0-01
 - protected: no
 - Spec: docs/architecture/system-spec.md §8; ADR 0006
