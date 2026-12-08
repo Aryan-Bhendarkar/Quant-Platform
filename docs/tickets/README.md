@@ -10,7 +10,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-02](P0-02-laptop-environment-native-windows-gpu-scheduler.md) | Laptop environment: native Windows, GPU, scheduler | P0-01 | – | done |
 | [P0-09](P0-09-daily-run-command-with-catch-up.md) | Daily run command with catch-up | P0-01 | – | done |
 | [P0-03](P0-03-indian-cost-and-tax-model.md) | Indian cost and tax model | P0-01 | yes | todo |
-| [P0-04](P0-04-daily-price-ingestion-to-parquet.md) | Daily price ingestion to Parquet | P0-02, P0-09 | – | todo |
+| [P0-04](P0-04-daily-price-ingestion-to-parquet.md) | Daily price ingestion to Parquet | P0-02, P0-09 | – | in-progress |
 | [P0-05](P0-05-corporate-actions-adjusted-prices-data-quality.md) | Corporate actions, adjusted prices, data quality | P0-04 | – | todo |
 | [P0-06](P0-06-point-in-time-index-membership.md) | Point-in-time index membership | P0-04 | – | todo |
 | [P0-07](P0-07-news-and-filings-logger-start-early.md) | News and filings logger (start early) | P0-09 | – | todo |
