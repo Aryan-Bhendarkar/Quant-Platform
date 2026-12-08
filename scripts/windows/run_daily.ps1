@@ -32,9 +32,13 @@ function Ping-Health($suffix) {
     }
 }
 
-# Until ticket P0-09 builds `qp run daily`, do nothing
+# Until ticket P0-09 builds `qp run daily`, do nothing.
+# Windows PowerShell turns redirected stderr into a terminating error under "Stop", so relax it here.
+$ErrorActionPreference = "Continue"
 & uv run --frozen qp run --help *> $null
-if ($LASTEXITCODE -ne 0) { Log "'qp run daily' is not built yet (ticket P0-09); nothing to do"; exit 0 }
+$built = $LASTEXITCODE -eq 0
+$ErrorActionPreference = "Stop"
+if (-not $built) { Log "'qp run daily' is not built yet (ticket P0-09); nothing to do"; exit 0 }
 
 Log "start"
 $p = Start-Process -FilePath "uv" -ArgumentList "run", "--frozen", "qp", "run", "daily" `

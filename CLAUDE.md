@@ -67,10 +67,10 @@ under 1 second.
 - **Don't guess APIs.** For SmartAPI, OpenAlgo, vectorbt, Polars, DuckDB, MLflow and FastAPI, check
   the installed version's docs or source before writing calls.
 
-## Stack (see ADR 0001)
+## Stack (see ADRs 0001, 0010)
 
-Python 3.12, uv, Polars, DuckDB (market data via Parquet, state in one DuckDB file), vectorbt, Numba, LightGBM
-(CPU) and XGBoost (GPU), scikit-learn, MLflow (file store), FastAPI, Pydantic v2, pytest + Hypothesis. UI: Next.js,
+Python 3.12, uv, Polars, DuckDB (market data via Parquet, state in one DuckDB file), vectorbt, Numba,
+XGBoost on the GPU for model training (with a CPU fallback), scikit-learn, MLflow (file store), FastAPI, Pydantic v2, pytest + Hypothesis. UI: Next.js,
 TypeScript, Tailwind, shadcn/ui, TradingView Lightweight Charts. Rust (PyO3) only after a profiler
 proves a hot spot and an ADR approves it.
 

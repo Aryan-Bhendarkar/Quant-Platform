@@ -37,7 +37,7 @@ Details: [system spec](docs/architecture/system-spec.md) and [decision records](
 | Protected-zone guard for risk, validation and settings files | Built, tested |
 | Costs, data, strategies, validation, risk, execution | Planned: [build plan](docs/tickets/README.md) |
 
-**Stack:** Python 3.12 and uv today; Polars, DuckDB, vectorbt, LightGBM, MLflow and FastAPI are
+**Stack:** Python 3.12 and uv today; Polars, DuckDB, vectorbt, XGBoost (GPU), MLflow and FastAPI are
 planned as their modules are built.
 
 ## Development
