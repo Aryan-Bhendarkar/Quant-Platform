@@ -32,6 +32,7 @@ uv python install 3.12
 # 3. Project dependencies, data folder and .env
 Push-Location $repo
 uv sync --all-groups
+uv run pre-commit install
 Pop-Location
 New-Item -ItemType Directory -Force -Path (Join-Path $dataDir "logs") | Out-Null
 $envFile = Join-Path $repo ".env"
