@@ -1,0 +1,24 @@
+# PROTECTED. Which strategies run, in which mode, with which capital share.
+# mode: research | paper | shadow | live | retired
+version: 1
+
+strategies:
+  index_trend_filter:
+    role: [sleeve, gate]
+    mode: research
+    capital_share: 0.40
+    params: {ma_days: 200, lookback_months: 12, risk_on_etf: NIFTYBEES, risk_off_etf: LIQUIDBEES}
+    rebalance: weekly
+
+  nifty200_momentum:
+    role: [sleeve]
+    mode: research
+    capital_share: 0.60
+    params: {lookbacks_months: [6, 12], skip_recent_months: 1, top_n: 25}
+    universe: NIFTY200
+    rebalance: monthly
+
+  regime_detector:
+    role: [gate]
+    mode: research
+    params: {ma_days: 200, vol_percentile_window_days: 756}

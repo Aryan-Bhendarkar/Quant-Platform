@@ -1,0 +1,63 @@
+# PROTECTED. Owner edits only, through a Git commit. Changes take effect 24 hours after the commit
+# (enforced by qp.risk.config.load(), which reads the commit time).
+version: 1
+
+capital:
+  max_live_capital_inr: 100000      # hard ceiling until graduation
+  initial_live_capital_inr: 25000
+
+instruments:
+  allowed_segments: [NSE_EQ]        # cash equity, delivery only
+  allowed_etfs: [NIFTYBEES, LIQUIDBEES]
+  allow_intraday: false
+  allow_short: false
+  allow_leverage: false
+  allow_derivatives: false
+
+position:
+  max_weight_per_stock: 0.10
+  min_holdings_momentum_sleeve: 15
+  max_sector_weight: 0.30
+  no_averaging_down: true
+
+portfolio:
+  target_annual_volatility: 0.15
+  max_daily_turnover_fraction: 0.25
+
+orders:
+  type: LIMIT
+  session: next_open                # decide after close, trade at next open (ADR 0006)
+  live_variety: AMO                 # placed the evening before; broker sends at the open (ADR 0007)
+  max_price_deviation_from_last_close: 0.02
+  max_orders_per_second: 2          # exchange threshold for registration is 10
+  max_order_errors_before_halt: 3
+
+data:
+  decision_uses: last_completed_session_close
+  max_pending_sessions_to_catch_up: 5   # more than this: halt and alert, don't trade on stale state
+
+disaster_stop:                      # broker-side GTT in live; simulated identically in backtest/paper (ADR 0007)
+  enabled: true
+  atr_days: 20
+  atr_multiple: 3.0
+  min_distance: 0.12
+  max_distance: 0.25
+  resync: daily                     # evening run re-creates missing/cancelled GTTs
+
+rebalance:
+  no_trade_band: true               # skip a trade if expected gain < its round-trip cost
+  tax_aware_hold_days: 30           # hold a borderline position near 12 months for LTCG
+
+drawdown_ladder:                    # measured from peak equity
+  - {drawdown: 0.10, action: alert_and_review}
+  - {drawdown: 0.15, action: halve_exposure}
+  - {drawdown: 0.20, action: kill_switch}
+
+kill_switch:
+  triggers: [drawdown_ladder, reconciliation_mismatch, order_errors, stale_data, manual]
+  on_fire: [cancel_open_orders, stop_strategies, move_to_safe_etf, alert]
+  safe_etf: LIQUIDBEES
+  restart_requires: [human, post_mortem, paper_pass]
+
+change_control:
+  effective_delay_hours: 24

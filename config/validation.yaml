@@ -1,0 +1,39 @@
+# PROTECTED. Gates every strategy must pass. See docs/architecture/system-spec.md, "Build roadmap".
+version: 1
+
+data:
+  min_history_years: 12
+  must_include_periods: ["2008-01-01/2009-03-31", "2020-02-01/2020-06-30", "2022-01-01/2022-12-31"]
+
+holdout:
+  start: "2025-01-01"               # research never loads data on or after this date
+  open_once_per_candidate: true
+
+costs:
+  slippage_per_side: 0.0015         # on top of statutory charges; conservative
+  conservative_total_per_side: 0.003
+  include_tax: true                 # STCG 20% (<=12 months), LTCG 12.5% above 1.25 lakh/yr
+
+backtest_gate:
+  walk_forward_sharpe_min: 0.6
+  deflated_sharpe_min: 0.95
+  param_perturbation: 0.20
+  perturbed_sharpe_min: 0.4
+  max_drawdown_max: 0.35
+  must_beat_benchmark_on: [risk_adjusted_return, max_drawdown]   # either one
+  benchmark: NIFTY50_TRI
+
+paper_gate:
+  min_months: 6
+  min_rebalances: 6
+  max_annual_tracking_gap: 0.02     # paper vs backtest re-run on the same dates
+  max_unreconciled_days_last_30: 0
+  kill_switch_tested: true
+  manual_overrides_allowed: 0
+
+live_gate:
+  min_months: 3
+  fill_and_cost_tolerance: 0.02
+
+research_loop:
+  max_hypotheses_per_week: 5

@@ -1,0 +1,36 @@
+# PROTECTED. Operating modes (ADR 0009). Owner edits only.
+version: 1
+
+market_hours_ist: {open: "09:15", close: "15:30"}
+
+away:
+  orders: AMO_next_open
+  protection: broker_gtt_disaster_stop
+
+present:
+  enabled: true
+  watch_interval_seconds: 60
+  symbols: [held, pending_orders]
+  may: [alert, reduce_position, cancel_pending_order]
+  may_not: [open_new_position, increase_position]
+  alert_move_threshold: 0.05          # alert on a 5% intraday move in a held stock
+  max_memory_mb: 300
+
+eco:
+  suspend_research_jobs: true
+  stop_present_watcher: true
+  defer_daily_run: true
+  daily_run_deadline_ist: "08:30"     # next trading day; after this the run proceeds at low priority
+
+pre_open_check:
+  enabled: true
+  run_at_ist: "08:30"
+  must_finish_by_ist: "08:55"         # before pre-open order entry starts at 09:00
+  wake_timer: only_on_ac_power
+  news_may: [cancel_order, reduce_order]
+  news_may_not: [add_order]
+
+daily_run:
+  priority: below_normal
+  max_threads: 4
+  timeout_minutes: 30
