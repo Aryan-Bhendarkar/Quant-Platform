@@ -53,7 +53,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 
 ### P4: ML and news layer (2028)
 
-- P4-01 Triple-barrier labels and LightGBM meta-model with purged CV
+- P4-01 Triple-barrier labels and XGBoost meta-model with purged CV
 - P4-02 Calibration, shadow mode, promotion via Approvals inbox
 - P4-03 Evaluate forward-collected news features
 - P4-04 Paper write-up and arXiv preprint

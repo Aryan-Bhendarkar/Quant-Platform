@@ -14,11 +14,11 @@ The laptop is set up once, reproducibly, and stays light for daily college and M
 
 - [x] `scripts\windows\setup.ps1` run: Git, uv, Python 3.12 and dependencies installed; `A:\qp-data` created; scheduled task registered
 - [ ] Defender exclusions added for the repo, data folder and uv cache; `check.ps1` time recorded before and after
-- [x] `nvidia-smi` works and XGBoost trains a toy model with `device='cuda'` (LightGBM runs on the CPU threads)
+- [x] `nvidia-smi` works and XGBoost trains a toy model with `device='cuda'`
 - [ ] Docker Desktop no longer starts at sign-in; idle RAM before and after recorded
 - [x] Claude Code runs natively in the repo and the protect-paths hook blocks a test edit to `config/`
 - [ ] Result written to `docs/journal/setup.md` (versions, any manual steps)
 
 ## Real-data check
 
-- [ ] A 1-million-row LightGBM toy fit runs on the GPU; time recorded in the setup note.
+- [x] A 1-million-row XGBoost toy fit runs on the GPU; time recorded in the setup note (ADR 0010).

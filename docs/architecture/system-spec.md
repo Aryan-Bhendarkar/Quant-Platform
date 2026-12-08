@@ -47,7 +47,7 @@ monitoring. Its only write paths into trading are the kill switch and human appr
 | 5 | Strategy library | `qp.strategies` | Build |
 | 6 | Research lab | `research/` | Reuse vectorbt + Jupyter |
 | 7 | Validation harness (PROTECTED) | `qp.validation` | Build |
-| 8 | Decision engine | `qp.decision.meta` | Build (LightGBM) |
+| 8 | Decision engine | `qp.decision.meta` | Build (XGBoost, GPU) |
 | 9 | Portfolio construction | `qp.decision.portfolio` | Build |
 | 10 | Risk engine (PROTECTED) | `qp.risk` | Build |
 | 11 | Execution / OMS | `qp.execution` | Reuse OpenAlgo as gateway; build OMS |
@@ -74,13 +74,13 @@ class Strategy(Protocol):
 | Results surprise drift | signal | Post-earnings drift | Phase 4, after 6 months logged |
 | News/filings sentiment (Claude) | signal | Daily structured features | Phase 4, shadow first |
 | Short-term reversal | signal | Last week's big losers bounce | Signal only |
-| ML cross-sectional ranker | signal | LightGBM on all features | Phase 4 |
+| ML cross-sectional ranker | signal | XGBoost on all features | Phase 4 |
 
 Research-only: pairs trading, option selling, order-block/SMC rules, any intraday idea.
 
 ## 5. Decision engine
 
-Signals are inputs to one meta-model (LightGBM, purged CV), never votes. Output is calibrated
+Signals are inputs to one meta-model (XGBoost, purged CV), never votes. Output is calibrated
 (isotonic; reliability curve + Brier score checked weekly). Trade only if
 `p × expected_gain − (1 − p) × expected_loss > round_trip_cost`. Size by probability: half Kelly ×
 volatility target, capped at 10% per stock. Then the risk gate. Every decision stores
