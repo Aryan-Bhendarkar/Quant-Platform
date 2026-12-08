@@ -1,5 +1,5 @@
-# Same scope as check.ps1 and `make check`: only src/ and tests/. This also keeps the auto-fixers
-# away from the protected guard hook in .claude/hooks/.
+# Same scope as check.ps1 and `make check`: src/, pipelines/ and tests/. This also keeps the
+# auto-fixers away from the protected guard hook in .claude/hooks/.
 repos:
   - repo: local
     hooks:
@@ -8,17 +8,17 @@ repos:
         entry: uv run ruff check --fix
         language: system
         types: [python]
-        files: ^(src|tests)/
+        files: ^(src|pipelines|tests)/
       - id: ruff-format
         name: ruff format
         entry: uv run ruff format
         language: system
         types: [python]
-        files: ^(src|tests)/
+        files: ^(src|pipelines|tests)/
       - id: mypy
         name: mypy
         entry: uv run mypy
         language: system
         pass_filenames: false
         types: [python]
-        files: ^src/
+        files: ^(src|pipelines)/
