@@ -3,6 +3,20 @@
 A personal, autonomous quant trading platform for NSE cash equities and ETFs: research, validation,
 paper trading and (later) live trading, built with Claude Code.
 
+[![ci](https://github.com/Aryan-Bhendarkar/Quant-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/Aryan-Bhendarkar/Quant-Platform/actions/workflows/ci.yml)
+
+## Status
+
+Early build (phase 0). Nothing trades yet, in paper or live.
+
+| Area | State |
+| --- | --- |
+| Toolchain: uv, ruff, mypy --strict, pytest, pre-commit, CI | Built |
+| Guard hook that keeps the coding agent out of risk, validation and settings files | Built, tested |
+| Costs, data, strategies, validation, risk, execution | Planned: see the [build plan](docs/tickets/README.md) |
+
+This is a personal project, not investment advice.
+
 - Full spec: `docs/architecture/system-spec.md`
 - Rules for Claude Code: `CLAUDE.md`
 - Build plan: `docs/tickets/README.md`
@@ -14,12 +28,14 @@ The system runs as **one short job a day** plus, later, a tiny mode agent. No WS
 background services. Your laptop can sleep, shut down or go to class; the job catches up.
 
 1. **Setup:** open PowerShell in `A:\Quant Platform` and run
-   `Set-ExecutionPolicy -Scope Process Bypass; .\scripts\windows\setup.ps1`. It asks before each
-   step: Git, uv + Python 3.12, dependencies, `A:\qp-data`, `.env`, the daily scheduled task.
+   `Set-ExecutionPolicy -Scope Process Bypass; .\scripts\windows\setup.ps1`. It installs Python 3.12,
+   dependencies and the pre-commit hook, creates `A:\qp-data\logs` and `.env`, and asks before
+   installing Git or uv and before registering the daily scheduled task.
 2. **Speed-up (once, Administrator PowerShell):** the Defender exclusion command the setup prints.
 3. **Docker Desktop:** turn off "Start Docker Desktop when you sign in". This project does not need it.
-4. **Git:** `git init -b main`, `git config user.name "Aryan-Bhendarkar"` and your email, push to a
-   private GitHub repo, turn on branch protection for `main` (PR + CI + code-owner review).
+4. **Git:** set `git config user.name` and `user.email`, and turn on branch protection for `main`
+   (PR + CI + code-owner review). This repo is **public**: never commit secrets, market data, or
+   reports that show positions or P&L.
 5. **Secrets:** fill in `.env` yourself in an editor. Never paste keys into Claude.
 6. **Missed-run alert (free):** a healthchecks.io check (weekdays, 26-hour grace) connected to
    Telegram or email; paste its ping URL into `.env` as `HEALTHCHECK_URL`.
