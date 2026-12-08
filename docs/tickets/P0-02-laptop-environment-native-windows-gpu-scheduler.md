@@ -1,7 +1,7 @@
 # P0-02: Laptop environment: native Windows, GPU, scheduler
 
 - Phase: 0
-- Status: review
+- Status: done
 - Depends on: P0-01
 - protected: no
 - Spec: docs/architecture/system-spec.md §14, ADRs 0006 and 0008
