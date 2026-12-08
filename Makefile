@@ -6,8 +6,8 @@ setup:
 	uv run pre-commit install
 
 lint:
-	uv run ruff check src tests
-	uv run ruff format --check src tests
+	uv run ruff check src pipelines tests
+	uv run ruff format --check src pipelines tests
 
 type:
 	uv run mypy

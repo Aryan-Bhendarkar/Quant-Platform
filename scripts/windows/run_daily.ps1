@@ -32,21 +32,15 @@ function Ping-Health($suffix) {
     }
 }
 
-# Until ticket P0-09 builds `qp run daily`, do nothing.
-# Windows PowerShell turns redirected stderr into a terminating error under "Stop", so relax it here.
-$ErrorActionPreference = "Continue"
-& uv run --frozen qp run --help *> $null
-$built = $LASTEXITCODE -eq 0
-$ErrorActionPreference = "Stop"
-if (-not $built) { Log "'qp run daily' is not built yet (ticket P0-09); nothing to do"; exit 0 }
+# Set on this process first, so uv and Python inherit it
+try { (Get-Process -Id $PID).PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch { }
 
 Log "start"
 $p = Start-Process -FilePath "uv" -ArgumentList "run", "--frozen", "qp", "run", "daily" `
     -NoNewWindow -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
 $null = $p.Handle   # makes ExitCode available after exit
-try { $p.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch { }
 if (-not $p.WaitForExit(30 * 60 * 1000)) {
-    Stop-Process -Id $p.Id -Force
+    & taskkill.exe /PID $p.Id /T /F | Out-Null   # the whole tree: uv and the Python it started
     Log "timeout after 30 minutes"
     Ping-Health "/fail"
     exit 1
@@ -54,5 +48,7 @@ if (-not $p.WaitForExit(30 * 60 * 1000)) {
 Get-Content "$log.out", "$log.err" -ErrorAction SilentlyContinue | Add-Content -Path $log
 Remove-Item "$log.out", "$log.err" -ErrorAction SilentlyContinue
 Log ("end status=" + $p.ExitCode)
+# Exit codes from qp: 0 done, 1 failed, 2 halted, 3 deferred (Eco), 4 another run holds the lock
+if ($p.ExitCode -eq 3 -or $p.ExitCode -eq 4) { exit 0 }   # nothing ran: no success or failure ping
 if ($p.ExitCode -eq 0) { Ping-Health "" } else { Ping-Health "/fail" }
 exit $p.ExitCode

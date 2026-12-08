@@ -1,0 +1,28 @@
+# NSE capital market (cash equity) trading holidays, copied from the exchange's circulars.
+# Add each new year when NSE publishes it, and any mid-year amendment. Never add a date without a
+# circular. Weekend holidays are not listed: weekends are closed unless in special_sessions.
+
+[2026]
+source = "NSE/CMTR/71775 (2025-12-12), NSE/CMTR/72260 (2026-01-12), NSE/CMTR/72349 (2026-01-16)"
+holidays = [
+    2026-01-15, # Maharashtra municipal elections (CMTR/72260)
+    2026-01-26, # Republic Day
+    2026-03-03, # Holi
+    2026-03-26, # Shri Ram Navami
+    2026-03-31, # Shri Mahavir Jayanti
+    2026-04-03, # Good Friday
+    2026-04-14, # Dr. Baba Saheb Ambedkar Jayanti
+    2026-05-01, # Maharashtra Day
+    2026-05-28, # Bakri Id
+    2026-06-26, # Muharram
+    2026-09-14, # Ganesh Chaturthi
+    2026-10-02, # Mahatma Gandhi Jayanti
+    2026-10-20, # Dussehra
+    2026-11-10, # Diwali-Balipratipada
+    2026-11-24, # Guru Nanak Jayanti
+    2026-12-25, # Christmas
+]
+special_sessions = [
+    2026-02-01, # Sunday, Union Budget live session (CMTR/72349)
+    2026-11-08, # Sunday, Muhurat trading (CMTR/71775)
+]
