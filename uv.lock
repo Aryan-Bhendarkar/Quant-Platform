@@ -2429,6 +2429,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },
+    { name = "filelock" },
     { name = "numpy" },
     { name = "polars" },
     { name = "pyarrow" },
@@ -2466,6 +2467,7 @@ research = [
 [package.metadata]
 requires-dist = [
     { name = "duckdb", specifier = ">=1.0" },
+    { name = "filelock", specifier = ">=3.13" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "polars", specifier = ">=1.0" },
     { name = "pyarrow", specifier = ">=15" },
