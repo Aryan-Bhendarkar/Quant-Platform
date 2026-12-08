@@ -89,3 +89,17 @@ def test_sessions_after(calendar: NseCalendar) -> None:
 
 def test_next_session(calendar: NseCalendar) -> None:
     assert calendar.next_session(date(2030, 1, 2)) == date(2030, 1, 4)
+
+
+def test_published_2026_calendar() -> None:
+    """The committed file against circulars NSE/CMTR/71775, 72260 and 72349."""
+    real = NseCalendar.load()
+    holidays = real.holidays[2026]
+    assert len(holidays) == 16  # 15 in the annual list plus one amendment
+    assert all(day.weekday() < 5 for day in holidays)
+    assert not real.is_session(date(2026, 1, 15))
+    assert not real.is_session(date(2026, 12, 25))
+    assert real.is_session(date(2026, 2, 1))  # Budget Sunday
+    assert real.is_session(date(2026, 11, 8))  # Muhurat Sunday
+    # 261 weekdays - 16 holidays + 2 weekend sessions
+    assert len(real.sessions_between(date(2026, 1, 1), date(2026, 12, 31))) + 1 == 247
