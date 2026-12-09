@@ -32,7 +32,7 @@ from qp.data.bhavcopy import SCHEMA as BHAVCOPY_SCHEMA
 from qp.data.calendar import CLOSE_KNOWN_AT, IST
 from qp.data.store import read_prices
 
-ROOT = "https://apiconnect.angelone.in"
+HOSTS = ("apiconnect.angelone.in", "apiconnect-v2.angelone.in")  # the two documented API hosts
 LOGIN = "/rest/auth/angelbroking/user/v1/loginByPassword"
 LOGOUT = "/rest/secure/angelbroking/user/v1/logout"
 CANDLES = "/rest/secure/angelbroking/historical/v1/getCandleData"
@@ -137,6 +137,14 @@ def _server_detail(body: bytes) -> str:
     return " ".join(text.split())[:MAX_ERROR_TEXT]
 
 
+def _root() -> str:
+    """The API host: the first documented one, or `SMARTAPI_HOST` if it names the other."""
+    host = os.environ.get("SMARTAPI_HOST", HOSTS[0]).strip()
+    if host not in HOSTS:
+        raise SmartApiError(f"SMARTAPI_HOST must be one of {', '.join(HOSTS)}")
+    return f"https://{host}"
+
+
 def _local_ip() -> str:
     try:
         return socket.gethostbyname(socket.gethostname())
@@ -209,7 +217,7 @@ class SmartApiClient:
 
     def _call(self, path: str, body: dict[str, Any]) -> Any:
         try:
-            reply = self._transport(ROOT + path, self._headers(), body)
+            reply = self._transport(_root() + path, self._headers(), body)
         except HttpStatusError as error:
             detail = self._mask(_server_detail(error.body))
             raise SmartApiError(

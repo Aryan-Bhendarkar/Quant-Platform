@@ -199,6 +199,21 @@ def test_rate_limit_retries_give_up_with_the_last_error() -> None:
         api.daily_candles("2885", DAY, DAY)
 
 
+def test_the_documented_second_host_can_be_chosen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SMARTAPI_HOST", "apiconnect-v2.angelone.in")
+    transport = FakeTransport({"loginByPassword": LOGIN_OK})
+    client(transport).login()
+    assert transport.calls[0][0].startswith("https://apiconnect-v2.angelone.in/")
+
+
+def test_credentials_are_never_sent_to_another_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SMARTAPI_HOST", "evil.example.com")
+    transport = FakeTransport({"loginByPassword": LOGIN_OK})
+    with pytest.raises(SmartApiError, match="SMARTAPI_HOST"):
+        client(transport).login()
+    assert transport.calls == []
+
+
 def test_requests_identify_the_client() -> None:
     transport = FakeTransport({"loginByPassword": LOGIN_OK})
     client(transport).login()
