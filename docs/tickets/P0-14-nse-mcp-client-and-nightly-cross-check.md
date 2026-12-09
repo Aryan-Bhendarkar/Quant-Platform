@@ -25,8 +25,18 @@ A small, polite client for NSE's official MCP servers, used for verification, in
 ## Notes (2026-12-09)
 
 - NSE's server lags a day (on 2026-12-09 it held data up to 2026-12-08), so the check covers the
-  previous session. A bulk quote for another day leaves symbols "unverified", not failed.
-- If the server is unreachable, the check is recorded as `skipped` and the run continues: it is
-  a check, not a data source.
-- Bulk quotes carry no series (asking for `HDFC` returned a 2023 row), so a mismatch is re-checked
-  on `EQ` history before it counts.
+  previous session, after its decisions were made: it does not gate orders.
+- Scope: the daily symbols and allowed ETFs. Bulk quotes (50 per call) screen them; every symbol
+  not confirmed that way (no quote, another day, an error, a difference) is checked on `EQ`
+  history for the session, at most 30 per run. Bulk quotes carry no series (asking for `HDFC`
+  returned a 2023 row).
+- Statuses in `checks/nse_mcp/<session>.json`: `ok`; `suspect` (a close confirmed different:
+  the step fails, and the status stays `suspect` until a later check passes, e.g. after the
+  session's bhavcopy is imported); `incomplete` (nothing confirmed, or over 10% unverified);
+  `skipped` (server unreachable or no stored closes). Three sessions in a row without `ok` fail
+  the run. A volume-only difference is a warning.
+- Only validated answers about past dates are cached; cache writes are atomic and an unreadable
+  cache file is ignored. History keeps series `EQ` only: every ETF checked so far trades as `EQ`.
+- Quant review (2026-12-09): the first version failed open (a wrong close could be reported
+  `ok` the next day, unverified symbols counted as fine, symbols missing from a reply vanished);
+  fixed, with leakage-marked tests.

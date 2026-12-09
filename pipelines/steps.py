@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
+import polars as pl
 import yaml
 
 from qp.data.broker_jobs import CandleSource, daily_symbols, fetch_broker_sessions
@@ -21,6 +22,8 @@ from qp.data.nse_mcp import (
     NseMcp,
     NseMcpError,
     check_closes,
+    read_status,
+    recent_statuses,
     stored_closes,
     write_report,
 )
@@ -37,6 +40,7 @@ from qp.data.update import MissingDataError, update_day
 
 log = logging.getLogger("qp.daily")
 MIN_FREE_BYTES = 1_000_000_000
+MAX_UNCHECKED_SESSIONS = 3  # NSE check not passing this many sessions in a row fails the run
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 
 # Opens a candle source (used as a context manager) and returns it with the symbol-to-token map.
@@ -69,6 +73,63 @@ def smartapi_broker(data_dir: Path) -> BrokerFactory:
         return SmartApiClient(credentials), tokens
 
     return open_source
+
+
+def nse_check_step(
+    data_dir: Path,
+    nse: Callable[[], NseMcp] | None,
+    previous_session: Callable[[date], date] | None,
+    etfs: Sequence[str] | None,
+) -> Callable[[date], None]:
+    clients: list[NseMcp] = []  # one client per run, so the rate limit holds across sessions
+
+    def nse_check(session: date) -> None:
+        """Compare the previous session's stored closes with NSE's MCP server (it lags a day).
+
+        Scope: the daily symbols and allowed ETFs. A confirmed close mismatch fails the step and
+        stays `suspect` until a later check passes (e.g. after importing that day's bhavcopy).
+        `skipped` or `incomplete` do not fail the run, unless the check has not passed for
+        `MAX_UNCHECKED_SESSIONS` sessions in a row."""
+        if nse is None or previous_session is None:
+            return
+        target = previous_session(session)
+        folder = data_dir / "checks" / "nse_mcp"
+        stored = stored_closes(read_prices(data_dir), read_broker_prices(data_dir), target)
+        etf_list = list(etfs) if etfs is not None else allowed_etfs()
+        try:
+            scope = set(daily_symbols(data_dir, etf_list, on_or_before=target))
+        except MissingDataError:
+            scope = set(stored["symbol"])
+        stored = stored.filter(pl.col("symbol").is_in(sorted(scope)))
+        report, detail = CheckReport(target), ""
+        if stored.is_empty():
+            status, detail = "skipped", "no stored closes"
+        else:
+            try:
+                if not clients:
+                    clients.append(nse())
+                report = check_closes(clients[0], stored, target)
+                status = report.status
+            except NseMcpError as error:  # a check, not a data source
+                status, detail = "skipped", str(error)
+        if status != "ok" and read_status(folder, target) == "suspect":
+            raise RuntimeError(f"{target}: still suspect (see checks/nse_mcp/{target}.json)")
+        write_report(folder, report, status, detail)
+        if status == "suspect":
+            raise RuntimeError(
+                f"{target}: stored closes differ from NSE for {len(report.mismatches)} symbols "
+                f"(stored, NSE): {report.mismatches}"
+            )
+        if status != "ok":
+            log.warning("NSE MCP check %s for %s: %s", status, target, detail)
+            earlier = recent_statuses(folder, target, MAX_UNCHECKED_SESSIONS - 1)
+            if len(earlier) == MAX_UNCHECKED_SESSIONS - 1 and "ok" not in earlier:
+                raise RuntimeError(
+                    f"the NSE MCP check has not passed for {MAX_UNCHECKED_SESSIONS} sessions "
+                    f"up to {target} ({status}: {detail})"
+                )
+
+    return nse_check
 
 
 def default_steps(
@@ -115,35 +176,15 @@ def default_steps(
                 f"after {FINAL_AFTER:%H:%M} IST"
             )
 
-    def nse_check(session: date) -> None:
-        """Compare the previous session's stored closes with NSE's MCP server (it lags a day)."""
-        if nse is None or previous_session is None:
-            return
-        target = previous_session(session)
-        folder = data_dir / "checks" / "nse_mcp"
-        stored = stored_closes(read_prices(data_dir), read_broker_prices(data_dir), target)
-        if stored.is_empty():
-            write_report(folder, CheckReport(target), "skipped", "no stored closes")
-            return
-        try:
-            report = check_closes(nse(), stored, target)
-        except NseMcpError as error:  # a check, not a data source: do not block the run
-            log.warning("NSE MCP check skipped for %s: %s", target, error)
-            write_report(folder, CheckReport(target), "skipped", str(error))
-            return
-        if report.mismatches:
-            write_report(folder, report, "suspect")
-            raise RuntimeError(
-                f"{target}: stored closes differ from NSE for {len(report.mismatches)} symbols "
-                f"(stored, NSE): {report.mismatches}"
-            )
-        write_report(folder, report, "ok")
-
     checking = nse is not None and previous_session is not None
     return [
         Step("health_check", health_check),
         Step("market_data", market_data, needs=("health_check",)),
-        Step("nse_check", nse_check if checking else None, needs=("market_data",)),
+        Step(
+            "nse_check",
+            nse_check_step(data_dir, nse, previous_session, etfs) if checking else None,
+            needs=("market_data",),
+        ),
         Step("quality_checks", None, needs=("market_data",)),
         Step("features", None, needs=("quality_checks",)),
         Step("news", None, needs=("health_check",)),

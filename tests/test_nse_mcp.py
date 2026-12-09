@@ -210,18 +210,71 @@ def test_a_confirmed_mismatch_is_reported() -> None:
     assert report.mismatches == {"AAA": (110.0, 102.4)}
 
 
-def test_quotes_for_another_day_or_unknown_symbols_are_unverified() -> None:
-    api = client(Transport({"get_bulk_quote": recorded("bulk_quote")}))
-    frame = pl.DataFrame({"symbol": ["OLD", "NONE"], "close": [50.0, 1.0], "volume": [100, 1]})
+NO_HISTORY = envelope({"symbol": "X", "data": []})
+
+
+@pytest.mark.leakage
+def test_quotes_for_another_day_missing_or_unknown_are_rechecked_then_unverified() -> None:
+    bulk = recorded("bulk_quote")  # AAA ok, OLD for another day, NONE "not found"
+    api = client(Transport({"get_bulk_quote": bulk, "get_stock_history": NO_HISTORY}))
+    frame = pl.DataFrame(
+        {
+            "symbol": ["AAA", "GONE", "NONE", "OLD"],
+            "close": [102.4, 1.0, 1.0, 50.0],
+            "volume": [1500, 1, 1, 100],
+        }
+    )
     report = check_closes(api, frame, SESSION)
-    assert report.checked == 0
-    assert sorted(report.unverified) == ["NONE", "OLD"]
+    assert report.checked == 1
+    assert sorted(report.unverified) == ["GONE", "NONE", "OLD"]  # GONE: absent from the reply
+    assert report.status == "incomplete"
+
+
+@pytest.mark.leakage
+def test_nothing_checked_is_never_ok() -> None:
+    api = client(
+        Transport({"get_bulk_quote": envelope({"quotes": []}), "get_stock_history": NO_HISTORY})
+    )
+    report = check_closes(api, stored(), SESSION)
+    assert (report.checked, report.status) == (0, "incomplete")
+
+
+def test_volume_only_differences_are_warnings() -> None:
+    api = client(
+        Transport(
+            {
+                "get_bulk_quote": recorded("bulk_quote"),
+                "get_stock_history": recorded("stock_history"),
+            }
+        )
+    )
+    report = check_closes(api, stored(volume=1400), SESSION)
+    assert (report.status, report.volume_only, report.mismatches) == ("ok", ["AAA"], {})
+
+
+def test_malformed_replies_are_check_errors() -> None:
+    weird = {"jsonrpc": "2.0", "id": 1, "result": {"content": "oops"}}
+    with pytest.raises(NseMcpError):
+        client(Transport({"get_market_mood": weird})).market_mood(SESSION)
+
+
+def test_error_answers_are_not_cached_and_corrupt_cache_is_ignored(tmp_path: Path) -> None:
+    failed = Transport({"get_corporate_actions": envelope({"error": "NSE lookup failed"})})
+    with pytest.raises(NseMcpError):
+        client(failed, tmp_path).corporate_actions("AAA", date(2029, 1, 1), SESSION)
+    assert list(tmp_path.glob("*.json")) == []
+    ok = Transport({"get_stock_history": recorded("stock_history")})
+    client(ok, tmp_path).stock_history("AAA", end=SESSION, months=1)
+    (cached,) = tmp_path.glob("*.json")
+    cached.write_text("{broken", encoding="utf-8")
+    assert client(ok, tmp_path).stock_history("AAA", end=SESSION, months=1).height == 2
 
 
 def nse_step(data: Path, transport: Any) -> Any:
     steps = default_steps(
         data,
         nse=lambda: client(transport, data / "cache"),
+        etfs=[],
         previous_session=lambda day: SESSION,
         now=lambda: datetime(2030, 1, 6, 19, 30, tzinfo=IST),
     )
@@ -266,3 +319,29 @@ def test_nightly_step_skips_when_nse_is_unreachable(tmp_path: Path) -> None:
     nse_step(tmp_path, Transport({"get_bulk_quote": OSError("down")}))(TODAY)
     report = json.loads((tmp_path / "checks" / "nse_mcp" / "2030-01-03.json").read_text())
     assert report["status"] == "skipped"
+
+
+@pytest.mark.leakage
+def test_a_suspect_session_stays_suspect_until_a_check_passes(tmp_path: Path) -> None:
+    seed(tmp_path, "110.00")
+    confirm = Transport(
+        {"get_bulk_quote": recorded("bulk_quote"), "get_stock_history": recorded("stock_history")}
+    )
+    with pytest.raises(RuntimeError):
+        nse_step(tmp_path, confirm)(TODAY)
+    later = Transport({"get_bulk_quote": envelope({"quotes": []}), "get_stock_history": NO_HISTORY})
+    with pytest.raises(RuntimeError, match="still suspect"):
+        nse_step(tmp_path, later)(TODAY)  # next day: nothing confirmable, must not turn "ok"
+    report = json.loads((tmp_path / "checks" / "nse_mcp" / "2030-01-03.json").read_text())
+    assert report["status"] == "suspect"
+
+
+@pytest.mark.leakage
+def test_three_sessions_without_a_passing_check_fail_the_run(tmp_path: Path) -> None:
+    folder = tmp_path / "checks" / "nse_mcp"
+    folder.mkdir(parents=True)
+    for day in ("2030-01-01", "2030-01-02"):
+        (folder / f"{day}.json").write_text(json.dumps({"status": "skipped"}), encoding="utf-8")
+    seed(tmp_path, "102.40")
+    with pytest.raises(RuntimeError, match="3 sessions"):
+        nse_step(tmp_path, Transport({"get_bulk_quote": OSError("down")}))(TODAY)

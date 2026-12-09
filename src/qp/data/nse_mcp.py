@@ -7,8 +7,10 @@ so history is filtered to `EQ` and a bulk-quote mismatch is re-checked on `EQ` h
 """
 
 import hashlib
+import http.client
 import json
 import logging
+import os
 import time
 import urllib.error
 import urllib.request
@@ -41,6 +43,8 @@ TIMEOUT_SECONDS = 30
 MAX_HISTORY_MONTHS = 3
 MAX_INDEX_MONTHS = 12
 MAX_BULK = 50
+MAX_RECHECKS = 30  # EQ-history re-checks per run (1.1 s each)
+MAX_UNVERIFIED_SHARE = 0.1  # above this, the check is incomplete
 CLOSE_TOLERANCE = 0.01  # rupees
 VOLUME_TOLERANCE = 1  # shares
 USER_AGENT = "qp/0.1 (personal research)"
@@ -86,21 +90,35 @@ class NseMcp:
         self._last_call: float | None = None
         self._next_id = 0
 
-    def call(self, tool: str, arguments: dict[str, Any], *, cache_until: date | None = None) -> Any:
+    def call(
+        self,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        cache_until: date | None = None,
+        valid: Callable[[Any], bool] = lambda payload: True,
+    ) -> Any:
         """Call a read tool and return its parsed JSON payload. `cache_until` is the latest date
-        the answer covers; it is cached only if that date is before today."""
+        the answer covers; the answer is cached only if that date is before today and `valid`
+        accepts it (errors and not-yet-loaded days are never cached)."""
         if tool not in TOOLS:
             raise NseMcpError(f"tool {tool!r} is not allowed")
-        cacheable = self._cache_dir is not None and cache_until is not None
-        cacheable = cacheable and cache_until is not None and cache_until < self._today()
+        cacheable = (
+            self._cache_dir is not None and cache_until is not None and cache_until < self._today()
+        )
         key = hashlib.sha256(json.dumps([tool, arguments], sort_keys=True).encode()).hexdigest()
         cached = self._cache_dir / f"{key}.json" if self._cache_dir is not None else None
         if cacheable and cached is not None and cached.exists():
-            return json.loads(cached.read_text(encoding="utf-8"))
+            try:
+                return json.loads(cached.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                log.warning("ignoring unreadable cache file %s", cached.name)
         payload = self._request(tool, arguments)
-        if cacheable and cached is not None:
+        if cacheable and cached is not None and valid(payload):
             cached.parent.mkdir(parents=True, exist_ok=True)
-            cached.write_text(json.dumps(payload), encoding="utf-8")
+            temporary = cached.with_suffix(".tmp")
+            temporary.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(temporary, cached)
         return payload
 
     def _request(self, tool: str, arguments: dict[str, Any]) -> Any:
@@ -123,7 +141,7 @@ class NseMcp:
                 break
             except urllib.error.HTTPError as error:
                 problem = f"HTTP {error.code}"
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, http.client.HTTPException) as error:
                 problem = type(error).__name__
             if wait is None:
                 raise NseMcpError(f"{tool}: NSE MCP unreachable ({problem})")
@@ -137,32 +155,23 @@ class NseMcp:
         if not 1 <= months <= MAX_HISTORY_MONTHS:
             raise NseMcpError(f"stock history is limited to {MAX_HISTORY_MONTHS} months per call")
         args = {"symbol": symbol, "months": months, "endDate": end.isoformat()}
-        payload = self.call("get_stock_history", args, cache_until=end)
-        rows = [r for r in payload.get("data", []) if r.get("series") in series]
-        frame = pl.DataFrame(
-            {
-                "date": [date.fromisoformat(r["date"]) for r in rows],
-                "symbol": [str(r["symbol"]) for r in rows],
-                "series": [str(r["series"]) for r in rows],
-                "open": [float(r["open"]) for r in rows],
-                "high": [float(r["high"]) for r in rows],
-                "low": [float(r["low"]) for r in rows],
-                "close": [float(r["close"]) for r in rows],
-                "prev_close": [float(r["prevClose"]) for r in rows],
-                "volume": [int(r["volume"]) for r in rows],
-            },
-            schema={
-                "date": pl.Date(),
-                "symbol": pl.String(),
-                "series": pl.String(),
-                "open": pl.Float64(),
-                "high": pl.Float64(),
-                "low": pl.Float64(),
-                "close": pl.Float64(),
-                "prev_close": pl.Float64(),
-                "volume": pl.Int64(),
-            },
+        payload = self.call(
+            "get_stock_history",
+            args,
+            cache_until=end,
+            valid=lambda p: (
+                isinstance(p, dict)
+                and not p.get("error")
+                and any(r.get("date") == end.isoformat() for r in p.get("data", []))
+            ),
         )
+        if not isinstance(payload, dict) or payload.get("error"):
+            raise NseMcpError(f"stock history for {symbol}: {_problem(payload)}")
+        try:
+            rows = [r for r in payload.get("data", []) if r.get("series") in series]
+            frame = _history_frame(rows)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise NseMcpError(f"stock history for {symbol}: malformed ({error})") from None
         return frame.sort("date")
 
     def bulk_quote(self, symbols: Sequence[str]) -> list[dict[str, Any]]:
@@ -174,7 +183,12 @@ class NseMcp:
 
     def corporate_actions(self, symbol: str, start: date, end: date) -> list[dict[str, Any]]:
         args = {"symbol": symbol, "fromDate": start.isoformat(), "toDate": end.isoformat()}
-        payload = self.call("get_corporate_actions", args, cache_until=end)
+        payload = self.call(
+            "get_corporate_actions",
+            args,
+            cache_until=end,
+            valid=lambda p: isinstance(p, dict) and not p.get("error"),
+        )
         if not isinstance(payload, dict) or payload.get("error"):
             problem = payload.get("error") if isinstance(payload, dict) else "unexpected reply"
             raise NseMcpError(f"corporate actions for {symbol}: {problem}")
@@ -200,6 +214,38 @@ class NseMcp:
         return self.call("get_market_mood", {"date": on.isoformat()}, cache_until=on)
 
 
+def _history_frame(rows: list[dict[str, Any]]) -> pl.DataFrame:
+    frame = pl.DataFrame(
+        {
+            "date": [date.fromisoformat(r["date"]) for r in rows],
+            "symbol": [str(r["symbol"]) for r in rows],
+            "series": [str(r["series"]) for r in rows],
+            "open": [float(r["open"]) for r in rows],
+            "high": [float(r["high"]) for r in rows],
+            "low": [float(r["low"]) for r in rows],
+            "close": [float(r["close"]) for r in rows],
+            "prev_close": [float(r["prevClose"]) for r in rows],
+            "volume": [int(r["volume"]) for r in rows],
+        },
+        schema={
+            "date": pl.Date(),
+            "symbol": pl.String(),
+            "series": pl.String(),
+            "open": pl.Float64(),
+            "high": pl.Float64(),
+            "low": pl.Float64(),
+            "close": pl.Float64(),
+            "prev_close": pl.Float64(),
+            "volume": pl.Int64(),
+        },
+    )
+    return frame
+
+
+def _problem(payload: Any) -> str:
+    return str(payload.get("error")) if isinstance(payload, dict) else "unexpected reply"
+
+
 def _payload(tool: str, reply: Any) -> Any:
     if not isinstance(reply, dict):
         raise NseMcpError(f"{tool}: reply is not JSON-RPC")
@@ -207,58 +253,93 @@ def _payload(tool: str, reply: Any) -> Any:
         error = reply["error"]
         message = error.get("message", error) if isinstance(error, dict) else error
         raise NseMcpError(f"{tool}: {message}")
-    result = reply.get("result", {})
-    texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
-    text = "".join(texts)
+    result = reply.get("result")
+    content = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(result, dict) or not isinstance(content, list):
+        raise NseMcpError(f"{tool}: reply has no content")
+    text = "".join(
+        str(c.get("text", "")) for c in content if isinstance(c, dict) and c.get("type") == "text"
+    )
     if result.get("isError"):
         raise NseMcpError(f"{tool}: {text[:200]}")
     try:
         return json.loads(text)
-    except ValueError as error:
-        raise NseMcpError(f"{tool}: answer is not JSON ({text[:80]!r})") from error
+    except ValueError:
+        raise NseMcpError(f"{tool}: answer is not JSON ({text[:80]!r})") from None
 
 
 @dataclass
 class CheckReport:
     session: date
     checked: int = 0
-    mismatches: dict[str, tuple[float, float]] = field(default_factory=dict)  # stored, NSE
+    mismatches: dict[str, tuple[float, float]] = field(default_factory=dict)  # stored, NSE close
+    volume_only: list[str] = field(default_factory=list)  # close equal, volume differs: warning
     unverified: list[str] = field(default_factory=list)
 
+    @property
+    def status(self) -> str:
+        """`suspect`: a close confirmed different; `incomplete`: too few symbols confirmed."""
+        if self.mismatches:
+            return "suspect"
+        total = self.checked + len(self.unverified)
+        if self.checked == 0 or len(self.unverified) > MAX_UNVERIFIED_SHARE * total:
+            return "incomplete"
+        return "ok"
 
-def _differs(close: float, volume: int, other_close: float, other_volume: int) -> bool:
-    return (
-        abs(close - other_close) > CLOSE_TOLERANCE or abs(volume - other_volume) > VOLUME_TOLERANCE
-    )
+
+def _number(value: Any) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
 
 def check_closes(api: NseMcp, stored: pl.DataFrame, session: date) -> CheckReport:
     """Compare stored closes and volumes for `session` (columns symbol, close, volume) with NSE.
 
-    Bulk quotes screen all symbols in calls of 50; a quote for another day or an unknown symbol
-    leaves the symbol unverified. A mismatch is re-checked on `EQ` history before it counts,
-    because bulk quotes do not say which series they are."""
+    Bulk quotes (50 per call) confirm symbols whose quote is for `session` and equal. Every other
+    symbol (no quote, another day, an error, a difference) is checked on `EQ` history for
+    `session`, at most `MAX_RECHECKS` per run; bulk quotes do not say which series they are.
+    Nothing that was not confirmed counts as checked."""
+    if not stored["symbol"].is_unique().all():
+        raise NseMcpError(f"{session}: stored closes hold a symbol twice")
     report = CheckReport(session)
     rows = {r["symbol"]: r for r in stored.iter_rows(named=True)}
     symbols = sorted(rows)
+    recheck: list[str] = []
     for start in range(0, len(symbols), MAX_BULK):
-        for quote in api.bulk_quote(symbols[start : start + MAX_BULK]):
-            symbol = str(quote.get("symbol", ""))
-            mine = rows.get(symbol)
-            if mine is None:
+        batch = symbols[start : start + MAX_BULK]
+        quotes = {str(q.get("symbol", "")): q for q in api.bulk_quote(batch) if isinstance(q, dict)}
+        for symbol in batch:
+            quote, mine = quotes.get(symbol), rows[symbol]
+            close = _number(quote.get("close")) if quote else None
+            volume = _number(quote.get("volume")) if quote else None
+            same_day = quote is not None and quote.get("date") == session.isoformat()
+            equal = (
+                same_day
+                and close is not None
+                and volume is not None
+                and abs(mine["close"] - close) <= CLOSE_TOLERANCE
+                and abs(mine["volume"] - volume) <= VOLUME_TOLERANCE
+            )
+            if equal:
+                report.checked += 1
                 continue
-            if quote.get("error") or quote.get("date") != session.isoformat():
-                report.unverified.append(symbol)
-                continue
-            report.checked += 1
-            if not _differs(mine["close"], mine["volume"], quote["close"], quote["volume"]):
-                continue
+            recheck.append(symbol)
+    for symbol in recheck[:MAX_RECHECKS]:
+        mine = rows[symbol]
+        try:
             eq = api.stock_history(symbol, end=session, months=1).filter(pl.col("date") == session)
-            if eq.is_empty():
-                report.unverified.append(symbol)
-                report.checked -= 1
-            elif _differs(mine["close"], mine["volume"], eq["close"][0], eq["volume"][0]):
-                report.mismatches[symbol] = (mine["close"], eq["close"][0])
+        except NseMcpError as error:
+            log.warning("%s %s: EQ history unavailable (%s)", symbol, session, error)
+            report.unverified.append(symbol)
+            continue
+        if eq.is_empty():
+            report.unverified.append(symbol)
+        elif abs(mine["close"] - eq["close"][0]) > CLOSE_TOLERANCE:
+            report.mismatches[symbol] = (mine["close"], eq["close"][0])
+        else:
+            report.checked += 1
+            if abs(mine["volume"] - eq["volume"][0]) > VOLUME_TOLERANCE:
+                report.volume_only.append(symbol)
+    report.unverified.extend(recheck[MAX_RECHECKS:])
     return report
 
 
@@ -271,6 +352,22 @@ def stored_closes(prices: pl.DataFrame, broker: pl.DataFrame, session: date) -> 
     return pl.concat([bhav, extra])
 
 
+def read_status(folder: Path, session: date) -> str | None:
+    target = folder / f"{session.isoformat()}.json"
+    try:
+        return str(json.loads(target.read_text(encoding="utf-8")).get("status"))
+    except (OSError, ValueError):
+        return None
+
+
+def recent_statuses(folder: Path, before: date, count: int) -> list[str]:
+    """Statuses of the latest `count` reports for sessions before `before`, newest first."""
+    names = sorted(
+        (p.stem for p in folder.glob("*.json") if p.stem < before.isoformat()), reverse=True
+    )
+    return [read_status(folder, date.fromisoformat(n)) or "unreadable" for n in names[:count]]
+
+
 def write_report(folder: Path, report: CheckReport, status: str, detail: str = "") -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / f"{report.session.isoformat()}.json"
@@ -280,8 +377,12 @@ def write_report(folder: Path, report: CheckReport, status: str, detail: str = "
         "detail": detail,
         "checked": report.checked,
         "mismatches": {k: list(v) for k, v in report.mismatches.items()},
+        "volume_only": sorted(report.volume_only),
         "unverified": sorted(report.unverified),
         "source": "nse_mcp",
+        "note": "checked a session after its decisions were made; orders were not gated by it",
     }
-    target.write_text(json.dumps(content, indent=1), encoding="utf-8")
+    temporary = target.with_suffix(".tmp")
+    temporary.write_text(json.dumps(content, indent=1), encoding="utf-8")
+    os.replace(temporary, target)
     return target
