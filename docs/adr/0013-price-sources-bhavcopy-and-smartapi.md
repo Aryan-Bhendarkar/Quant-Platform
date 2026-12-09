@@ -30,14 +30,29 @@ sends a hard-coded public IP. That conflicts with CLAUDE.md rule 7.
 - **Secrets** come from the environment: `SMARTAPI_API_KEY`, `SMARTAPI_CLIENT_CODE`,
   `SMARTAPI_PIN`, `SMARTAPI_TOTP_SECRET`; optional `SMARTAPI_PUBLIC_IP`.
 
+- **Daily fallback:** the `market_data` step imports the inbox bhavcopy when present; otherwise
+  it fetches SmartAPI candles for the allowed ETFs and the 250 EQ stocks with the highest traded
+  value on the latest stored bhavcopy day, one request per symbol covering every pending session.
+  Under 90% coverage for a session fails it. The owner chose output quality over run time.
+- **History:** `qp data backfill` loads SmartAPI history for every listed NSE `-EQ` symbol in
+  2,000-day chunks, recording finished chunks so a stopped run resumes.
+
 ## Consequences
-- At 40 candle requests a minute, each evening costs about 1.5 s per symbol: Nifty 200 plus ETFs
-  takes about 5 minutes, beyond the 2-minute daily-run target. The symbol set for the daily
-  SmartAPI step is an open owner decision.
+- Requests are spaced 1.8 s apart (the 2,000/h limit is the tightest). The evening run takes about
+  7.5 minutes when it falls back to SmartAPI, beyond the 2-minute target; the full backfill (about
+  2,800 symbols x 4 chunks) takes about 6 hours and can run overnight.
+- SmartAPI history covers only symbols listed today. Delisted stocks appear only through bhavcopy
+  files, so before any backtest result is trusted (P0-08 onward) the delisted members of each
+  universe must have bhavcopy or licensed prices; the quality checks (P0-05) must flag members with
+  no prices rather than drop them.
 - SmartAPI rows lack ISIN, last price, previous close, turnover and trade count; code that needs
   them must use bhavcopy days.
-- Whether SmartAPI daily closes equal NSE's official close (and whether history is adjusted for
-  corporate actions) is unverified until the first real cross-check.
+- Whether SmartAPI daily closes equal NSE's official close, and whether its history is adjusted for
+  corporate actions, is unverified until the first real cross-check. Adjusted history would leak
+  later information into earlier prices, so the backfill must not run until a known split has been
+  checked against the bhavcopy.
+- The static-IP rule for SmartAPI covers order and GTT calls only (Angel One notice, effective
+  1 April 2026); data calls work from the laptop.
 - If Angel One changes the API, only `qp.data.smartapi` changes.
 
 ## Alternatives considered

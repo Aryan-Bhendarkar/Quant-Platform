@@ -34,6 +34,8 @@
   "unchanged" (exit 0), 2026-12-08 "no bhavcopy" (exit 1).
 - Done: SmartAPI client (login with TOTP, candles, logout, 40/min throttle), broker store,
   cross-check, `qp data broker`. Real scrip master: 2,826 NSE `-EQ` symbols, NIFTYBEES 10576.
-- Open: a real SmartAPI login and cross-check (needs the owner's credentials); the symbol set for
-  the daily SmartAPI step (time budget, ADR 0013); the history backfill.
+- Done: `market_data` falls back to SmartAPI (ETFs + top 250 by traded value, about 7.5 min);
+  `qp data backfill` loads history in 2,000-day chunks and resumes. Requests 1.8 s apart.
+- Open: a real SmartAPI login and cross-check (needs the owner's credentials); a split check
+  showing SmartAPI history is unadjusted, before the backfill; then the backfill itself.
 - The old layout with ISIN and trade-count columns has not been tested with a real file.
