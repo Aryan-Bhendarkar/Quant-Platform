@@ -22,6 +22,7 @@ NOT_SECRET = frozenset(
         "POLARS_MAX_THREADS",
         "OMP_NUM_THREADS",
         "OPENALGO_HOST",  # local gateway address
+        "SMARTAPI_HOST",  # a public Angel One host name
     }
 )
 
