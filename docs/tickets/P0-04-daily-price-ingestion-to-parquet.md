@@ -12,7 +12,7 @@
 
 ## Acceptance criteria
 
-- [ ] Ingest NSE bhavcopy files (history + daily) and SmartAPI candles as a cross-check
+- [ ] Ingest NSE bhavcopy files (history + daily) and SmartAPI candles as a cross-check (code and cross-check done; history files pending)
 - [x] Store in Parquet partitioned by year, schema `prices_daily` from the spec
 - [x] Idempotent: re-running a day changes nothing
 - [x] `uv run qp data update --date YYYY-MM-DD` and a catch-up step registered in `qp run daily`
@@ -32,10 +32,16 @@
 - Done: `qp data update --date` imports from `QP_DATA_DIR/inbox/`; the `market_data` daily step
   uses it and fails, naming the file to download, when it is missing. Real run: 2026-12-07
   "unchanged" (exit 0), 2026-12-08 "no bhavcopy" (exit 1).
-- Done: SmartAPI client (login with TOTP, candles, logout, 40/min throttle), broker store,
-  cross-check, `qp data broker`. Real scrip master: 2,826 NSE `-EQ` symbols, NIFTYBEES 10576.
-- Done: `market_data` falls back to SmartAPI (ETFs + top 250 by traded value, about 7.5 min);
-  `qp data backfill` loads history in 2,000-day chunks and resumes. Requests 1.8 s apart.
-- Open: a real SmartAPI login and cross-check (needs the owner's credentials); a split check
-  showing SmartAPI history is unadjusted, before the backfill; then the backfill itself.
+- Done: SmartAPI client (login with TOTP, candles, logout, requests 1.8 s apart, retries on
+  403/429), broker store, cross-check, `qp data broker`. Real scrip master: 2,826 NSE `-EQ`
+  symbols, NIFTYBEES 10576.
+- Done: `market_data` falls back to SmartAPI (ETFs + top 250 by traded value, about 7.5 min).
+- Real cross-check, 2026-12-07: NIFTYBEES 295.1, RELIANCE 1339.0, TCS 2664.6; close and volume
+  equal the bhavcopy. Works on the v2 host only; v1 answers 403.
+- Found: SmartAPI history is split- and bonus-adjusted (2005-01-03: TCS 8.0x, NIFTYBEES 10.0x,
+  HDFCBANK 20.0x lower than the bhavcopy; MARUTI equal). The planned SmartAPI backfill was
+  removed; the store now refuses candles fetched over 10 days after their session. Twelve
+  adjusted 2005 rows were moved to `raw/smartapi/quarantine/`.
+- Open: the history itself (2005 to today) must come from bhavcopy files or a licensed vendor;
+  then the real-data check below.
 - The old layout with ISIN and trade-count columns has not been tested with a real file.

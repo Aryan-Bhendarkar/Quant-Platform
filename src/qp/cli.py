@@ -14,7 +14,7 @@ from pipelines import notify
 from pipelines.daily import RunContext, max_pending_sessions, run_daily
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
-from qp.data import broker_jobs, smartapi
+from qp.data import smartapi
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.store import ConflictError, import_file
@@ -98,52 +98,19 @@ def broker_data(
     except smartapi.SmartApiError as error:
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
-    added = smartapi.store_broker_prices(frame, Path(data_dir))
+    fresh = frame.filter(smartapi.is_fresh(frame))  # older candles are split-adjusted: compare only
+    added = smartapi.store_broker_prices(fresh, Path(data_dir))
     typer.echo(f"{frame.height} candles fetched, {added} rows added")
+    if late := frame.height - fresh.height:
+        typer.echo(f"{late} older candles compared but not stored (split-adjusted history)")
     if unknown:
         typer.echo(f"not in the scrip master: {', '.join(unknown)}", err=True)
-    report = smartapi.cross_check(Path(data_dir)).filter(
+    report = smartapi.cross_check(Path(data_dir), frame).filter(
         pl.col("symbol").is_in(list(wanted)) & pl.col("date").is_between(first, last)
     )
     with pl.Config(tbl_rows=-1, tbl_hide_dataframe_shape=True):
         typer.echo(report if report.height else "no bhavcopy rows to compare in that range")
     if unknown:
-        raise typer.Exit(1)
-
-
-@data_app.command("backfill")
-def backfill_data(
-    start: Annotated[datetime, typer.Option("--from", formats=["%Y-%m-%d"])] = datetime(  # noqa: DTZ001
-        2005, 1, 1
-    ),
-    symbols: Annotated[
-        str, typer.Option(help="Comma-separated NSE symbols; default: every NSE -EQ symbol.")
-    ] = "",
-) -> None:
-    """Fetch SmartAPI daily history into prices_broker. Safe to stop and re-run (resumes)."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    load_dotenv()  # the repo's settings file, if present; values are never printed
-    data_dir = os.environ.get("QP_DATA_DIR")
-    if not data_dir:
-        typer.echo("QP_DATA_DIR is not set", err=True)
-        raise typer.Exit(1)
-    end = NseCalendar.load().last_completed_session(datetime.now(IST))
-    try:
-        credentials = smartapi.Credentials.from_env()
-        tokens = smartapi.download_scrip_master(Path(data_dir), datetime.now(IST).date())
-        wanted = [s.strip().upper() for s in symbols.split(",") if s.strip()] or sorted(tokens)
-        with smartapi.SmartApiClient(credentials) as api:
-            report = broker_jobs.backfill(
-                Path(data_dir), api, tokens, wanted, start=start.date(), end=end
-            )
-    except smartapi.SmartApiError as error:
-        typer.echo(f"FAILED: {error}", err=True)
-        raise typer.Exit(1) from error
-    typer.echo(
-        f"{report.requests} requests, {report.rows_added} rows added, {start:%Y-%m-%d} to {end}"
-    )
-    if report.unknown:
-        typer.echo(f"not in the scrip master: {', '.join(report.unknown)}", err=True)
         raise typer.Exit(1)
 
 

@@ -1,7 +1,7 @@
 """`qp data update`: import one session's bhavcopy from the inbox folder. Made-up rows."""
 
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from pipelines.steps import BrokerFactory, default_steps
 from qp import cli
+from qp.data.calendar import IST
 from qp.data.smartapi import SmartApiError, read_broker_prices
 from qp.data.store import read_prices
 from qp.data.update import INBOX, MissingDataError, find_in_inbox, update_day
@@ -108,6 +109,7 @@ def market_data_step(data: Path, broker: BrokerFactory) -> Callable[[date], None
         sessions_through=lambda day: [day, day + timedelta(days=1)],
         broker=broker,
         etfs=["NIFTYBEES"],
+        now=lambda: datetime(2026, 12, 9, 19, 30, tzinfo=IST),
     )
     run = next(s for s in steps if s.name == "market_data").run
     assert run is not None

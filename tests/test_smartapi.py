@@ -34,6 +34,7 @@ CREDS = Credentials(
     api_key="key-S3CR3T1", client_code="A1", pin="pin-S3CR3T2", totp_secret=RFC_SECRET
 )
 DAY = date(2026, 12, 7)
+FETCHED = datetime(2026, 12, 7, 14, 0, tzinfo=UTC)  # 19:30 IST the same evening
 
 
 @pytest.mark.parametrize(
@@ -199,11 +200,14 @@ def test_rate_limit_retries_give_up_with_the_last_error() -> None:
         api.daily_candles("2885", DAY, DAY)
 
 
-def test_the_documented_second_host_can_be_chosen(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SMARTAPI_HOST", "apiconnect-v2.angelone.in")
+def test_v2_host_is_the_default_and_v1_can_be_chosen(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SMARTAPI_HOST", raising=False)
     transport = FakeTransport({"loginByPassword": LOGIN_OK})
     client(transport).login()
     assert transport.calls[0][0].startswith("https://apiconnect-v2.angelone.in/")
+    monkeypatch.setenv("SMARTAPI_HOST", "apiconnect.angelone.in")
+    client(transport).login()
+    assert transport.calls[1][0].startswith("https://apiconnect.angelone.in/")
 
 
 def test_credentials_are_never_sent_to_another_host(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -244,7 +248,7 @@ def test_candles_frame_keeps_only_completed_sessions_requested() -> None:
         symbol="AAA",
         instrument="2885",
         sessions={DAY},
-        fetched_at=datetime.now(UTC),
+        fetched_at=FETCHED,
     )
     row = frame.row(0, named=True)
     assert frame.height == 1
@@ -263,9 +267,7 @@ def test_candles_frame_keeps_only_completed_sessions_requested() -> None:
 )
 def test_bad_candles_are_refused(bad: list[Any]) -> None:
     with pytest.raises(SmartApiError):
-        candles_frame(
-            [bad], symbol="AAA", instrument="1", sessions={DAY}, fetched_at=datetime.now(UTC)
-        )
+        candles_frame([bad], symbol="AAA", instrument="1", sessions={DAY}, fetched_at=FETCHED)
 
 
 def test_scrip_master_maps_nse_cash_symbols() -> None:
@@ -287,7 +289,7 @@ def frame_for(close: float) -> pl.DataFrame:
         symbol="AAA",
         instrument="1",
         sessions={DAY},
-        fetched_at=datetime.now(UTC),
+        fetched_at=FETCHED,
     )
 
 
@@ -330,3 +332,25 @@ def test_cli_without_credentials_fails_before_any_network_call(
     assert result.exit_code == 1
     assert "SMARTAPI_API_KEY" in result.output
     assert not (tmp_path / "raw").exists()
+
+
+def test_store_refuses_candles_fetched_long_after_their_session(tmp_path: Path) -> None:
+    old = candles_frame(
+        [["2005-01-03T00:00:00+05:30", 20.0, 22.0, 19.0, 21.0, 500]],
+        symbol="AAA",
+        instrument="1",
+        sessions={date(2005, 1, 3)},
+        fetched_at=FETCHED,
+    )
+    with pytest.raises(SmartApiError, match="split-adjusted"):
+        store_broker_prices(old, tmp_path)
+    assert read_broker_prices(tmp_path).is_empty()
+
+
+def test_cross_check_can_compare_unstored_candles(tmp_path: Path) -> None:
+    import_file(
+        write(tmp_path / "BhavCopy_NSE_CM_0_0_0_20261207_F_0000.csv", NEW_HEADER, NEW_ROW),
+        tmp_path,
+    )
+    assert cross_check(tmp_path, frame_for(21.5))["close_diff"].to_list() == [pytest.approx(0.5)]
+    assert read_broker_prices(tmp_path).is_empty()

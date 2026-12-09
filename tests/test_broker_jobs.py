@@ -1,24 +1,24 @@
-"""Daily SmartAPI fallback for the market_data step, and the resumable history backfill.
+"""Daily SmartAPI fallback for the market_data step.
 
 A fake candle source stands in for SmartAPI. Prices are made up.
 """
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
 import pytest
 
-from qp.data import broker_jobs
-from qp.data.broker_jobs import backfill, daily_symbols, fetch_broker_sessions
-from qp.data.smartapi import read_broker_prices
+from qp.data.broker_jobs import daily_symbols, fetch_broker_sessions
+from qp.data.smartapi import SmartApiError, read_broker_prices
 from qp.data.store import import_file
 from qp.data.update import MissingDataError
 from test_prices import NEW_HEADER, NEW_ROW, write
 
 TOKENS = {"AAA": "1", "BBB": "2", "NIFTYBEES": "3", "LIQUIDBEES": "4"}
-MON, TUE, WED = date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9)
+TUE, WED = date(2026, 12, 8), date(2026, 12, 9)
+FETCHED = datetime(2026, 12, 9, 14, 0, tzinfo=UTC)  # 19:30 IST, the evening run
 
 
 class FakeSource:
@@ -74,7 +74,7 @@ def test_daily_symbols_need_some_stored_prices(tmp_path: Path) -> None:
 def test_one_call_per_symbol_covers_all_pending_sessions(tmp_path: Path) -> None:
     source = FakeSource()
     added = fetch_broker_sessions(
-        tmp_path, source, TOKENS, ["AAA", "NIFTYBEES"], sessions=[TUE, WED]
+        tmp_path, source, TOKENS, ["AAA", "NIFTYBEES"], sessions=[TUE, WED], now=lambda: FETCHED
     )
     assert added == 4
     assert sorted(token for token, _, _ in source.calls) == ["1", "3"]
@@ -82,44 +82,31 @@ def test_one_call_per_symbol_covers_all_pending_sessions(tmp_path: Path) -> None
 
 
 def test_already_fetched_sessions_make_no_calls(tmp_path: Path) -> None:
-    fetch_broker_sessions(tmp_path, FakeSource(), TOKENS, ["AAA"], sessions=[TUE])
+    fetch_broker_sessions(
+        tmp_path, FakeSource(), TOKENS, ["AAA"], sessions=[TUE], now=lambda: FETCHED
+    )
     again = FakeSource()
-    assert fetch_broker_sessions(tmp_path, again, TOKENS, ["AAA"], sessions=[TUE]) == 0
+    assert (
+        fetch_broker_sessions(tmp_path, again, TOKENS, ["AAA"], sessions=[TUE], now=lambda: FETCHED)
+        == 0
+    )
     assert again.calls == []
 
 
 def test_thin_coverage_fails_the_session(tmp_path: Path) -> None:
     with pytest.raises(MissingDataError, match="1 of 2"):
         fetch_broker_sessions(
-            tmp_path, FakeSource(skip={"2"}), TOKENS, ["AAA", "BBB"], sessions=[TUE]
+            tmp_path,
+            FakeSource(skip={"2"}),
+            TOKENS,
+            ["AAA", "BBB"],
+            sessions=[TUE],
+            now=lambda: FETCHED,
         )
 
 
-def test_backfill_chunks_long_ranges_and_resumes(tmp_path: Path) -> None:
-    start, end = date(2010, 1, 1), date(2016, 12, 31)
-    source = FakeSource()
-    report = backfill(tmp_path, source, TOKENS, ["AAA", "ZZZ"], start=start, end=end, batch=1)
-    assert report.unknown == ["ZZZ"]
-    assert len(source.calls) == 2  # 2,557 days in two chunks of at most 2,000
-    assert all((e - s).days + 1 <= broker_jobs.MAX_DAYS for _, s, e in source.calls)
-    stored = read_broker_prices(tmp_path)
-    assert stored["date"].min() == date(2010, 1, 1)
-    assert stored["date"].max() == date(2016, 12, 30)
-
-    resumed = FakeSource()
-    backfill(tmp_path, resumed, TOKENS, ["AAA"], start=start, end=end, batch=1)
-    assert resumed.calls == []
-
-
-def test_backfill_progress_is_saved_only_after_the_rows_are_stored(tmp_path: Path) -> None:
-    class Failing(FakeSource):
-        def daily_candles(self, ident: str, start: date, end: date) -> list[list[Any]]:
-            if ident == "2":
-                raise RuntimeError("network down")
-            return super().daily_candles(ident, start, end)
-
-    with pytest.raises(RuntimeError):
-        backfill(tmp_path, Failing(), TOKENS, ["AAA", "BBB"], start=MON, end=WED, batch=10)
-    retry = FakeSource()
-    backfill(tmp_path, retry, TOKENS, ["AAA", "BBB"], start=MON, end=WED, batch=10)
-    assert sorted(token for token, _, _ in retry.calls) == ["1", "2"]
+def test_a_late_catch_up_is_refused_because_history_is_adjusted(tmp_path: Path) -> None:
+    late = datetime(2027, 1, 15, 14, 0, tzinfo=UTC)
+    with pytest.raises(SmartApiError, match="split-adjusted"):
+        fetch_broker_sessions(tmp_path, FakeSource(), TOKENS, ["AAA"], [TUE], now=lambda: late)
+    assert read_broker_prices(tmp_path).is_empty()

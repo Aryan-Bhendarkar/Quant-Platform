@@ -59,6 +59,7 @@ def default_steps(
     sessions_through: Callable[[date], Sequence[date]] | None = None,
     broker: BrokerFactory | None = None,
     etfs: Sequence[str] | None = None,
+    now: Callable[[], datetime] = lambda: datetime.now(IST),
 ) -> list[Step]:
     """`sessions_through(day)` gives `day` and every later completed session, so one SmartAPI
     request per symbol covers a whole catch-up."""
@@ -83,9 +84,9 @@ def default_steps(
         sessions = list(sessions_through(session))
         if isinstance(source, AbstractContextManager):
             with source as api:
-                fetch_broker_sessions(data_dir, api, tokens, symbols, sessions)
+                fetch_broker_sessions(data_dir, api, tokens, symbols, sessions, now=now)
         else:
-            fetch_broker_sessions(data_dir, source, tokens, symbols, sessions)
+            fetch_broker_sessions(data_dir, source, tokens, symbols, sessions, now=now)
 
     return [
         Step("health_check", health_check),

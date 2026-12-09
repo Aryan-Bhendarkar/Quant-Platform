@@ -21,7 +21,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -32,7 +32,8 @@ from qp.data.bhavcopy import SCHEMA as BHAVCOPY_SCHEMA
 from qp.data.calendar import CLOSE_KNOWN_AT, IST
 from qp.data.store import read_prices
 
-HOSTS = ("apiconnect.angelone.in", "apiconnect-v2.angelone.in")  # the two documented API hosts
+# The two documented API hosts. v2 first: v1 refused candle requests with 403 on 2026-12-09.
+HOSTS = ("apiconnect-v2.angelone.in", "apiconnect.angelone.in")
 LOGIN = "/rest/auth/angelbroking/user/v1/loginByPassword"
 LOGOUT = "/rest/secure/angelbroking/user/v1/logout"
 CANDLES = "/rest/secure/angelbroking/historical/v1/getCandleData"
@@ -40,6 +41,9 @@ SCRIP_MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/Open
 MAX_DAYS_PER_REQUEST = 2000  # ONE_DAY interval
 MIN_CANDLE_INTERVAL = 1.8  # seconds; documented limits 2/s, 40/min, 2,000/h (the tightest)
 TIMEOUT_SECONDS = 20
+# SmartAPI history is split- and bonus-adjusted (checked 2026-12-09 against the 2005-01-03
+# bhavcopy: TCS 8x, NIFTYBEES 10x), so only candles fetched soon after their session are as traded.
+MAX_FETCH_DELAY = timedelta(days=10)
 RETRY_STATUSES = frozenset({403, 429})
 RETRY_WAITS = (5.0, 15.0, 30.0)  # seconds before each retry of a rate-limited candle request
 MAX_ERROR_BODY = 4096  # bytes of an error reply kept
@@ -138,7 +142,7 @@ def _server_detail(body: bytes) -> str:
 
 
 def _root() -> str:
-    """The API host: the first documented one, or `SMARTAPI_HOST` if it names the other."""
+    """The API host: v2 by default, or `SMARTAPI_HOST` if it names the other documented host."""
     host = os.environ.get("SMARTAPI_HOST", HOSTS[0]).strip()
     if host not in HOSTS:
         raise SmartApiError(f"SMARTAPI_HOST must be one of {', '.join(HOSTS)}")
@@ -356,8 +360,22 @@ def read_broker_prices(data_dir: Path) -> pl.DataFrame:
     return pl.concat([pl.read_parquet(file, hive_partitioning=False) for file in files])
 
 
+def is_fresh(frame: pl.DataFrame) -> pl.Series:
+    """Rows fetched within `MAX_FETCH_DELAY` of their session: still as traded."""
+    return frame.select((pl.col("fetched_at") - pl.col("as_of")) <= MAX_FETCH_DELAY).to_series()
+
+
 def store_broker_prices(frame: pl.DataFrame, data_dir: Path) -> int:
-    """Append new rows. A stored (date, symbol, series) is never replaced. Returns rows added."""
+    """Append new rows. A stored (date, symbol, series) is never replaced. Returns rows added.
+
+    Refuses candles fetched more than `MAX_FETCH_DELAY` after their session: those may be adjusted
+    for later splits and bonuses, so they were not knowable on their date (ADR 0013).
+    """
+    if late := frame.height - int(is_fresh(frame).sum()):
+        raise SmartApiError(
+            f"{late} candles were fetched more than {MAX_FETCH_DELAY.days} days after their "
+            "session; SmartAPI history is split-adjusted, use the bhavcopy for old sessions"
+        )
     added = 0
     for (year,), part in frame.group_by(pl.col("date").dt.year()):
         target = _year_file(data_dir, int(str(year)))
@@ -377,9 +395,10 @@ def store_broker_prices(frame: pl.DataFrame, data_dir: Path) -> int:
     return added
 
 
-def cross_check(data_dir: Path) -> pl.DataFrame:
-    """Broker rows beside the bhavcopy row for the same day, symbol and series."""
-    broker = read_broker_prices(data_dir)
+def cross_check(data_dir: Path, broker: pl.DataFrame | None = None) -> pl.DataFrame:
+    """Broker rows (stored, or the given frame) beside the bhavcopy row for the same day."""
+    if broker is None:
+        broker = read_broker_prices(data_dir)
     bhav = read_prices(data_dir).select(
         *KEY, *(pl.col(c).alias(f"nse_{c}") for c in ("open", "high", "low", "close", "volume"))
     )
