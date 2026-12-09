@@ -1,6 +1,6 @@
 # ADR 0012: `prices_daily` schema and import rules
 
-- Status: accepted (data source not yet decided)
+- Status: accepted (sources decided in ADR 0013)
 - Date: 2026-12-08
 
 ## Context
