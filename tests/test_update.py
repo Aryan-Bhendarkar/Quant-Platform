@@ -1,15 +1,18 @@
 """`qp data update`: import one session's bhavcopy from the inbox folder. Made-up rows."""
 
-from datetime import date
+from collections.abc import Callable
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from pipelines.steps import default_steps
+from pipelines.steps import BrokerFactory, default_steps
 from qp import cli
+from qp.data.smartapi import SmartApiError, read_broker_prices
 from qp.data.store import read_prices
 from qp.data.update import INBOX, MissingDataError, find_in_inbox, update_day
+from test_broker_jobs import FakeSource
 from test_prices import NEW_HEADER, NEW_ROW, OLD_HEADER, OLD_ROW, write
 
 DAY_OLD = date(2005, 1, 3)
@@ -97,3 +100,36 @@ def test_daily_run_market_data_step_imports_from_the_inbox(tmp_path: Path) -> No
     drop_new(tmp_path)
     step.run(DAY_NEW)
     assert read_prices(tmp_path)["date"].to_list() == [DAY_NEW]
+
+
+def market_data_step(data: Path, broker: BrokerFactory) -> Callable[[date], None]:
+    steps = default_steps(
+        data,
+        sessions_through=lambda day: [day, day + timedelta(days=1)],
+        broker=broker,
+        etfs=["NIFTYBEES"],
+    )
+    run = next(s for s in steps if s.name == "market_data").run
+    assert run is not None
+    return run
+
+
+def test_market_data_falls_back_to_smartapi_for_all_pending_sessions(tmp_path: Path) -> None:
+    drop_new(tmp_path)
+    update_day(tmp_path, DAY_NEW)  # stored prices pick the daily symbols
+    source = FakeSource()
+    run = market_data_step(tmp_path, lambda: (source, {"AAA": "1", "NIFTYBEES": "3"}))
+    run(date(2026, 12, 8))
+    assert sorted(token for token, _, _ in source.calls) == ["1", "3"]
+    assert read_broker_prices(tmp_path)["date"].unique().sort().to_list() == [
+        date(2026, 12, 8),
+        date(2026, 12, 9),
+    ]
+
+
+def test_market_data_without_any_source_names_both_fixes(tmp_path: Path) -> None:
+    def unavailable() -> tuple[FakeSource, dict[str, str]]:
+        raise SmartApiError("not set: SMARTAPI_API_KEY")
+
+    with pytest.raises(MissingDataError, match=r"inbox.*SMARTAPI_API_KEY"):
+        market_data_step(tmp_path, unavailable)(date(2026, 12, 8))

@@ -12,9 +12,9 @@ from dotenv import load_dotenv
 
 from pipelines import notify
 from pipelines.daily import RunContext, max_pending_sessions, run_daily
-from pipelines.steps import default_steps
+from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
-from qp.data import smartapi
+from qp.data import broker_jobs, smartapi
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.store import ConflictError, import_file
@@ -111,6 +111,42 @@ def broker_data(
         raise typer.Exit(1)
 
 
+@data_app.command("backfill")
+def backfill_data(
+    start: Annotated[datetime, typer.Option("--from", formats=["%Y-%m-%d"])] = datetime(  # noqa: DTZ001
+        2005, 1, 1
+    ),
+    symbols: Annotated[
+        str, typer.Option(help="Comma-separated NSE symbols; default: every NSE -EQ symbol.")
+    ] = "",
+) -> None:
+    """Fetch SmartAPI daily history into prices_broker. Safe to stop and re-run (resumes)."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    load_dotenv()  # the repo's settings file, if present; values are never printed
+    data_dir = os.environ.get("QP_DATA_DIR")
+    if not data_dir:
+        typer.echo("QP_DATA_DIR is not set", err=True)
+        raise typer.Exit(1)
+    end = NseCalendar.load().last_completed_session(datetime.now(IST))
+    try:
+        credentials = smartapi.Credentials.from_env()
+        tokens = smartapi.download_scrip_master(Path(data_dir), datetime.now(IST).date())
+        wanted = [s.strip().upper() for s in symbols.split(",") if s.strip()] or sorted(tokens)
+        with smartapi.SmartApiClient(credentials) as api:
+            report = broker_jobs.backfill(
+                Path(data_dir), api, tokens, wanted, start=start.date(), end=end
+            )
+    except smartapi.SmartApiError as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(
+        f"{report.requests} requests, {report.rows_added} rows added, {start:%Y-%m-%d} to {end}"
+    )
+    if report.unknown:
+        typer.echo(f"not in the scrip master: {', '.join(report.unknown)}", err=True)
+        raise typer.Exit(1)
+
+
 @app.callback()
 def main() -> None:
     """Quant platform command-line tool."""
@@ -134,8 +170,11 @@ def daily(
     if not data_dir:
         typer.echo("QP_DATA_DIR is not set", err=True)
         raise typer.Exit(1)
+    load_dotenv()  # the repo's settings file when run by hand; the scheduler wrapper sets them too
+    now = datetime.now(IST)
     try:
         calendar = NseCalendar.load()
+        latest = calendar.last_completed_session(now)
     except CalendarError as error:
         typer.echo(f"failed: {error}", err=True)
         try:
@@ -145,9 +184,13 @@ def daily(
         raise typer.Exit(1) from error
     context = RunContext(
         data_dir=Path(data_dir),
-        now=datetime.now(IST),
+        now=now,
         calendar=calendar,
-        steps=default_steps(Path(data_dir)),
+        steps=default_steps(
+            Path(data_dir),
+            sessions_through=lambda day: [day, *calendar.sessions_between(day, latest)],
+            broker=smartapi_broker(Path(data_dir)),
+        ),
         max_pending=max_pending_sessions(),
         notify=notify.telegram,
         catch_up_all=catch_up_all,

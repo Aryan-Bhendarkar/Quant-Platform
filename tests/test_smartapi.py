@@ -245,7 +245,7 @@ def test_cli_without_credentials_fails_before_any_network_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
-    monkeypatch.chdir(tmp_path)  # an empty folder: no settings file to load
+    monkeypatch.setattr(cli, "load_dotenv", lambda: False)  # never read the owner's settings
     for name in smartapi.ENV_NAMES.values():
         monkeypatch.delenv(name, raising=False)
     result = CliRunner().invoke(
