@@ -1,7 +1,7 @@
 # P0-04: Daily price ingestion to Parquet
 
 - Phase: 0
-- Status: in-progress
+- Status: review
 - Depends on: P0-02, P0-09
 - protected: no
 - Spec: docs/architecture/system-spec.md §12

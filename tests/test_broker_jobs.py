@@ -124,33 +124,67 @@ def test_already_fetched_sessions_make_no_calls(tmp_path: Path) -> None:
 
 
 @pytest.mark.leakage
-def test_a_split_inside_the_catch_up_window_keeps_only_the_newest_session(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "fetched_at",
+    [FETCHED, datetime(2026, 12, 10, 7, 30, tzinfo=IST)],  # evening run, and the 07:30 run
+)
+def test_a_restated_anchor_stores_nothing_for_that_symbol(
+    tmp_path: Path, fetched_at: datetime
 ) -> None:
     seed_bhavcopy(tmp_path, tmp_path)  # AAA 21.00 on MON, as traded
-    report = fetch(
-        tmp_path, FakeSource(ex_date=WED, ratio=2.0), ["AAA"], [TUE, WED], FETCHED, min_coverage=0
-    )
-    stored = read_broker_prices(tmp_path)
-    assert stored["date"].to_list() == [WED]  # TUE came back halved: not stored
+    source = FakeSource(ex_date=WED, ratio=2.0)
+    report = fetch(tmp_path, source, ["AAA"], [TUE, WED], fetched_at, min_coverage=0)
+    assert read_broker_prices(tmp_path).is_empty()  # the adjustment is live: trust nothing
     assert report.restated == {"AAA": pytest.approx(2.0)}
-    assert report.dropped == {"AAA": [TUE]}
+    assert report.dropped == {"AAA": [TUE, WED]}
 
 
 @pytest.mark.leakage
-def test_after_the_next_open_even_the_newest_session_is_refused(tmp_path: Path) -> None:
-    seed_bhavcopy(tmp_path, tmp_path)
-    next_morning = datetime(2026, 12, 10, 9, 20, tzinfo=IST)
-    with pytest.raises(MissingDataError, match="0 of 1"):
-        fetch(tmp_path, FakeSource(ex_date=WED, ratio=2.0), ["AAA"], [TUE, WED], next_morning)
-    assert read_broker_prices(tmp_path).is_empty()
-
-
-@pytest.mark.leakage
-def test_without_an_anchor_only_the_newest_session_is_kept(tmp_path: Path) -> None:
+def test_without_an_anchor_nothing_is_stored(tmp_path: Path) -> None:
     report = fetch(tmp_path, FakeSource(), ["AAA"], [TUE, WED], FETCHED, min_coverage=0)
-    assert read_broker_prices(tmp_path)["date"].to_list() == [WED]
-    assert report.dropped == {"AAA": [TUE]}
+    assert read_broker_prices(tmp_path).is_empty()
+    assert report.dropped == {"AAA": [TUE, WED]}
+
+
+@pytest.mark.leakage
+def test_an_old_anchor_is_not_used_and_the_request_stays_short(tmp_path: Path) -> None:
+    seed_bhavcopy(tmp_path, tmp_path)  # MON
+    later = [date(2026, 12, 28), date(2026, 12, 29)]
+    source = FakeSource()
+    report = fetch(
+        tmp_path,
+        source,
+        ["AAA"],
+        later,
+        datetime(2026, 12, 29, 19, 30, tzinfo=IST),
+        min_coverage=0,
+    )
+    assert source.calls == [("1", later[0], later[1])]
+    assert report.dropped == {"AAA": later}
+
+
+def test_one_symbol_failing_does_not_stop_the_others(tmp_path: Path) -> None:
+    class Flaky(FakeSource):
+        def daily_candles(self, ident: str, start: date, end: date) -> list[list[Any]]:
+            if ident == "2":
+                raise SmartApiError("HTTP 403")
+            return super().daily_candles(ident, start, end)
+
+    seed_bhavcopy(tmp_path, tmp_path)
+    report = fetch(tmp_path, Flaky(), ["AAA", "BBB"], [TUE], FETCHED, min_coverage=0)
+    assert read_broker_prices(tmp_path)["symbol"].to_list() == ["AAA"]
+    assert "BBB" in report.failed
+
+
+@pytest.mark.leakage
+def test_candles_fetched_before_the_close_is_final_are_deferred_not_stored(
+    tmp_path: Path,
+) -> None:
+    seed_bhavcopy(tmp_path, tmp_path)
+    early = datetime(2026, 12, 9, 17, 0, tzinfo=IST)  # WED's close may not be final yet
+    report = fetch(tmp_path, FakeSource(), ["AAA"], [TUE, WED], early, min_coverage=0)
+    assert read_broker_prices(tmp_path)["date"].to_list() == [TUE]
+    assert report.deferred == [WED]
 
 
 def test_coverage_counts_symbols_with_no_token(tmp_path: Path) -> None:

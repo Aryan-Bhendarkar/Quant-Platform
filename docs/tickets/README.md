@@ -10,7 +10,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-02](P0-02-laptop-environment-native-windows-gpu-scheduler.md) | Laptop environment: native Windows, GPU, scheduler | P0-01 | – | done |
 | [P0-09](P0-09-daily-run-command-with-catch-up.md) | Daily run command with catch-up | P0-01 | – | done |
 | [P0-03](P0-03-indian-cost-and-tax-model.md) | Indian cost and tax model | P0-01 | yes | todo |
-| [P0-04](P0-04-daily-price-ingestion-to-parquet.md) | Daily price ingestion to Parquet (history check moved to P0-13) | P0-02, P0-09 | – | in-progress |
+| [P0-04](P0-04-daily-price-ingestion-to-parquet.md) | Daily price ingestion to Parquet (history check moved to P0-13) | P0-02, P0-09 | – | review |
 | [P0-14](P0-14-nse-mcp-client-and-nightly-cross-check.md) | NSE MCP client and nightly cross-check | P0-01 | – | todo |
 | [P0-10](P0-10-reference-files-and-drop-folder-importer.md) | Reference files and drop-folder importer | P0-09 | – | todo |
 | [P0-12](P0-12-import-third-party-bhavcopy-history-data-only.md) | Import third-party bhavcopy history (data only) | P0-04 | – | todo |

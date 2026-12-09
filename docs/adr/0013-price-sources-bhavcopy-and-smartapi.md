@@ -32,13 +32,16 @@ sends a hard-coded public IP. That conflicts with CLAUDE.md rule 7.
   year; `date, symbol, series, token, OHLC, volume, source, as_of, fetched_at`). Rows are never
   replaced. Guards (after the P0-04 quant review):
   - **Anchor check.** Each request also covers the symbol's last stored session (broker or
-    bhavcopy). If SmartAPI's value for it is unchanged (₹0.01, 1 share), no split, bonus or
-    correction took effect since, and the new candles are as traded. If it changed, only the
-    newest session is kept, and only if fetched before 09:15 IST the next day; the rest are
-    dropped and the restatement is logged.
-  - The store refuses candles fetched before 18:00 IST on their session day (the official close
-    may not be final; unproven for SmartAPI), more than 10 days after it, or that differ from a
-    stored candle ("restated").
+    bhavcopy, at most 15 days old). If SmartAPI's value for it is unchanged (₹0.01, 1 share), no
+    split, bonus or correction took effect since, and the new candles are as traded. If it
+    changed, or there is no recent anchor, nothing is stored for that symbol: brokers may apply
+    an adjustment overnight, so even the newest candle cannot be trusted. Those sessions wait for
+    the bhavcopy; the restatement is logged.
+  - Before 18:00 IST on a session day, that session is not fetched and the step ends as
+    "deferred" (no alert); the 19:30 run takes it. The store also refuses candles fetched before
+    18:00 IST on their day (the official close may not be final; unproven for SmartAPI), more
+    than 10 days after it, or that differ from a stored candle ("restated").
+  - One symbol's request error is recorded and only costs coverage.
   - Daily symbols come from the latest bhavcopy on or before the session, never a later one.
   - `qp data broker` compares only; it stores nothing.
 - **Daily run:** `market_data` imports the inbox bhavcopy when present; otherwise it fetches
@@ -63,6 +66,9 @@ sends a hard-coded public IP. That conflicts with CLAUDE.md rule 7.
   about 7.5 minutes, beyond the 2-minute daily-run target. A bhavcopy in the inbox avoids it.
 - A split inside a catch-up window is caught by the anchor check; the sessions it drops stay
   missing until their bhavcopy is imported, and a session under 90% coverage fails the run.
+- Runbook, "N stored candles restated by SmartAPI": the run stops for that session. Put the
+  session's bhavcopy in the inbox (it becomes the record and the next run passes), then compare
+  the stored broker row with it; a real correction by NSE is noted in `docs/journal/`.
 - Whether a SmartAPI candle fetched on the evening of its session already equals the bhavcopy is
   still to be shown on real data (first evening runs, compared with NSE's MCP server).
 - A reader that merges `prices_daily` and `prices_broker` (P0-05 or later) must prefer the

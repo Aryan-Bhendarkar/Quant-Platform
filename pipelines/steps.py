@@ -16,6 +16,7 @@ import yaml
 from qp.data.broker_jobs import CandleSource, daily_symbols, fetch_broker_sessions
 from qp.data.calendar import IST
 from qp.data.smartapi import (
+    FINAL_AFTER,
     Credentials,
     SmartApiClient,
     SmartApiError,
@@ -30,6 +31,11 @@ CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 BrokerFactory = Callable[
     [], tuple[AbstractContextManager[CandleSource] | CandleSource, Mapping[str, str]]
 ]
+
+
+class StepDeferred(Exception):  # noqa: N818 (a signal, not an error)
+    """The step cannot run yet (e.g. the close is not final); the session stays pending and the
+    run ends as "deferred", without an alert."""
 
 
 @dataclass(frozen=True)
@@ -86,9 +92,14 @@ def default_steps(
         sessions = list(sessions_through(session))
         if isinstance(source, AbstractContextManager):
             with source as api:
-                fetch_broker_sessions(data_dir, api, tokens, symbols, sessions, now=now)
+                report = fetch_broker_sessions(data_dir, api, tokens, symbols, sessions, now=now)
         else:
-            fetch_broker_sessions(data_dir, source, tokens, symbols, sessions, now=now)
+            report = fetch_broker_sessions(data_dir, source, tokens, symbols, sessions, now=now)
+        if session in report.deferred:
+            raise StepDeferred(
+                f"no bhavcopy in the inbox and SmartAPI closes for {session} are taken only "
+                f"after {FINAL_AFTER:%H:%M} IST"
+            )
 
     return [
         Step("health_check", health_check),
