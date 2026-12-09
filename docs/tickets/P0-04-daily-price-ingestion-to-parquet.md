@@ -45,3 +45,9 @@
 - Open: the history itself (2005 to today) must come from bhavcopy files or a licensed vendor;
   then the real-data check below.
 - The old layout with ISIN and trade-count columns has not been tested with a real file.
+
+## Note (2026-12-09, ADR 0014)
+
+The full-history real-data check moves to P0-13. This ticket closes with the bhavcopy parser
+(old and UDiFF), the SmartAPI recent-bars path and a real-data check on the two bhavcopy files
+already held.

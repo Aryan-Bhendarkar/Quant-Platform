@@ -19,3 +19,9 @@ Backtests use the stocks that were actually in Nifty 50 / Nifty 200 on each date
 ## Real-data check
 
 - [ ] Membership on 3 dates matches NSE's published lists for those dates.
+
+## Note (2026-12-09, ADR 0014)
+
+Reduced scope: import the `marketcalls/india-index-pit-universe` lists (2015 onward, data only)
+and NSE index press releases, and use them as the cross-check for P0-15's liquidity universe.
+The backtest universe itself comes from P0-15.
