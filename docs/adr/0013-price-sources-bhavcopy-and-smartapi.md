@@ -29,8 +29,18 @@ sends a hard-coded public IP. That conflicts with CLAUDE.md rule 7.
   loaded by `qp data import` / `qp data update --date` (ADR 0012 rules). It is the only source
   that is as traded and includes delisted stocks.
 - **Recent sessions:** SmartAPI ONE_DAY candles in a separate `prices_broker` store (one file per
-  year; `date, symbol, series, token, OHLC, volume, source, as_of, fetched_at`). The store refuses
-  candles fetched more than 10 days after their session. Rows are never replaced.
+  year; `date, symbol, series, token, OHLC, volume, source, as_of, fetched_at`). Rows are never
+  replaced. Guards (after the P0-04 quant review):
+  - **Anchor check.** Each request also covers the symbol's last stored session (broker or
+    bhavcopy). If SmartAPI's value for it is unchanged (₹0.01, 1 share), no split, bonus or
+    correction took effect since, and the new candles are as traded. If it changed, only the
+    newest session is kept, and only if fetched before 09:15 IST the next day; the rest are
+    dropped and the restatement is logged.
+  - The store refuses candles fetched before 18:00 IST on their session day (the official close
+    may not be final; unproven for SmartAPI), more than 10 days after it, or that differ from a
+    stored candle ("restated").
+  - Daily symbols come from the latest bhavcopy on or before the session, never a later one.
+  - `qp data broker` compares only; it stores nothing.
 - **Daily run:** `market_data` imports the inbox bhavcopy when present; otherwise it fetches
   SmartAPI candles for the allowed ETFs and the 250 EQ stocks with the highest traded value on the
   latest stored bhavcopy day, one request per symbol covering every pending session. Under 90%
@@ -51,8 +61,12 @@ sends a hard-coded public IP. That conflicts with CLAUDE.md rule 7.
   vendor; there is no automated, permitted, as-traded source.
 - Requests are spaced 1.8 s apart (2,000/h is the tightest limit): the SmartAPI fallback takes
   about 7.5 minutes, beyond the 2-minute daily-run target. A bhavcopy in the inbox avoids it.
-- A split inside a catch-up window (up to 5 sessions) would leave adjusted candles for the days
-  before it; the later bhavcopy cross-check and the P0-05 corporate-action checks must catch it.
+- A split inside a catch-up window is caught by the anchor check; the sessions it drops stay
+  missing until their bhavcopy is imported, and a session under 90% coverage fails the run.
+- Whether a SmartAPI candle fetched on the evening of its session already equals the bhavcopy is
+  still to be shown on real data (first evening runs, compared with NSE's MCP server).
+- A reader that merges `prices_daily` and `prices_broker` (P0-05 or later) must prefer the
+  bhavcopy row and keep `source`. Never build a universe from the symbols in `prices_broker`.
 - SmartAPI rows lack ISIN, last price, previous close, turnover and trade count.
 - If Angel One changes the API, only `qp.data.smartapi` changes.
 

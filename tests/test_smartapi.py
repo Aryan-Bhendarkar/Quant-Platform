@@ -293,12 +293,55 @@ def frame_for(close: float) -> pl.DataFrame:
     )
 
 
-def test_broker_store_is_idempotent_and_keeps_the_first_revision(tmp_path: Path) -> None:
+def test_broker_store_is_idempotent(tmp_path: Path) -> None:
     assert store_broker_prices(frame_for(21.0), tmp_path) == 1
     assert store_broker_prices(frame_for(21.0), tmp_path) == 0
-    assert store_broker_prices(frame_for(21.3), tmp_path) == 0
-    stored = read_broker_prices(tmp_path)
-    assert stored["close"].to_list() == [21.0]
+    assert read_broker_prices(tmp_path)["close"].to_list() == [21.0]
+
+
+@pytest.mark.leakage
+def test_a_restated_candle_is_refused_loudly_and_the_first_kept(tmp_path: Path) -> None:
+    store_broker_prices(frame_for(21.0), tmp_path)
+    with pytest.raises(SmartApiError, match="restated"):
+        store_broker_prices(frame_for(21.3), tmp_path)
+    assert read_broker_prices(tmp_path)["close"].to_list() == [21.0]
+
+
+@pytest.mark.leakage
+def test_candles_fetched_before_the_close_is_final_are_refused(tmp_path: Path) -> None:
+    early = candles_frame(
+        [["2026-12-07T00:00:00+05:30", 20.0, 22.0, 19.0, 21.0, 500]],
+        symbol="AAA",
+        instrument="1",
+        sessions={DAY},
+        fetched_at=datetime(2026, 12, 7, 12, 0, tzinfo=UTC),  # 17:30 IST: maybe not final
+    )
+    with pytest.raises(SmartApiError, match="before"):
+        store_broker_prices(early, tmp_path)
+    assert read_broker_prices(tmp_path).is_empty()
+
+
+@pytest.mark.leakage
+def test_timestamps_without_a_timezone_are_refused() -> None:
+    with pytest.raises(SmartApiError, match="time zone"):
+        candles_frame(
+            [["2026-12-07T00:00:00", 20.0, 22.0, 19.0, 21.0, 500]],
+            symbol="AAA",
+            instrument="1",
+            sessions={DAY},
+            fetched_at=FETCHED,
+        )
+
+
+def test_duplicate_scrip_master_names_are_refused() -> None:
+    master = json.dumps(
+        [
+            {"token": "1", "symbol": "AAA-EQ", "exch_seg": "NSE"},
+            {"token": "2", "symbol": "AAA-EQ", "exch_seg": "NSE"},
+        ]
+    ).encode()
+    with pytest.raises(SmartApiError, match="AAA"):
+        tokens_from_scrip_master(master)
 
 
 def test_cross_check_reports_differences_against_the_bhavcopy(tmp_path: Path) -> None:

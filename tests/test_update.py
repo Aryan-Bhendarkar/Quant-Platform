@@ -117,8 +117,10 @@ def market_data_step(data: Path, broker: BrokerFactory) -> Callable[[date], None
 
 
 def test_market_data_falls_back_to_smartapi_for_all_pending_sessions(tmp_path: Path) -> None:
-    drop_new(tmp_path)
-    update_day(tmp_path, DAY_NEW)  # stored prices pick the daily symbols
+    name = "BhavCopy_NSE_CM_0_0_0_20261207_F_0000.csv"
+    etf_row = NEW_ROW.replace(",AAA,", ",NIFTYBEES,")
+    write(inbox(tmp_path) / name, NEW_HEADER, NEW_ROW, etf_row)
+    update_day(tmp_path, DAY_NEW)  # picks the daily symbols and anchors both of them
     source = FakeSource()
     run = market_data_step(tmp_path, lambda: (source, {"AAA": "1", "NIFTYBEES": "3"}))
     run(date(2026, 12, 8))

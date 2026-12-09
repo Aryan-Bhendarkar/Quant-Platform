@@ -77,7 +77,8 @@ def broker_data(
     start: Annotated[datetime, typer.Option("--from", formats=["%Y-%m-%d"])],
     end: Annotated[datetime, typer.Option("--to", formats=["%Y-%m-%d"])],
 ) -> None:
-    """Fetch SmartAPI daily candles into prices_broker and compare them with the bhavcopy."""
+    """Compare SmartAPI daily candles with the stored bhavcopy. Stores nothing: only the daily
+    run, with its restatement check, writes prices_broker."""
     load_dotenv()  # the repo's .env, if present; values are never printed
     data_dir = os.environ.get("QP_DATA_DIR")
     if not data_dir:
@@ -98,11 +99,7 @@ def broker_data(
     except smartapi.SmartApiError as error:
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
-    fresh = frame.filter(smartapi.is_fresh(frame))  # older candles are split-adjusted: compare only
-    added = smartapi.store_broker_prices(fresh, Path(data_dir))
-    typer.echo(f"{frame.height} candles fetched, {added} rows added")
-    if late := frame.height - fresh.height:
-        typer.echo(f"{late} older candles compared but not stored (split-adjusted history)")
+    typer.echo(f"{frame.height} candles fetched (compared only, not stored)")
     if unknown:
         typer.echo(f"not in the scrip master: {', '.join(unknown)}", err=True)
     report = smartapi.cross_check(Path(data_dir), frame).filter(

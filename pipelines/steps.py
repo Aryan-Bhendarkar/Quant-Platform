@@ -80,7 +80,9 @@ def default_steps(
                 source, tokens = broker()
             except SmartApiError as error:
                 raise MissingDataError(f"{no_file}; SmartAPI unavailable: {error}") from None
-        symbols = daily_symbols(data_dir, etfs if etfs is not None else allowed_etfs())
+        symbols = daily_symbols(
+            data_dir, etfs if etfs is not None else allowed_etfs(), on_or_before=session
+        )
         sessions = list(sessions_through(session))
         if isinstance(source, AbstractContextManager):
             with source as api:

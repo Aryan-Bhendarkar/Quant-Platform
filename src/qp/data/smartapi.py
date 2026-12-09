@@ -22,6 +22,7 @@ import uuid
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from datetime import time as clock_time
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -44,6 +45,11 @@ TIMEOUT_SECONDS = 20
 # SmartAPI history is split- and bonus-adjusted (checked 2026-12-09 against the 2005-01-03
 # bhavcopy: TCS 8x, NIFTYBEES 10x), so only candles fetched soon after their session are as traded.
 MAX_FETCH_DELAY = timedelta(days=10)
+# A candle fetched before this time on its own session day may not carry NSE's official close yet
+# (closing process ends about 16:00 IST; unproven for SmartAPI, so wait until the bhavcopy is out).
+FINAL_AFTER = clock_time(18, 0)
+CLOSE_TOLERANCE = 0.01  # rupees
+VOLUME_TOLERANCE = 1  # shares
 RETRY_STATUSES = frozenset({403, 429})
 RETRY_WAITS = (5.0, 15.0, 30.0)  # seconds before each retry of a rate-limited candle request
 MAX_ERROR_BODY = 4096  # bytes of an error reply kept
@@ -295,8 +301,10 @@ def candles_frame(
     for row in rows:
         if not isinstance(row, list) or len(row) != CANDLE_FIELDS:
             raise SmartApiError(f"{symbol}: malformed candle {row!r}")
-        stamp = datetime.fromisoformat(str(row[0])).astimezone(IST)
-        day = stamp.date()
+        stamp = datetime.fromisoformat(str(row[0]))
+        if stamp.tzinfo is None:
+            raise SmartApiError(f"{symbol}: candle timestamp {row[0]!r} has no time zone")
+        day = stamp.astimezone(IST).date()
         if day not in sessions:
             continue
         o, h, lo, c = (float(v) for v in row[1:5])
@@ -328,7 +336,10 @@ def tokens_from_scrip_master(content: bytes) -> dict[str, str]:
     for item in json.loads(content):
         name = str(item.get("symbol", ""))
         if str(item.get("exch_seg", "")).upper() == "NSE" and name.endswith("-EQ"):
-            tokens[name.removesuffix("-EQ")] = str(item["token"])
+            symbol = name.removesuffix("-EQ")
+            if symbol in tokens:
+                raise SmartApiError(f"scrip master lists {symbol} twice; refusing to guess")
+            tokens[symbol] = str(item["token"])
     return tokens
 
 
@@ -376,6 +387,14 @@ def store_broker_prices(frame: pl.DataFrame, data_dir: Path) -> int:
             f"{late} candles were fetched more than {MAX_FETCH_DELAY.days} days after their "
             "session; SmartAPI history is split-adjusted, use the bhavcopy for old sessions"
         )
+    ist_offset = IST.utcoffset(None) or timedelta(0)
+    after_midnight = timedelta(hours=FINAL_AFTER.hour, minutes=FINAL_AFTER.minute) - ist_offset
+    final_from = pl.col("date").cast(pl.Datetime("us", "UTC")) + pl.lit(after_midnight)
+    if early := frame.filter(pl.col("fetched_at") < final_from).height:
+        raise SmartApiError(
+            f"{early} candles were fetched before {FINAL_AFTER:%H:%M} IST on their session day; "
+            "the close may not be final yet"
+        )
     added = 0
     for (year,), part in frame.group_by(pl.col("date").dt.year()):
         target = _year_file(data_dir, int(str(year)))
@@ -384,6 +403,7 @@ def store_broker_prices(frame: pl.DataFrame, data_dir: Path) -> int:
             if target.exists()
             else pl.DataFrame(schema=BROKER_SCHEMA)
         )
+        _refuse_restated(part, stored)
         new = part.join(stored.select(KEY), on=KEY, how="anti")
         if new.is_empty():
             continue
@@ -393,6 +413,30 @@ def store_broker_prices(frame: pl.DataFrame, data_dir: Path) -> int:
         os.replace(temporary, target)
         added += new.height
     return added
+
+
+def differs(
+    close: pl.Expr, other_close: pl.Expr, volume: pl.Expr, other_volume: pl.Expr
+) -> pl.Expr:
+    """True where two candles for the same day disagree beyond a paisa or a share."""
+    return ((close - other_close).abs() > CLOSE_TOLERANCE) | (
+        (volume - other_volume).abs() > VOLUME_TOLERANCE
+    )
+
+
+def _refuse_restated(new: pl.DataFrame, stored: pl.DataFrame) -> None:
+    """A stored candle never changes. A different value for it means SmartAPI restated history
+    (a split or bonus went ex, or the first close was provisional): stop rather than drop it."""
+    both = new.join(stored, on=KEY, suffix="_stored")
+    changed = both.filter(
+        differs(pl.col("close"), pl.col("close_stored"), pl.col("volume"), pl.col("volume_stored"))
+    )
+    if not changed.is_empty():
+        first = changed.row(0, named=True)
+        raise SmartApiError(
+            f"{changed.height} stored candles restated by SmartAPI, e.g. {first['symbol']} "
+            f"{first['date']}: close {first['close_stored']} -> {first['close']}"
+        )
 
 
 def cross_check(data_dir: Path, broker: pl.DataFrame | None = None) -> pl.DataFrame:
