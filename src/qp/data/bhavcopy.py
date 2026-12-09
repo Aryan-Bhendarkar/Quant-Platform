@@ -78,7 +78,7 @@ def _read_bytes(path: Path) -> bytes:
         return archive.read(names[0])
 
 
-def _date_in_name(name: str) -> date | None:
+def date_in_name(name: str) -> date | None:
     if match := OLD_NAME.search(name):
         return datetime.strptime(match[1].title(), "%d%b%Y").date()  # noqa: DTZ007
     if match := NEW_NAME.search(name):
@@ -131,7 +131,7 @@ def _check(frame: pl.DataFrame, name: str) -> None:
         raise BhavcopyError(f"{name}: missing values in required columns")
     if frame["date"].n_unique() != 1:
         raise BhavcopyError(f"{name}: more than one trade date")
-    expected = _date_in_name(name)
+    expected = date_in_name(name)
     if expected and frame["date"][0] != expected:
         raise BhavcopyError(f"{name}: holds {frame['date'][0]}, not the date in the file name")
     if frame.select(pl.any_horizontal(pl.col(*PRICES) <= 0).any()).item():

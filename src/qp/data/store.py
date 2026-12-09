@@ -28,6 +28,14 @@ def read_prices(data_dir: Path) -> pl.DataFrame:
     return pl.concat([pl.read_parquet(file, hive_partitioning=False) for file in files])
 
 
+def has_day(data_dir: Path, day: date) -> bool:
+    target = _year_file(data_dir, day.year)
+    if not target.exists():
+        return False
+    dates = pl.read_parquet(target, columns=["date"], hive_partitioning=False)["date"]
+    return bool((dates == day).any())
+
+
 def import_file(path: Path, data_dir: Path) -> int:
     """Add one bhavcopy to the store. Returns rows added: 0 if the day is already stored."""
     new = parse(path).sort(KEY)

@@ -15,6 +15,7 @@ from qp import __version__
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.store import ConflictError, import_file
+from qp.data.update import MissingDataError, update_day
 
 app = typer.Typer(help="Quant platform command-line tool.", no_args_is_help=True)
 run_app = typer.Typer(help="Scheduled jobs.", no_args_is_help=True)
@@ -46,6 +47,25 @@ def import_data(
             typer.echo(f"{file.name}: {added} rows added" if added else f"{file.name}: unchanged")
     if failed or not files:
         raise typer.Exit(1)
+
+
+@data_app.command("update")
+def update_data(
+    day: Annotated[
+        datetime, typer.Option("--date", formats=["%Y-%m-%d"], help="Session date, YYYY-MM-DD.")
+    ],
+) -> None:
+    """Import one session's bhavcopy from the inbox folder."""
+    data_dir = os.environ.get("QP_DATA_DIR")
+    if not data_dir:
+        typer.echo("QP_DATA_DIR is not set", err=True)
+        raise typer.Exit(1)
+    try:
+        added = update_day(Path(data_dir), day.date())
+    except (MissingDataError, BhavcopyError, ConflictError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"{day:%Y-%m-%d}: {added} rows added" if added else f"{day:%Y-%m-%d}: unchanged")
 
 
 @app.callback()
