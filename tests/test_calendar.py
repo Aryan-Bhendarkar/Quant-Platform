@@ -103,3 +103,9 @@ def test_published_2026_calendar() -> None:
     assert real.is_session(date(2026, 11, 8))  # Muhurat Sunday
     # 261 weekdays - 16 holidays + 2 weekend sessions
     assert len(real.sessions_between(date(2026, 1, 1), date(2026, 12, 31))) + 1 == 247
+
+
+def test_previous_session_skips_holidays_and_weekends() -> None:
+    calendar = NseCalendar.load()
+    assert calendar.previous_session(date(2026, 12, 28)) == date(2026, 12, 24)  # 25th holiday
+    assert calendar.previous_session(date(2026, 11, 9)) == date(2026, 11, 8)  # Muhurat Sunday

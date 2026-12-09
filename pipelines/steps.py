@@ -4,6 +4,7 @@ A step with `run=None` is not built yet: it is skipped, and so is every step tha
 Later tickets replace `None` with the real function.
 """
 
+import logging
 import shutil
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -15,15 +16,26 @@ import yaml
 
 from qp.data.broker_jobs import CandleSource, daily_symbols, fetch_broker_sessions
 from qp.data.calendar import IST
+from qp.data.nse_mcp import (
+    CheckReport,
+    NseMcp,
+    NseMcpError,
+    check_closes,
+    stored_closes,
+    write_report,
+)
 from qp.data.smartapi import (
     FINAL_AFTER,
     Credentials,
     SmartApiClient,
     SmartApiError,
     download_scrip_master,
+    read_broker_prices,
 )
+from qp.data.store import read_prices
 from qp.data.update import MissingDataError, update_day
 
+log = logging.getLogger("qp.daily")
 MIN_FREE_BYTES = 1_000_000_000
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 
@@ -66,6 +78,8 @@ def default_steps(
     broker: BrokerFactory | None = None,
     etfs: Sequence[str] | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(IST),
+    nse: Callable[[], NseMcp] | None = None,
+    previous_session: Callable[[date], date] | None = None,
 ) -> list[Step]:
     """`sessions_through(day)` gives `day` and every later completed session, so one SmartAPI
     request per symbol covers a whole catch-up."""
@@ -101,9 +115,35 @@ def default_steps(
                 f"after {FINAL_AFTER:%H:%M} IST"
             )
 
+    def nse_check(session: date) -> None:
+        """Compare the previous session's stored closes with NSE's MCP server (it lags a day)."""
+        if nse is None or previous_session is None:
+            return
+        target = previous_session(session)
+        folder = data_dir / "checks" / "nse_mcp"
+        stored = stored_closes(read_prices(data_dir), read_broker_prices(data_dir), target)
+        if stored.is_empty():
+            write_report(folder, CheckReport(target), "skipped", "no stored closes")
+            return
+        try:
+            report = check_closes(nse(), stored, target)
+        except NseMcpError as error:  # a check, not a data source: do not block the run
+            log.warning("NSE MCP check skipped for %s: %s", target, error)
+            write_report(folder, CheckReport(target), "skipped", str(error))
+            return
+        if report.mismatches:
+            write_report(folder, report, "suspect")
+            raise RuntimeError(
+                f"{target}: stored closes differ from NSE for {len(report.mismatches)} symbols "
+                f"(stored, NSE): {report.mismatches}"
+            )
+        write_report(folder, report, "ok")
+
+    checking = nse is not None and previous_session is not None
     return [
         Step("health_check", health_check),
         Step("market_data", market_data, needs=("health_check",)),
+        Step("nse_check", nse_check if checking else None, needs=("market_data",)),
         Step("quality_checks", None, needs=("market_data",)),
         Step("features", None, needs=("quality_checks",)),
         Step("news", None, needs=("health_check",)),

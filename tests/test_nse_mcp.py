@@ -1,0 +1,268 @@
+"""Client for NSE's bhavcopy MCP server, and the nightly close cross-check. No network.
+
+Fixtures in tests/fixtures/nse_mcp/ keep the recorded response shapes; their values are made up.
+"""
+
+import json
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pytest
+
+from pipelines.steps import default_steps
+from qp.data import nse_mcp
+from qp.data.calendar import IST
+from qp.data.nse_mcp import NseMcp, NseMcpError, check_closes
+from qp.data.store import import_file
+from test_prices import NEW_HEADER, NEW_ROW, write
+
+FIXTURES = Path(__file__).parent / "fixtures" / "nse_mcp"
+TODAY = date(2030, 1, 6)
+SESSION = date(2030, 1, 3)
+
+
+def recorded(name: str) -> dict[str, Any]:
+    return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def envelope(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"isError": is_error, "content": [{"type": "text", "text": text}]},
+    }
+
+
+class Transport:
+    """Answers by tool name; records every request body."""
+
+    def __init__(self, replies: dict[str, Any]) -> None:
+        self.replies = replies
+        self.bodies: list[dict[str, Any]] = []
+
+    def __call__(self, url: str, body: dict[str, Any]) -> Any:
+        self.bodies.append(body)
+        reply = self.replies[body["params"]["name"]]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def client(transport: Any, tmp: Path | None = None, sleeps: list[float] | None = None) -> NseMcp:
+    ticks = iter(float(n) for n in range(10_000))
+    return NseMcp(
+        tmp,
+        transport=transport,
+        clock=lambda: next(ticks),
+        sleep=(sleeps if sleeps is not None else []).append,
+        today=lambda: TODAY,
+    )
+
+
+def test_stock_history_keeps_only_eq_rows() -> None:
+    transport = Transport({"get_stock_history": recorded("stock_history")})
+    frame = client(transport).stock_history("AAA", end=SESSION, months=1)
+    assert frame["series"].unique().to_list() == ["EQ"]
+    assert frame.select("date", "close", "volume").rows() == [
+        (date(2030, 1, 2), 101.05, 1000),
+        (date(2030, 1, 3), 102.4, 1500),
+    ]
+    assert transport.bodies[0]["method"] == "tools/call"
+    assert transport.bodies[0]["params"] == {
+        "name": "get_stock_history",
+        "arguments": {"symbol": "AAA", "months": 1, "endDate": "2030-01-03"},
+    }
+
+
+def test_limits_per_call_are_enforced_before_any_request() -> None:
+    transport = Transport({})
+    api = client(transport)
+    with pytest.raises(NseMcpError, match="3 months"):
+        api.stock_history("AAA", end=SESSION, months=4)
+    with pytest.raises(NseMcpError, match="50"):
+        api.bulk_quote([f"S{n}" for n in range(51)])
+    assert transport.bodies == []
+
+
+@pytest.mark.parametrize("tool", ["force_gc", "get_something_new"])
+def test_only_listed_read_tools_can_be_called(tool: str) -> None:
+    transport = Transport({})
+    with pytest.raises(NseMcpError, match="not allowed"):
+        client(transport).call(tool, {})
+    assert transport.bodies == []
+
+
+def test_calls_are_at_most_one_per_second() -> None:
+    sleeps: list[float] = []
+    api = client(Transport({"get_market_breadth": envelope({"advances": 1})}), sleeps=sleeps)
+    for day in (1, 2, 3):
+        api.market_breadth(date(2030, 1, day))
+    assert sleeps and all(0 < pause <= nse_mcp.MIN_INTERVAL for pause in sleeps)
+
+
+def test_network_errors_are_retried_with_backoff_then_reported() -> None:
+    attempts: list[int] = []
+
+    def flaky(url: str, body: dict[str, Any]) -> Any:
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise OSError("reset")
+        return envelope({"advances": 5})
+
+    sleeps: list[float] = []
+    assert client(flaky, sleeps=sleeps).market_breadth(SESSION) == {"advances": 5}
+    assert [s for s in sleeps if s >= 1] == list(nse_mcp.RETRY_WAITS[:2])
+
+    def down(url: str, body: dict[str, Any]) -> Any:
+        raise OSError("down")
+
+    with pytest.raises(NseMcpError, match="unreachable"):
+        client(down).market_breadth(SESSION)
+
+
+def test_tool_errors_are_reported() -> None:
+    api = client(Transport({"get_market_mood": envelope("no data", is_error=True)}))
+    with pytest.raises(NseMcpError, match="no data"):
+        api.market_mood(SESSION)
+    rpc = client(
+        Transport({"get_market_mood": {"jsonrpc": "2.0", "id": 1, "error": {"message": "bad"}}})
+    )
+    with pytest.raises(NseMcpError, match="bad"):
+        rpc.market_mood(SESSION)
+
+
+def test_corporate_action_lookup_failures_are_errors_not_empty() -> None:
+    api = client(Transport({"get_corporate_actions": envelope({"error": "NSE lookup failed"})}))
+    with pytest.raises(NseMcpError, match="lookup failed"):
+        api.corporate_actions("AAA", date(2029, 1, 1), SESSION)
+
+
+def test_corporate_actions_follow_the_recorded_shape() -> None:
+    reply = {
+        "symbol": "AAA",
+        "count": 1,
+        "actions": [
+            {
+                "exDate": "2030-01-02",
+                "actionType": "BONUS",
+                "purpose": "Bonus 1:1",
+                "adjustmentFactor": 0.5,
+            }
+        ],
+    }
+    api = client(Transport({"get_corporate_actions": envelope(reply)}))
+    actions = api.corporate_actions("AAA", date(2029, 1, 1), SESSION)
+    assert actions == reply["actions"]
+
+
+def test_past_dated_answers_are_cached_and_latest_ones_are_not(tmp_path: Path) -> None:
+    first = Transport(
+        {"get_stock_history": recorded("stock_history"), "get_bulk_quote": recorded("bulk_quote")}
+    )
+    api = client(first, tmp_path)
+    api.stock_history("AAA", end=SESSION, months=1)
+    api.bulk_quote(["AAA"])
+    down = Transport({"get_stock_history": OSError("down"), "get_bulk_quote": OSError("down")})
+    again = client(down, tmp_path)
+    assert again.stock_history("AAA", end=SESSION, months=1).height == 2  # from the cache
+    with pytest.raises(NseMcpError):
+        again.bulk_quote(["AAA"])  # "latest" answers change: never cached
+    assert len(down.bodies) == 3  # one bulk-quote call, retried
+
+
+def stored(close: float = 102.4, volume: int = 1500) -> pl.DataFrame:
+    return pl.DataFrame({"symbol": ["AAA"], "close": [close], "volume": [volume]})
+
+
+def test_matching_closes_pass() -> None:
+    api = client(Transport({"get_bulk_quote": recorded("bulk_quote")}))
+    report = check_closes(api, stored(), SESSION)
+    assert (report.checked, report.mismatches, report.unverified) == (1, {}, [])
+
+
+@pytest.mark.leakage
+def test_a_bulk_quote_mismatch_is_rechecked_on_eq_history_before_failing() -> None:
+    bulk = recorded("bulk_quote")
+    text = bulk["result"]["content"][0]["text"].replace("102.4", "5.0")  # another series' quote
+    bulk["result"]["content"][0]["text"] = text
+    api = client(
+        Transport({"get_bulk_quote": bulk, "get_stock_history": recorded("stock_history")})
+    )
+    report = check_closes(api, stored(), SESSION)
+    assert report.mismatches == {}
+    assert report.checked == 1
+
+
+@pytest.mark.leakage
+def test_a_confirmed_mismatch_is_reported() -> None:
+    api = client(
+        Transport(
+            {
+                "get_bulk_quote": recorded("bulk_quote"),
+                "get_stock_history": recorded("stock_history"),
+            }
+        )
+    )
+    report = check_closes(api, stored(close=110.0), SESSION)
+    assert report.mismatches == {"AAA": (110.0, 102.4)}
+
+
+def test_quotes_for_another_day_or_unknown_symbols_are_unverified() -> None:
+    api = client(Transport({"get_bulk_quote": recorded("bulk_quote")}))
+    frame = pl.DataFrame({"symbol": ["OLD", "NONE"], "close": [50.0, 1.0], "volume": [100, 1]})
+    report = check_closes(api, frame, SESSION)
+    assert report.checked == 0
+    assert sorted(report.unverified) == ["NONE", "OLD"]
+
+
+def nse_step(data: Path, transport: Any) -> Any:
+    steps = default_steps(
+        data,
+        nse=lambda: client(transport, data / "cache"),
+        previous_session=lambda day: SESSION,
+        now=lambda: datetime(2030, 1, 6, 19, 30, tzinfo=IST),
+    )
+    run = next(s for s in steps if s.name == "nse_check").run
+    assert run is not None
+    return run
+
+
+def seed(data: Path, close: str) -> None:
+    row = (
+        NEW_ROW.replace("2026-12-07,2026-12-07", "2030-01-03,2030-01-03")
+        .replace(",21.00,21.05,20.50,", f",{close},21.05,20.50,")
+        .replace(",22.00,19.00,", ",200.00,19.00,")
+        .replace(",500,", ",1500,")
+    )
+    import_file(write(data / "BhavCopy_NSE_CM_0_0_0_20300103_F_0000.csv", NEW_HEADER, row), data)
+
+
+def test_nightly_step_passes_and_writes_its_report(tmp_path: Path) -> None:
+    seed(tmp_path, "102.40")
+    run = nse_step(tmp_path, Transport({"get_bulk_quote": recorded("bulk_quote")}))
+    run(TODAY)
+    report = json.loads((tmp_path / "checks" / "nse_mcp" / "2030-01-03.json").read_text())
+    assert report["status"] == "ok"
+    assert report["checked"] == 1
+
+
+@pytest.mark.leakage
+def test_nightly_step_fails_the_run_on_a_confirmed_mismatch(tmp_path: Path) -> None:
+    seed(tmp_path, "110.00")
+    transport = Transport(
+        {"get_bulk_quote": recorded("bulk_quote"), "get_stock_history": recorded("stock_history")}
+    )
+    with pytest.raises(RuntimeError, match="AAA"):
+        nse_step(tmp_path, transport)(TODAY)
+    report = json.loads((tmp_path / "checks" / "nse_mcp" / "2030-01-03.json").read_text())
+    assert report["status"] == "suspect"
+
+
+def test_nightly_step_skips_when_nse_is_unreachable(tmp_path: Path) -> None:
+    seed(tmp_path, "102.40")
+    nse_step(tmp_path, Transport({"get_bulk_quote": OSError("down")}))(TODAY)
+    report = json.loads((tmp_path / "checks" / "nse_mcp" / "2030-01-03.json").read_text())
+    assert report["status"] == "skipped"

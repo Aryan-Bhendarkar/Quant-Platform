@@ -79,6 +79,14 @@ class NseCalendar:
                 return day
         raise CalendarError(f"no session in the {MAX_GAP_DAYS} days after {after}")
 
+    def previous_session(self, before: date) -> date:
+        day = before
+        for _ in range(MAX_GAP_DAYS):
+            day -= timedelta(days=1)
+            if self.is_session(day):
+                return day
+        raise CalendarError(f"no session in the {MAX_GAP_DAYS} days before {before}")
+
     def sessions_between(self, after: date, until: date) -> list[date]:
         """Sessions in (after, until], oldest first."""
         days = (after + timedelta(days=n) for n in range(1, (until - after).days + 1))
