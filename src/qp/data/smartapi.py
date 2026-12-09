@@ -40,6 +40,11 @@ SCRIP_MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/Open
 MAX_DAYS_PER_REQUEST = 2000  # ONE_DAY interval
 MIN_CANDLE_INTERVAL = 1.8  # seconds; documented limits 2/s, 40/min, 2,000/h (the tightest)
 TIMEOUT_SECONDS = 20
+RETRY_STATUSES = frozenset({403, 429})
+RETRY_WAITS = (5.0, 15.0, 30.0)  # seconds before each retry of a rate-limited candle request
+MAX_ERROR_BODY = 4096  # bytes of an error reply kept
+MAX_ERROR_TEXT = 160  # characters of a non-JSON error reply shown
+USER_AGENT = "qp/0.1 (personal research)"
 CANDLE_FIELDS = 6  # timestamp, open, high, low, close, volume
 ENV_NAMES = {
     "api_key": "SMARTAPI_API_KEY",
@@ -69,6 +74,10 @@ Transport = Callable[[str, dict[str, str], dict[str, Any]], Any]
 class SmartApiError(Exception):
     """A SmartAPI call failed. The message never contains credentials or tokens."""
 
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 @dataclass(frozen=True)
 class Credentials:
@@ -96,12 +105,36 @@ def totp(secret_base32: str, now: datetime, digits: int = 6, step: int = 30) -> 
     return str(code % 10**digits).zfill(digits)
 
 
+class HttpStatusError(Exception):
+    """A non-2xx reply. Holds the server's body so its message can be shown (masked)."""
+
+    def __init__(self, status: int, body: bytes) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.body = body
+
+
 def _post_json(url: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
     request = urllib.request.Request(  # noqa: S310 (fixed https URL)
         url, data=json.dumps(body).encode(), headers=headers, method="POST"
     )
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
-        return json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        raise HttpStatusError(error.code, error.read()[:MAX_ERROR_BODY]) from None
+
+
+def _server_detail(body: bytes) -> str:
+    """The API's message and error code if the body is JSON, else a short text excerpt."""
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return f"{parsed.get('message', '')} {parsed.get('errorcode', '')}".strip()
+    text = body.decode("utf-8", errors="replace")
+    return " ".join(text.split())[:MAX_ERROR_TEXT]
 
 
 def _local_ip() -> str:
@@ -151,6 +184,7 @@ class SmartApiClient:
         local_ip = _local_ip()
         headers = {
             "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
             "Accept": "application/json",
             "X-UserType": "USER",
             "X-SourceID": "WEB",
@@ -165,17 +199,28 @@ class SmartApiClient:
             headers["Authorization"] = f"Bearer {self._jwt}"
         return headers
 
+    def _mask(self, text: str) -> str:
+        """Remove any credential or session token the server may have echoed back."""
+        c = self._credentials
+        for secret in (c.api_key, c.pin, c.totp_secret, c.client_code, self._jwt):
+            if secret:
+                text = text.replace(secret, "***")
+        return text
+
     def _call(self, path: str, body: dict[str, Any]) -> Any:
         try:
             reply = self._transport(ROOT + path, self._headers(), body)
-        except urllib.error.HTTPError as error:
-            raise SmartApiError(f"{path}: HTTP {error.code}") from None
+        except HttpStatusError as error:
+            detail = self._mask(_server_detail(error.body))
+            raise SmartApiError(
+                f"{path}: HTTP {error.status} {detail}".strip(), status=error.status
+            ) from None
         except (OSError, ValueError) as error:
             raise SmartApiError(f"{path}: {type(error).__name__}") from None
         if not isinstance(reply, dict) or reply.get("status") is not True:
             message = reply.get("message", "") if isinstance(reply, dict) else "not JSON"
             code = reply.get("errorcode", "") if isinstance(reply, dict) else ""
-            raise SmartApiError(f"{path}: {message} {code}".strip())
+            raise SmartApiError(self._mask(f"{path}: {message} {code}".strip()))
         return reply.get("data")
 
     def login(self) -> None:
@@ -200,17 +245,24 @@ class SmartApiClient:
             wait = MIN_CANDLE_INTERVAL - (self._clock() - self._last_candle_call)
             if wait > 0:
                 self._sleep(wait)
-        self._last_candle_call = self._clock()
-        data = self._call(
-            CANDLES,
-            {
-                "exchange": "NSE",
-                "symboltoken": token,
-                "interval": "ONE_DAY",
-                "fromdate": f"{start:%Y-%m-%d} 00:00",
-                "todate": f"{end:%Y-%m-%d} 23:59",
-            },
-        )
+        body = {
+            "exchange": "NSE",
+            "symboltoken": token,
+            "interval": "ONE_DAY",
+            "fromdate": f"{start:%Y-%m-%d} 00:00",
+            "todate": f"{end:%Y-%m-%d} 23:59",
+        }
+        data: Any = None
+        for retry_wait in (*RETRY_WAITS, None):
+            self._last_candle_call = self._clock()
+            try:
+                data = self._call(CANDLES, body)
+                break
+            except SmartApiError as error:
+                # SmartAPI answers 403 "exceeding access rate" even at low rates; wait and retry
+                if error.status not in RETRY_STATUSES or retry_wait is None:
+                    raise
+                self._sleep(retry_wait)
         if data is None:
             return []
         if not isinstance(data, list):

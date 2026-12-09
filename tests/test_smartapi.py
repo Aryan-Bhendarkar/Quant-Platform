@@ -145,6 +145,66 @@ def test_transport_failures_never_carry_secrets() -> None:
     assert error.value.__cause__ is None
 
 
+def test_http_errors_show_the_server_message_with_secrets_masked() -> None:
+    def denied(url: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+        reply = b'{"message": "Access denied for key-S3CR3T1", "errorcode": "AB1004"}'
+        raise smartapi.HttpStatusError(403, reply)
+
+    with pytest.raises(SmartApiError) as error:
+        SmartApiClient(CREDS, transport=denied).login()
+    text = str(error.value)
+    assert "HTTP 403" in text
+    assert "Access denied" in text
+    assert "AB1004" in text
+    assert "S3CR3T" not in text
+
+
+def test_non_json_error_bodies_are_shortened_and_masked() -> None:
+    def denied(url: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+        raise smartapi.HttpStatusError(403, b"<html>blocked pin-S3CR3T2 " + b"x" * 500)
+
+    with pytest.raises(SmartApiError) as error:
+        SmartApiClient(CREDS, transport=denied).login()
+    assert "S3CR3T" not in str(error.value)
+    assert len(str(error.value)) < 300
+
+
+def test_rate_limited_candle_calls_are_retried_with_backoff() -> None:
+    replies: list[Any] = [smartapi.HttpStatusError(403, b"{}")] * 2 + [CANDLES_OK]
+
+    def flaky(url: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+        if url.endswith("loginByPassword"):
+            return LOGIN_OK
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    sleeps: list[float] = []
+    api = SmartApiClient(CREDS, transport=flaky, sleep=sleeps.append)
+    api.login()
+    assert len(api.daily_candles("2885", DAY, DAY)) == 2
+    assert sleeps == list(smartapi.RETRY_WAITS[:2])
+
+
+def test_rate_limit_retries_give_up_with_the_last_error() -> None:
+    def always_denied(url: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+        if url.endswith("loginByPassword"):
+            return LOGIN_OK
+        raise smartapi.HttpStatusError(403, b'{"message": "exceeding access rate"}')
+
+    api = SmartApiClient(CREDS, transport=always_denied, sleep=lambda _: None)
+    api.login()
+    with pytest.raises(SmartApiError, match="exceeding access rate"):
+        api.daily_candles("2885", DAY, DAY)
+
+
+def test_requests_identify_the_client() -> None:
+    transport = FakeTransport({"loginByPassword": LOGIN_OK})
+    client(transport).login()
+    assert transport.calls[0][1]["User-Agent"].startswith("qp/")
+
+
 def test_candle_calls_are_throttled_to_the_documented_limit() -> None:
     transport = FakeTransport({"loginByPassword": LOGIN_OK, "getCandleData": CANDLES_OK})
     sleeps: list[float] = []
