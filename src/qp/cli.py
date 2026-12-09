@@ -2,16 +2,19 @@
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
+import polars as pl
 import typer
+from dotenv import load_dotenv
 
 from pipelines import notify
 from pipelines.daily import RunContext, max_pending_sessions, run_daily
 from pipelines.steps import default_steps
 from qp import __version__
+from qp.data import smartapi
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.store import ConflictError, import_file
@@ -66,6 +69,46 @@ def update_data(
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     typer.echo(f"{day:%Y-%m-%d}: {added} rows added" if added else f"{day:%Y-%m-%d}: unchanged")
+
+
+@data_app.command("broker")
+def broker_data(
+    symbols: Annotated[str, typer.Option(help="Comma-separated NSE symbols, e.g. NIFTYBEES,TCS.")],
+    start: Annotated[datetime, typer.Option("--from", formats=["%Y-%m-%d"])],
+    end: Annotated[datetime, typer.Option("--to", formats=["%Y-%m-%d"])],
+) -> None:
+    """Fetch SmartAPI daily candles into prices_broker and compare them with the bhavcopy."""
+    load_dotenv()  # the repo's .env, if present; values are never printed
+    data_dir = os.environ.get("QP_DATA_DIR")
+    if not data_dir:
+        typer.echo("QP_DATA_DIR is not set", err=True)
+        raise typer.Exit(1)
+    first, last = start.date(), end.date()
+    completed = NseCalendar.load().last_completed_session(datetime.now(IST))
+    if last > completed or first > last:
+        typer.echo(f"FAILED: --to must be on or before {completed}, and after --from", err=True)
+        raise typer.Exit(1)
+    wanted = {s.strip().upper() for s in symbols.split(",") if s.strip()}
+    days = {first + timedelta(days=n) for n in range((last - first).days + 1)}
+    try:
+        credentials = smartapi.Credentials.from_env()
+        tokens = smartapi.download_scrip_master(Path(data_dir), datetime.now(IST).date())
+        with smartapi.SmartApiClient(credentials) as api:
+            frame, unknown = smartapi.fetch_sessions(api, tokens, wanted, days)
+    except smartapi.SmartApiError as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    added = smartapi.store_broker_prices(frame, Path(data_dir))
+    typer.echo(f"{frame.height} candles fetched, {added} rows added")
+    if unknown:
+        typer.echo(f"not in the scrip master: {', '.join(unknown)}", err=True)
+    report = smartapi.cross_check(Path(data_dir)).filter(
+        pl.col("symbol").is_in(list(wanted)) & pl.col("date").is_between(first, last)
+    )
+    with pl.Config(tbl_rows=-1, tbl_hide_dataframe_shape=True):
+        typer.echo(report if report.height else "no bhavcopy rows to compare in that range")
+    if unknown:
+        raise typer.Exit(1)
 
 
 @app.callback()

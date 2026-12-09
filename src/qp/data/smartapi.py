@@ -1,0 +1,360 @@
+"""Angel One SmartAPI daily candles, stored apart from the bhavcopy (ADR 0013).
+
+A small client of our own instead of the `smartapi-python` SDK: the SDK writes request headers and
+bodies (API key, PIN, TOTP) to a log file on errors, which CLAUDE.md rule 7 forbids. Endpoints,
+headers, limits and the response shape follow the official docs (smartapi.angelbroking.com/docs:
+User, Historical, Instruments, RateLimit), read on 2026-12-09.
+
+Errors carry only the API's own message and error code, never a header, body or token.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import socket
+import struct
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Self
+
+import polars as pl
+
+from qp.data.bhavcopy import SCHEMA as BHAVCOPY_SCHEMA
+from qp.data.calendar import CLOSE_KNOWN_AT, IST
+from qp.data.store import read_prices
+
+ROOT = "https://apiconnect.angelone.in"
+LOGIN = "/rest/auth/angelbroking/user/v1/loginByPassword"
+LOGOUT = "/rest/secure/angelbroking/user/v1/logout"
+CANDLES = "/rest/secure/angelbroking/historical/v1/getCandleData"
+SCRIP_MASTER_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json"
+MAX_DAYS_PER_REQUEST = 2000  # ONE_DAY interval
+MIN_CANDLE_INTERVAL = 1.5  # seconds; documented limit is 2/s, 40/min, 2000/h
+TIMEOUT_SECONDS = 20
+CANDLE_FIELDS = 6  # timestamp, open, high, low, close, volume
+ENV_NAMES = {
+    "api_key": "SMARTAPI_API_KEY",
+    "client_code": "SMARTAPI_CLIENT_CODE",
+    "pin": "SMARTAPI_PIN",
+    "totp_secret": "SMARTAPI_TOTP_SECRET",
+}
+BROKER_SCHEMA: dict[str, pl.DataType] = {
+    "date": pl.Date(),
+    "symbol": pl.String(),
+    "series": pl.String(),
+    "token": pl.String(),
+    "open": pl.Float64(),
+    "high": pl.Float64(),
+    "low": pl.Float64(),
+    "close": pl.Float64(),
+    "volume": pl.Int64(),
+    "source": pl.String(),
+    "as_of": BHAVCOPY_SCHEMA["as_of"],
+    "fetched_at": pl.Datetime("us", "UTC"),
+}
+KEY = ["date", "symbol", "series"]
+
+Transport = Callable[[str, dict[str, str], dict[str, Any]], Any]
+
+
+class SmartApiError(Exception):
+    """A SmartAPI call failed. The message never contains credentials or tokens."""
+
+
+@dataclass(frozen=True)
+class Credentials:
+    api_key: str = field(repr=False)
+    client_code: str = field(repr=False)
+    pin: str = field(repr=False)
+    totp_secret: str = field(repr=False)
+
+    @classmethod
+    def from_env(cls) -> Self:
+        values = {key: os.environ.get(name, "") for key, name in ENV_NAMES.items()}
+        if missing := [ENV_NAMES[key] for key, value in values.items() if not value]:
+            raise SmartApiError(f"not set: {', '.join(missing)}")
+        return cls(**values)
+
+
+def totp(secret_base32: str, now: datetime, digits: int = 6, step: int = 30) -> str:
+    """RFC 6238 time-based one-time password (SHA-1), as authenticator apps compute it."""
+    secret = secret_base32.replace(" ", "").upper()
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    counter = int(now.timestamp()) // step
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(code % 10**digits).zfill(digits)
+
+
+def _post_json(url: str, headers: dict[str, str], body: dict[str, Any]) -> Any:
+    request = urllib.request.Request(  # noqa: S310 (fixed https URL)
+        url, data=json.dumps(body).encode(), headers=headers, method="POST"
+    )
+    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _local_ip() -> str:
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except OSError:
+        return "127.0.0.1"
+
+
+class SmartApiClient:
+    """Login, daily candles and logout. Use as a context manager so the session is closed."""
+
+    def __init__(
+        self,
+        credentials: Credentials,
+        *,
+        transport: Transport = _post_json,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._credentials = credentials
+        self._transport = transport
+        self._clock = clock
+        self._sleep = sleep
+        self._now = now
+        self._jwt: str | None = None
+        self._last_candle_call: float | None = None
+
+    def __enter__(self) -> Self:
+        self.login()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        if self._jwt is not None:
+            try:
+                self._call(LOGOUT, {"clientcode": self._credentials.client_code})
+            finally:
+                self._jwt = None
+
+    def _headers(self) -> dict[str, str]:
+        local_ip = _local_ip()
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-UserType": "USER",
+            "X-SourceID": "WEB",
+            "X-ClientLocalIP": local_ip,
+            "X-ClientPublicIP": os.environ.get("SMARTAPI_PUBLIC_IP", local_ip),
+            "X-MACAddress": ":".join(
+                f"{(uuid.getnode() >> s) & 0xFF:02x}" for s in range(40, -1, -8)
+            ),
+            "X-PrivateKey": self._credentials.api_key,
+        }
+        if self._jwt is not None:
+            headers["Authorization"] = f"Bearer {self._jwt}"
+        return headers
+
+    def _call(self, path: str, body: dict[str, Any]) -> Any:
+        try:
+            reply = self._transport(ROOT + path, self._headers(), body)
+        except urllib.error.HTTPError as error:
+            raise SmartApiError(f"{path}: HTTP {error.code}") from None
+        except (OSError, ValueError) as error:
+            raise SmartApiError(f"{path}: {type(error).__name__}") from None
+        if not isinstance(reply, dict) or reply.get("status") is not True:
+            message = reply.get("message", "") if isinstance(reply, dict) else "not JSON"
+            code = reply.get("errorcode", "") if isinstance(reply, dict) else ""
+            raise SmartApiError(f"{path}: {message} {code}".strip())
+        return reply.get("data")
+
+    def login(self) -> None:
+        c = self._credentials
+        body = {
+            "clientcode": c.client_code,
+            "password": c.pin,
+            "totp": totp(c.totp_secret, self._now()),
+        }
+        data = self._call(LOGIN, body)
+        jwt = data.get("jwtToken") if isinstance(data, dict) else None
+        if not isinstance(jwt, str) or not jwt:
+            raise SmartApiError(f"{LOGIN}: no session token in the reply")
+        self._jwt = jwt
+
+    def daily_candles(self, token: str, start: date, end: date) -> list[list[Any]]:
+        if self._jwt is None:
+            raise SmartApiError("not logged in")
+        if (end - start).days + 1 > MAX_DAYS_PER_REQUEST:
+            raise SmartApiError(f"{start} to {end} exceeds {MAX_DAYS_PER_REQUEST} days per request")
+        if self._last_candle_call is not None:
+            wait = MIN_CANDLE_INTERVAL - (self._clock() - self._last_candle_call)
+            if wait > 0:
+                self._sleep(wait)
+        self._last_candle_call = self._clock()
+        data = self._call(
+            CANDLES,
+            {
+                "exchange": "NSE",
+                "symboltoken": token,
+                "interval": "ONE_DAY",
+                "fromdate": f"{start:%Y-%m-%d} 00:00",
+                "todate": f"{end:%Y-%m-%d} 23:59",
+            },
+        )
+        if data is None:
+            return []
+        if not isinstance(data, list):
+            raise SmartApiError(f"{CANDLES}: unexpected reply shape")
+        return data
+
+
+def candles_frame(
+    rows: list[list[Any]],
+    *,
+    symbol: str,
+    instrument: str,
+    sessions: Collection[date],
+    fetched_at: datetime,
+) -> pl.DataFrame:
+    """Daily candles as rows for `prices_broker`, keeping only the requested completed sessions."""
+    records = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != CANDLE_FIELDS:
+            raise SmartApiError(f"{symbol}: malformed candle {row!r}")
+        stamp = datetime.fromisoformat(str(row[0])).astimezone(IST)
+        day = stamp.date()
+        if day not in sessions:
+            continue
+        o, h, lo, c = (float(v) for v in row[1:5])
+        if min(o, h, lo, c) <= 0 or h < lo or not lo <= o <= h or not lo <= c <= h:
+            raise SmartApiError(f"{symbol} {day}: impossible prices {row[1:5]}")
+        known_at = datetime.combine(day, CLOSE_KNOWN_AT, IST).astimezone(UTC)
+        records.append(
+            {
+                "date": day,
+                "symbol": symbol,
+                "series": "EQ",
+                "token": instrument,
+                "open": o,
+                "high": h,
+                "low": lo,
+                "close": c,
+                "volume": int(row[5]),
+                "source": "smartapi",
+                "as_of": known_at,
+                "fetched_at": fetched_at.astimezone(UTC),
+            }
+        )
+    return pl.DataFrame(records, schema=BROKER_SCHEMA)
+
+
+def tokens_from_scrip_master(content: bytes) -> dict[str, str]:
+    """NSE cash-market `-EQ` symbols (stocks and ETFs) mapped to SmartAPI tokens."""
+    tokens: dict[str, str] = {}
+    for item in json.loads(content):
+        name = str(item.get("symbol", ""))
+        if str(item.get("exch_seg", "")).upper() == "NSE" and name.endswith("-EQ"):
+            tokens[name.removesuffix("-EQ")] = str(item["token"])
+    return tokens
+
+
+def download_scrip_master(data_dir: Path, today: date) -> dict[str, str]:
+    """Fetch the daily instrument list once per day and keep the raw file."""
+    folder = data_dir / "raw" / "smartapi"
+    target = folder / f"scrip_master_{today:%Y-%m-%d}.json"
+    if not target.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            with urllib.request.urlopen(SCRIP_MASTER_URL, timeout=60) as response:
+                content = response.read()
+        except OSError as error:
+            raise SmartApiError(f"scrip master: {type(error).__name__}") from None
+        temporary = target.with_suffix(".tmp")
+        temporary.write_bytes(content)
+        os.replace(temporary, target)
+    return tokens_from_scrip_master(target.read_bytes())
+
+
+def _year_file(data_dir: Path, year: int) -> Path:
+    return data_dir / "prices_broker" / f"year={year}" / "prices.parquet"
+
+
+def read_broker_prices(data_dir: Path) -> pl.DataFrame:
+    files = sorted((data_dir / "prices_broker").glob("year=*/prices.parquet"))
+    if not files:
+        return pl.DataFrame(schema=BROKER_SCHEMA)
+    return pl.concat([pl.read_parquet(file, hive_partitioning=False) for file in files])
+
+
+def store_broker_prices(frame: pl.DataFrame, data_dir: Path) -> int:
+    """Append new rows. A stored (date, symbol, series) is never replaced. Returns rows added."""
+    added = 0
+    for (year,), part in frame.group_by(pl.col("date").dt.year()):
+        target = _year_file(data_dir, int(str(year)))
+        stored = (
+            pl.read_parquet(target, hive_partitioning=False)
+            if target.exists()
+            else pl.DataFrame(schema=BROKER_SCHEMA)
+        )
+        new = part.join(stored.select(KEY), on=KEY, how="anti")
+        if new.is_empty():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(".tmp")
+        pl.concat([stored, new]).sort(KEY).write_parquet(temporary)
+        os.replace(temporary, target)
+        added += new.height
+    return added
+
+
+def cross_check(data_dir: Path) -> pl.DataFrame:
+    """Broker rows beside the bhavcopy row for the same day, symbol and series."""
+    broker = read_broker_prices(data_dir)
+    bhav = read_prices(data_dir).select(
+        *KEY, *(pl.col(c).alias(f"nse_{c}") for c in ("open", "high", "low", "close", "volume"))
+    )
+    joined = broker.join(bhav, on=KEY, how="inner")
+    return joined.select(
+        *KEY,
+        "close",
+        "nse_close",
+        (pl.col("close") - pl.col("nse_close")).alias("close_diff"),
+        ((pl.col("close") / pl.col("nse_close") - 1).abs()).alias("close_rel_diff"),
+        (pl.col("volume") - pl.col("nse_volume")).alias("volume_diff"),
+    ).sort(KEY)
+
+
+def fetch_sessions(
+    api: SmartApiClient,
+    tokens: Mapping[str, str],
+    symbols: Collection[str],
+    sessions: Collection[date],
+    *,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+) -> tuple[pl.DataFrame, list[str]]:
+    """Candles for `symbols` on `sessions`. Returns the rows and the symbols with no token."""
+    start, end = min(sessions), max(sessions)
+    frames, unknown = [], []
+    for symbol in sorted(symbols):
+        token = tokens.get(symbol)
+        if token is None:
+            unknown.append(symbol)
+            continue
+        rows = api.daily_candles(token, start, end)
+        frames.append(
+            candles_frame(
+                rows, symbol=symbol, instrument=token, sessions=set(sessions), fetched_at=now()
+            )
+        )
+    frame = pl.concat(frames) if frames else pl.DataFrame(schema=BROKER_SCHEMA)
+    return frame, unknown
