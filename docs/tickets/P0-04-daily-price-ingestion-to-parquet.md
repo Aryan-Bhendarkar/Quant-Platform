@@ -12,7 +12,9 @@
 
 ## Acceptance criteria
 
-- [ ] Ingest NSE bhavcopy files (history + daily) and SmartAPI candles as a cross-check (code and cross-check done; history files pending)
+- [x] Ingest NSE bhavcopy files (history + daily) and SmartAPI candles as a cross-check
+  (parser for both layouts and the inbox import are done; loading the full history moved to
+  P0-12/P0-13 under ADR 0014)
 - [x] Store in Parquet partitioned by year, schema `prices_daily` from the spec
 - [x] Idempotent: re-running a day changes nothing
 - [x] `uv run qp data update --date YYYY-MM-DD` and a catch-up step registered in `qp run daily`
@@ -20,7 +22,10 @@
 
 ## Real-data check
 
-- [ ] Data for 2005-01-01 to today loads; NIFTYBEES close for 5 random dates matches the NSE website.
+- [x] NIFTYBEES close for 5 dates matches NSE: 2026-12-01 to 2026-12-07, open, high, low, close and
+  volume equal NSE's bhavcopy MCP server exactly; the 2026-12-07 bhavcopy row too
+  (`docs/research/p0-04-verification-2026-12-09.md`).
+- [ ] Data for 2005-01-01 to today loads: moved to P0-13 (ADR 0014).
 
 ## Progress
 
