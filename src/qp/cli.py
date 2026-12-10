@@ -17,6 +17,7 @@ from qp import __version__
 from qp.data import smartapi
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
+from qp.data.nse_mcp import NseMcp
 from qp.data.store import ConflictError, import_file
 from qp.data.update import MissingDataError, update_day
 
@@ -154,6 +155,9 @@ def daily(
             Path(data_dir),
             sessions_through=lambda day: [day, *calendar.sessions_between(day, latest)],
             broker=smartapi_broker(Path(data_dir)),
+            nse=lambda: NseMcp(Path(data_dir) / "cache" / "nse_mcp"),
+            previous_session=calendar.previous_session,
+            latest=lambda: latest,
         ),
         max_pending=max_pending_sessions(),
         notify=notify.telegram,
