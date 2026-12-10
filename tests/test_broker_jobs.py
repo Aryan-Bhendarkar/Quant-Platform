@@ -11,6 +11,7 @@ from typing import Any, Self
 
 import pytest
 
+from qp.data import broker_jobs
 from qp.data.broker_jobs import FetchReport, daily_symbols, fetch_broker_sessions
 from qp.data.calendar import IST
 from qp.data.smartapi import SmartApiError, read_broker_prices
@@ -91,11 +92,12 @@ def fetch(
 
 def test_daily_symbols_are_top_traded_eq_stocks_plus_etfs(tmp_path: Path) -> None:
     seed_bhavcopy(tmp_path, tmp_path)
-    assert daily_symbols(tmp_path, ["NIFTYBEES"], top_n=1, on_or_before=TUE) == ["BBB", "NIFTYBEES"]
+    # ETFs first, then by traded value: the order the time budget fetches them in
+    assert daily_symbols(tmp_path, ["NIFTYBEES"], top_n=1, on_or_before=TUE) == ["NIFTYBEES", "BBB"]
     assert daily_symbols(tmp_path, ["NIFTYBEES"], top_n=5, on_or_before=TUE) == [
-        "AAA",
-        "BBB",
         "NIFTYBEES",
+        "BBB",
+        "AAA",
     ]
 
 
@@ -212,3 +214,45 @@ def test_rows_carry_the_fetch_time(tmp_path: Path) -> None:
     seed_bhavcopy(tmp_path, tmp_path)
     fetch(tmp_path, FakeSource(), ["AAA"], [TUE], FETCHED)
     assert read_broker_prices(tmp_path)["fetched_at"].to_list() == [FETCHED.astimezone(UTC)]
+
+
+def test_symbols_are_fetched_in_the_given_order(tmp_path: Path) -> None:
+    seed_bhavcopy(tmp_path, tmp_path)
+    source = FakeSource()
+    fetch(tmp_path, source, ["BBB", "AAA"], [TUE], FETCHED)
+    assert [token for token, _, _ in source.calls] == ["2", "1"]
+
+
+def test_the_time_budget_stops_new_requests_and_keeps_what_was_fetched(tmp_path: Path) -> None:
+    seed_bhavcopy(tmp_path, tmp_path)
+    ticks = iter([0.0, 0.0, 10_000.0, 10_000.0])  # start, before AAA, before BBB: over budget
+    source = FakeSource()
+    report = fetch_broker_sessions(
+        tmp_path,
+        source,
+        TOKENS,
+        ["AAA", "BBB"],
+        [TUE],
+        now=lambda: FETCHED,
+        min_coverage=0,
+        clock=lambda: next(ticks),
+    )
+    assert [token for token, _, _ in source.calls] == ["1"]
+    assert read_broker_prices(tmp_path)["symbol"].to_list() == ["AAA"]
+    assert "time budget" in report.failed["BBB"]
+
+
+def test_repeated_failures_stop_the_fetch(tmp_path: Path) -> None:
+    class Blocked(FakeSource):
+        def daily_candles(self, ident: str, start: date, end: date) -> list[list[Any]]:
+            self.calls.append((ident, start, end))
+            raise SmartApiError("HTTP 403")
+
+    symbols = [f"S{n}" for n in range(20)]
+    tokens = {s: str(n) for n, s in enumerate(symbols)}
+    source = Blocked()
+    report = fetch_broker_sessions(
+        tmp_path, source, tokens, symbols, [TUE], now=lambda: FETCHED, min_coverage=0
+    )
+    assert len(source.calls) == broker_jobs.MAX_CONSECUTIVE_FAILURES
+    assert len(report.failed) == len(symbols)

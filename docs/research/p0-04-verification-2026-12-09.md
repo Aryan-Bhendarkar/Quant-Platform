@@ -49,3 +49,21 @@ product of split and bonus factors whose ex-date is after 2005-01-03 in NSE's fi
    reconciled.
 4. ETF corporate actions (e.g. NIFTYBEES unit split) are not in the equity file; another source
    is needed (P0-05).
+
+## 3. First full SmartAPI fallback run (2026-12-10)
+
+`qp run daily` for session 2026-12-09, no bhavcopy in the inbox, 252 symbols (ETFs + top 250):
+
+- Took **51 minutes** (12:11 to 13:02 IST), beyond the 30-minute timeout of the scheduled task,
+  which explains why the scheduled runs of 2026-12-09 19:57 and 2026-12-10 11:22 never finished.
+  Cause: frequent HTTP 403 "exceeding access rate" (and AB1021 "Too many requests") from
+  SmartAPI at 1.8 s spacing, each retried after 5, 15 and 30 s.
+- 15 symbols failed after all retries; coverage 235 of 252 (93%), so the session passed.
+- The anchor check refused PRIVISCL (ratio 1.0019) and PVRINOX (1.0009): SmartAPI's candle for
+  2026-12-07 differs from NSE's official bhavcopy close, and NSE lists no corporate action for
+  either in December 2026. So SmartAPI candles can differ from the official close by 0.1–0.2%
+  for some stocks; the bhavcopy anchor caught both.
+
+Changes: a 15-minute budget for SmartAPI requests (what was fetched is stored; later runs fetch
+the rest), ETFs then the most traded stocks first, retries after 3 and 10 s, and a stop after 10
+failures in a row.
