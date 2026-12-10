@@ -42,6 +42,8 @@ sends a hard-coded public IP. That conflicts with CLAUDE.md rule 7.
     18:00 IST on their day (the official close may not be final; unproven for SmartAPI), more
     than 10 days after it, or that differ from a stored candle ("restated").
   - One symbol's request error is recorded and only costs coverage.
+  - Requests stop after 15 minutes (the scheduled run times out at 30) or after 10 failures in
+    a row; ETFs and the most traded stocks go first, and later runs fetch what is missing.
   - Daily symbols come from the latest bhavcopy on or before the session, never a later one.
   - `qp data broker` compares only; it stores nothing.
 - **Daily run:** `market_data` imports the inbox bhavcopy when present; otherwise it fetches

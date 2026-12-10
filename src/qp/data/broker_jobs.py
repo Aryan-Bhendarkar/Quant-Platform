@@ -10,6 +10,7 @@ those sessions wait for the bhavcopy.
 """
 
 import logging
+import time
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -33,6 +34,8 @@ from qp.data.update import MissingDataError
 
 DAILY_TOP_N = 250  # about 7.5 minutes at the documented 2,000 candle requests per hour
 MIN_COVERAGE = 0.9  # share of requested symbols that must have a candle for a session
+MAX_FETCH_SECONDS = 15 * 60  # stop starting requests after this; the run's timeout is 30 min
+MAX_CONSECUTIVE_FAILURES = 10  # the API is refusing us: stop instead of waiting on retries
 MAX_ANCHOR_AGE = timedelta(days=15)  # older anchors are not used (and keep requests short)
 log = logging.getLogger("qp.data.broker")
 
@@ -64,7 +67,8 @@ def daily_symbols(
         )
     latest = prices.filter(pl.col("date") == pl.col("date").max())
     top = latest.sort("turnover", descending=True).head(top_n)["symbol"].to_list()
-    chosen = sorted({*top, *etfs})
+    # ETFs first, then by traded value: the order the time budget fetches them in
+    chosen = list(dict.fromkeys([*etfs, *top]))
     log.info("daily symbols: %d from the bhavcopy of %s", len(chosen), latest["date"][0])
     return chosen
 
@@ -103,6 +107,7 @@ def fetch_broker_sessions(
     *,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     min_coverage: float = MIN_COVERAGE,
+    clock: Callable[[], float] = time.monotonic,
 ) -> FetchReport:
     """Store as-traded candles for completed `sessions`, one request per symbol.
 
@@ -118,7 +123,7 @@ def fetch_broker_sessions(
     first, last = wanted[0], wanted[-1]
     if missing := sorted(s for s in symbols if s not in tokens):
         log.warning("not in the scrip master: %s", ", ".join(missing))
-    known = sorted(s for s in symbols if s in tokens)
+    known = [s for s in dict.fromkeys(symbols) if s in tokens]  # keep the priority order
     stored = read_broker_prices(data_dir).filter(pl.col("date").is_in(wanted))
     have = set(zip(stored["symbol"], stored["date"], strict=True))
     to_fetch = [s for s in known if any((s, day) not in have for day in wanted)]
@@ -127,7 +132,14 @@ def fetch_broker_sessions(
     }
 
     frames = []
+    budget_start, failures_in_a_row = clock(), 0
     for symbol in to_fetch:
+        if clock() - budget_start > MAX_FETCH_SECONDS:
+            report.failed[symbol] = "time budget used up; fetched on a later run"
+            continue
+        if failures_in_a_row >= MAX_CONSECUTIVE_FAILURES:
+            report.failed[symbol] = "stopped after repeated request failures"
+            continue
         anchor = anchors.get(symbol)
         start = anchor["date"] if anchor else first
         days = {*wanted, *([anchor["date"]] if anchor else [])}
@@ -138,7 +150,9 @@ def fetch_broker_sessions(
             )
         except SmartApiError as error:  # one symbol's failure only costs coverage
             report.failed[symbol] = str(error)
+            failures_in_a_row += 1
             continue
+        failures_in_a_row = 0
         keep = frame.filter(pl.col("date").is_in(wanted))
         if anchor is None or not _anchor_unchanged(symbol, frame, anchor, report):
             # The adjustment may already apply to every candle in this reply: store none.
