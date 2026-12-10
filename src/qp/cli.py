@@ -157,6 +157,7 @@ def daily(
             broker=smartapi_broker(Path(data_dir)),
             nse=lambda: NseMcp(Path(data_dir) / "cache" / "nse_mcp"),
             previous_session=calendar.previous_session,
+            latest=lambda: latest,
         ),
         max_pending=max_pending_sessions(),
         notify=notify.telegram,

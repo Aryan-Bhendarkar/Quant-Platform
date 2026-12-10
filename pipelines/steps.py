@@ -83,6 +83,7 @@ def nse_check_step(
     nse: Callable[[], NseMcp] | None,
     previous_session: Callable[[date], date] | None,
     etfs: Sequence[str] | None,
+    latest: Callable[[], date] | None = None,
 ) -> Callable[[date], None]:
     clients: list[NseMcp] = []  # one client per run, so the rate limit holds across sessions
 
@@ -112,14 +113,24 @@ def nse_check_step(
                 if not clients:
                     clients.append(nse())
                 previous = read_report(folder, target)
-                earlier_mismatches = list(previous.get("mismatches", {}))
+                accepted = accepted_differences(folder, target)
+                if accepted:
+                    log.warning("NSE check %s: owner-accepted differences %s", target, accepted)
+                broker_rows = stored.filter(pl.col("source") == "smartapi")["symbol"].to_list()
                 report = check_closes(
                     clients[0],
                     stored,
                     target,
-                    priority=earlier_mismatches,
-                    accepted=accepted_differences(folder, target),
+                    required=list(previous.get("mismatches", {})),
+                    priority=sorted(broker_rows),
+                    accepted=accepted,
                 )
+                normal_night = latest is not None and session == latest()
+                if normal_night and not report.bulk_current and report.status != "suspect":
+                    # A normal night: NSE should still hold this session in its bulk quotes.
+                    # Sampling here means the one-day lag assumption is wrong; do not pass.
+                    report.lag_problem = True
+                    detail = "bulk quotes already past the session on a normal night"
                 status = report.status
             except NseMcpError as error:  # a check, not a data source
                 status, detail = "skipped", str(error)
@@ -152,6 +163,7 @@ def default_steps(
     now: Callable[[], datetime] = lambda: datetime.now(IST),
     nse: Callable[[], NseMcp] | None = None,
     previous_session: Callable[[date], date] | None = None,
+    latest: Callable[[], date] | None = None,
 ) -> list[Step]:
     """`sessions_through(day)` gives `day` and every later completed session, so one SmartAPI
     request per symbol covers a whole catch-up."""
@@ -193,7 +205,7 @@ def default_steps(
         Step("market_data", market_data, needs=("health_check",)),
         Step(
             "nse_check",
-            nse_check_step(data_dir, nse, previous_session, etfs) if checking else None,
+            nse_check_step(data_dir, nse, previous_session, etfs, latest) if checking else None,
             needs=("market_data",),
         ),
         Step("quality_checks", None, needs=("market_data",)),

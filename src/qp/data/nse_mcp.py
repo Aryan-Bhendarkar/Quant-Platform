@@ -280,6 +280,8 @@ class CheckReport:
     unverified: list[str] = field(default_factory=list)
     not_sampled: int = 0  # bulk quotes were for another day: only a sample was checked
     accepted: dict[str, str] = field(default_factory=dict)  # owner-accepted differences
+    lag_problem: bool = False  # bulk quotes past the session on a normal night: lag assumption
+    bulk_current: bool = False  # some bulk quote was for the session
 
     @property
     def status(self) -> str:
@@ -287,6 +289,8 @@ class CheckReport:
         `sampled`: a reproducible sample confirmed (the bulk quotes were for another day)."""
         if self.mismatches:
             return "suspect"
+        if self.lag_problem:
+            return "incomplete"
         tried = self.checked + len(self.unverified)
         if self.checked == 0 or len(self.unverified) > MAX_UNVERIFIED_SHARE * tried:
             return "incomplete"
@@ -333,6 +337,7 @@ def check_closes(
     stored: pl.DataFrame,
     session: date,
     *,
+    required: Sequence[str] = (),
     priority: Sequence[str] = (),
     accepted: Mapping[str, str] | None = None,
 ) -> CheckReport:
@@ -340,10 +345,11 @@ def check_closes(
 
     Bulk quotes (50 per call) confirm symbols whose quote is for `session` and equal. Other
     symbols are checked on `EQ` history for `session`, at most `MAX_RECHECKS` per run, the
-    `priority` symbols (e.g. earlier mismatches) first; bulk quotes do not say which series they
-    are. When no bulk quote is for `session` (an older session), a fixed sample is checked and
-    the rest counted as not sampled. Nothing unconfirmed counts as checked. `accepted` symbols
-    (owner-accepted differences, with a reason) are not compared."""
+    `required` symbols (earlier mismatches) always, beyond the cap, then `priority` symbols (e.g.
+    broker rows) first; bulk quotes do not say which series they are. When no bulk quote is for
+    `session` (an older session), a fixed sample is checked and the rest counted as not sampled.
+    Nothing unconfirmed counts as checked. `accepted` symbols (owner-accepted differences, with
+    a reason) are not compared."""
     if not stored["symbol"].is_unique().all():
         raise NseMcpError(f"{session}: stored closes hold a symbol twice")
     report = CheckReport(session)
@@ -375,11 +381,15 @@ def check_closes(
                 report.checked += 1
                 continue
             recheck.append(symbol)
+    must = [s for s in required if s in rows]
+    recheck = [s for s in recheck if s not in must]
     first = [s for s in priority if s in recheck]
     rest = [s for s in recheck if s not in first]
+    report.bulk_current = bulk_current
     if not bulk_current:
         rest.sort(key=lambda s: _sample_order(s, session))
     recheck = first + rest
+    _recheck_on_history(api, rows, must, session, report)
     _recheck_on_history(api, rows, recheck[:MAX_RECHECKS], session, report)
     if bulk_current:
         report.unverified.extend(recheck[MAX_RECHECKS:])
@@ -389,10 +399,19 @@ def check_closes(
 
 
 def stored_closes(prices: pl.DataFrame, broker: pl.DataFrame, session: date) -> pl.DataFrame:
-    """Closes held for `session`: the bhavcopy row where present, else the broker row."""
+    """Closes held for `session`: the bhavcopy row where present, else the broker row.
+    Columns symbol, close, volume, source (`bhavcopy` or `smartapi`)."""
     columns = ["symbol", "close", "volume"]
-    bhav = prices.filter((pl.col("date") == session) & (pl.col("series") == "EQ")).select(columns)
-    extra = broker.filter(pl.col("date") == session).select(columns)
+    bhav = (
+        prices.filter((pl.col("date") == session) & (pl.col("series") == "EQ"))
+        .select(columns)
+        .with_columns(pl.lit("bhavcopy").alias("source"))
+    )
+    extra = (
+        broker.filter(pl.col("date") == session)
+        .select(columns)
+        .with_columns(pl.lit("smartapi").alias("source"))
+    )
     extra = extra.join(bhav.select("symbol"), on="symbol", how="anti")
     return pl.concat([bhav, extra])
 
@@ -442,6 +461,7 @@ def write_report(folder: Path, report: CheckReport, status: str, detail: str = "
         "unverified": sorted(report.unverified),
         "not_sampled": report.not_sampled,
         "accepted": report.accepted,
+        "lag_problem": report.lag_problem,
         "source": "nse_mcp",
         "note": "checked a session after its decisions were made; orders were not gated by it",
     }

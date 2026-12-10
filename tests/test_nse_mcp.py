@@ -457,3 +457,47 @@ def test_history_without_the_eq_row_for_the_day_is_not_cached(tmp_path: Path) ->
         "AAA", end=SESSION, months=1
     )
     assert list(tmp_path.glob("*.json")) == []
+
+
+@pytest.mark.leakage
+def test_sampling_on_a_normal_night_does_not_pass(tmp_path: Path) -> None:
+    seed(tmp_path, "102.40")
+    steps = default_steps(
+        tmp_path,
+        nse=lambda: client(
+            Transport(
+                {
+                    "get_bulk_quote": envelope({"quotes": []}),
+                    "get_stock_history": recorded("stock_history"),
+                }
+            ),
+            tmp_path / "cache",
+        ),
+        previous_session=lambda day: SESSION,
+        latest=lambda: TODAY,  # TODAY is the session being processed: a normal night
+        etfs=[],
+        now=lambda: datetime(2030, 1, 6, 19, 30, tzinfo=IST),
+    )
+    run = next(s for s in steps if s.name == "nse_check").run
+    assert run is not None
+    run(TODAY)
+    report = json.loads((tmp_path / "checks" / "nse_mcp" / "2030-01-03.json").read_text())
+    assert (report["status"], report["lag_problem"]) == ("incomplete", True)
+
+
+def test_earlier_mismatches_are_all_rechecked_beyond_the_cap() -> None:
+    frame = pl.DataFrame(
+        {"symbol": [f"S{n:02}" for n in range(40)], "close": [102.4] * 40, "volume": [1500] * 40}
+    )
+    transport = Transport(
+        {"get_bulk_quote": envelope({"quotes": []}), "get_stock_history": recorded("stock_history")}
+    )
+    required = [f"S{n:02}" for n in range(35)]
+    report = check_closes(client(transport), frame, SESSION, required=required)
+    history = {
+        b["params"]["arguments"]["symbol"]
+        for b in transport.bodies
+        if b["params"]["name"] == "get_stock_history"
+    }
+    assert set(required) <= history
+    assert report.checked == 40  # 35 required + 5 sampled (cap 30 applies to the rest)
