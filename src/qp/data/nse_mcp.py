@@ -14,7 +14,7 @@ import os
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -162,7 +162,10 @@ class NseMcp:
             valid=lambda p: (
                 isinstance(p, dict)
                 and not p.get("error")
-                and any(r.get("date") == end.isoformat() for r in p.get("data", []))
+                and any(
+                    r.get("date") == end.isoformat() and r.get("series") in series
+                    for r in p.get("data", [])
+                )
             ),
         )
         if not isinstance(payload, dict) or payload.get("error"):
@@ -275,55 +278,39 @@ class CheckReport:
     mismatches: dict[str, tuple[float, float]] = field(default_factory=dict)  # stored, NSE close
     volume_only: list[str] = field(default_factory=list)  # close equal, volume differs: warning
     unverified: list[str] = field(default_factory=list)
+    not_sampled: int = 0  # bulk quotes were for another day: only a sample was checked
+    accepted: dict[str, str] = field(default_factory=dict)  # owner-accepted differences
 
     @property
     def status(self) -> str:
-        """`suspect`: a close confirmed different; `incomplete`: too few symbols confirmed."""
+        """`suspect`: a close confirmed different; `incomplete`: too few symbols confirmed;
+        `sampled`: a reproducible sample confirmed (the bulk quotes were for another day)."""
         if self.mismatches:
             return "suspect"
-        total = self.checked + len(self.unverified)
-        if self.checked == 0 or len(self.unverified) > MAX_UNVERIFIED_SHARE * total:
+        tried = self.checked + len(self.unverified)
+        if self.checked == 0 or len(self.unverified) > MAX_UNVERIFIED_SHARE * tried:
             return "incomplete"
-        return "ok"
+        return "sampled" if self.not_sampled else "ok"
 
 
 def _number(value: Any) -> float | None:
     return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
 
-def check_closes(api: NseMcp, stored: pl.DataFrame, session: date) -> CheckReport:
-    """Compare stored closes and volumes for `session` (columns symbol, close, volume) with NSE.
+def _sample_order(symbol: str, session: date) -> str:
+    """A fixed pseudo-random order per session, so a rerun checks the same sample."""
+    return hashlib.sha256(f"{session}:{symbol}".encode()).hexdigest()
 
-    Bulk quotes (50 per call) confirm symbols whose quote is for `session` and equal. Every other
-    symbol (no quote, another day, an error, a difference) is checked on `EQ` history for
-    `session`, at most `MAX_RECHECKS` per run; bulk quotes do not say which series they are.
-    Nothing that was not confirmed counts as checked."""
-    if not stored["symbol"].is_unique().all():
-        raise NseMcpError(f"{session}: stored closes hold a symbol twice")
-    report = CheckReport(session)
-    rows = {r["symbol"]: r for r in stored.iter_rows(named=True)}
-    symbols = sorted(rows)
-    recheck: list[str] = []
-    for start in range(0, len(symbols), MAX_BULK):
-        batch = symbols[start : start + MAX_BULK]
-        quotes = {str(q.get("symbol", "")): q for q in api.bulk_quote(batch) if isinstance(q, dict)}
-        for symbol in batch:
-            quote, mine = quotes.get(symbol), rows[symbol]
-            close = _number(quote.get("close")) if quote else None
-            volume = _number(quote.get("volume")) if quote else None
-            same_day = quote is not None and quote.get("date") == session.isoformat()
-            equal = (
-                same_day
-                and close is not None
-                and volume is not None
-                and abs(mine["close"] - close) <= CLOSE_TOLERANCE
-                and abs(mine["volume"] - volume) <= VOLUME_TOLERANCE
-            )
-            if equal:
-                report.checked += 1
-                continue
-            recheck.append(symbol)
-    for symbol in recheck[:MAX_RECHECKS]:
+
+def _recheck_on_history(
+    api: NseMcp,
+    rows: Mapping[str, Mapping[str, Any]],
+    symbols: Sequence[str],
+    session: date,
+    report: CheckReport,
+) -> None:
+    """Check `symbols` on `EQ` history for `session`, updating `report`."""
+    for symbol in symbols:
         mine = rows[symbol]
         try:
             eq = api.stock_history(symbol, end=session, months=1).filter(pl.col("date") == session)
@@ -339,7 +326,65 @@ def check_closes(api: NseMcp, stored: pl.DataFrame, session: date) -> CheckRepor
             report.checked += 1
             if abs(mine["volume"] - eq["volume"][0]) > VOLUME_TOLERANCE:
                 report.volume_only.append(symbol)
-    report.unverified.extend(recheck[MAX_RECHECKS:])
+
+
+def check_closes(
+    api: NseMcp,
+    stored: pl.DataFrame,
+    session: date,
+    *,
+    priority: Sequence[str] = (),
+    accepted: Mapping[str, str] | None = None,
+) -> CheckReport:
+    """Compare stored closes and volumes for `session` (columns symbol, close, volume) with NSE.
+
+    Bulk quotes (50 per call) confirm symbols whose quote is for `session` and equal. Other
+    symbols are checked on `EQ` history for `session`, at most `MAX_RECHECKS` per run, the
+    `priority` symbols (e.g. earlier mismatches) first; bulk quotes do not say which series they
+    are. When no bulk quote is for `session` (an older session), a fixed sample is checked and
+    the rest counted as not sampled. Nothing unconfirmed counts as checked. `accepted` symbols
+    (owner-accepted differences, with a reason) are not compared."""
+    if not stored["symbol"].is_unique().all():
+        raise NseMcpError(f"{session}: stored closes hold a symbol twice")
+    report = CheckReport(session)
+    held = set(stored["symbol"])
+    report.accepted = {k: v for k, v in (accepted or {}).items() if k in held}
+    rows = {
+        r["symbol"]: r for r in stored.iter_rows(named=True) if r["symbol"] not in report.accepted
+    }
+    symbols = sorted(rows)
+    recheck: list[str] = []
+    bulk_current = False
+    for start in range(0, len(symbols), MAX_BULK):
+        batch = symbols[start : start + MAX_BULK]
+        quotes = {str(q.get("symbol", "")): q for q in api.bulk_quote(batch) if isinstance(q, dict)}
+        for symbol in batch:
+            quote, mine = quotes.get(symbol), rows[symbol]
+            close = _number(quote.get("close")) if quote else None
+            volume = _number(quote.get("volume")) if quote else None
+            same_day = quote is not None and quote.get("date") == session.isoformat()
+            bulk_current = bulk_current or same_day
+            equal = (
+                same_day
+                and close is not None
+                and volume is not None
+                and abs(mine["close"] - close) <= CLOSE_TOLERANCE
+                and abs(mine["volume"] - volume) <= VOLUME_TOLERANCE
+            )
+            if equal:
+                report.checked += 1
+                continue
+            recheck.append(symbol)
+    first = [s for s in priority if s in recheck]
+    rest = [s for s in recheck if s not in first]
+    if not bulk_current:
+        rest.sort(key=lambda s: _sample_order(s, session))
+    recheck = first + rest
+    _recheck_on_history(api, rows, recheck[:MAX_RECHECKS], session, report)
+    if bulk_current:
+        report.unverified.extend(recheck[MAX_RECHECKS:])
+    else:
+        report.not_sampled = len(recheck[MAX_RECHECKS:])
     return report
 
 
@@ -352,12 +397,28 @@ def stored_closes(prices: pl.DataFrame, broker: pl.DataFrame, session: date) -> 
     return pl.concat([bhav, extra])
 
 
-def read_status(folder: Path, session: date) -> str | None:
+def read_report(folder: Path, session: date) -> dict[str, Any]:
     target = folder / f"{session.isoformat()}.json"
     try:
-        return str(json.loads(target.read_text(encoding="utf-8")).get("status"))
+        content = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        return {}
+    return content if isinstance(content, dict) else {}
+
+
+def read_status(folder: Path, session: date) -> str | None:
+    status = read_report(folder, session).get("status")
+    return str(status) if status is not None else None
+
+
+def accepted_differences(folder: Path, session: date) -> dict[str, str]:
+    """Owner-accepted differences from `accepted.json`: {"YYYY-MM-DD": {"SYMBOL": "reason"}}."""
+    try:
+        content = json.loads((folder / "accepted.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    day = content.get(session.isoformat(), {}) if isinstance(content, dict) else {}
+    return {str(k): str(v) for k, v in day.items()} if isinstance(day, dict) else {}
 
 
 def recent_statuses(folder: Path, before: date, count: int) -> list[str]:
@@ -379,6 +440,8 @@ def write_report(folder: Path, report: CheckReport, status: str, detail: str = "
         "mismatches": {k: list(v) for k, v in report.mismatches.items()},
         "volume_only": sorted(report.volume_only),
         "unverified": sorted(report.unverified),
+        "not_sampled": report.not_sampled,
+        "accepted": report.accepted,
         "source": "nse_mcp",
         "note": "checked a session after its decisions were made; orders were not gated by it",
     }

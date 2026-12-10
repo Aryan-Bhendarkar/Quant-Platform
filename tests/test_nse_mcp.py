@@ -283,14 +283,20 @@ def nse_step(data: Path, transport: Any) -> Any:
     return run
 
 
-def seed(data: Path, close: str) -> None:
-    row = (
-        NEW_ROW.replace("2026-12-07,2026-12-07", "2030-01-03,2030-01-03")
-        .replace(",21.00,21.05,20.50,", f",{close},21.05,20.50,")
-        .replace(",22.00,19.00,", ",200.00,19.00,")
-        .replace(",500,", ",1500,")
-    )
-    import_file(write(data / "BhavCopy_NSE_CM_0_0_0_20300103_F_0000.csv", NEW_HEADER, row), data)
+def seed(data: Path, close: str, also: str | None = None) -> None:
+    """A bhavcopy for SESSION: AAA at `close`, volume 1500; `also` at the right close 102.40."""
+
+    def row(symbol: str, value: str) -> str:
+        return (
+            NEW_ROW.replace("2026-12-07,2026-12-07", "2030-01-03,2030-01-03")
+            .replace(",AAA,", f",{symbol},")
+            .replace(",21.00,21.05,20.50,", f",{value},21.05,20.50,")
+            .replace(",22.00,19.00,", ",200.00,19.00,")
+            .replace(",500,", ",1500,")
+        )
+
+    rows = [row("AAA", close)] + ([row(also, "102.40")] if also else [])
+    import_file(write(data / "BhavCopy_NSE_CM_0_0_0_20300103_F_0000.csv", NEW_HEADER, *rows), data)
 
 
 def test_nightly_step_passes_and_writes_its_report(tmp_path: Path) -> None:
@@ -345,3 +351,109 @@ def test_three_sessions_without_a_passing_check_fail_the_run(tmp_path: Path) -> 
     seed(tmp_path, "102.40")
     with pytest.raises(RuntimeError, match="3 sessions"):
         nse_step(tmp_path, Transport({"get_bulk_quote": OSError("down")}))(TODAY)
+
+
+@pytest.mark.leakage
+def test_an_older_session_is_checked_on_a_fixed_sample(tmp_path: Path) -> None:
+    old_quotes = envelope(
+        {
+            "quotes": [
+                {"symbol": f"S{n:02}", "close": 1.0, "volume": 1, "date": "2030-01-06"}
+                for n in range(40)
+            ]
+        }
+    )
+    frame = pl.DataFrame(
+        {"symbol": [f"S{n:02}" for n in range(40)], "close": [102.4] * 40, "volume": [1500] * 40}
+    )
+    first = Transport(
+        {"get_bulk_quote": old_quotes, "get_stock_history": recorded("stock_history")}
+    )
+    report = check_closes(client(first), frame, SESSION)
+    assert (report.checked, report.not_sampled, report.unverified) == (30, 10, [])
+    assert report.status == "sampled"
+    again = Transport(
+        {"get_bulk_quote": old_quotes, "get_stock_history": recorded("stock_history")}
+    )
+    check_closes(client(again), frame, SESSION)
+    sampled = [
+        b["params"]["arguments"]["symbol"]
+        for b in first.bodies
+        if b["params"]["name"] == "get_stock_history"
+    ]
+    resampled = [
+        b["params"]["arguments"]["symbol"]
+        for b in again.bodies
+        if b["params"]["name"] == "get_stock_history"
+    ]
+    assert sampled == resampled  # the same sample each time
+
+
+def test_earlier_mismatches_are_rechecked_first() -> None:
+    old_quotes = envelope({"quotes": []})
+    frame = pl.DataFrame(
+        {"symbol": [f"S{n:02}" for n in range(40)], "close": [102.4] * 40, "volume": [1500] * 40}
+    )
+    transport = Transport(
+        {"get_bulk_quote": old_quotes, "get_stock_history": recorded("stock_history")}
+    )
+    check_closes(client(transport), frame, SESSION, priority=["S39"])
+    history = [
+        b["params"]["arguments"]["symbol"]
+        for b in transport.bodies
+        if b["params"]["name"] == "get_stock_history"
+    ]
+    assert history[0] == "S39"
+
+
+@pytest.mark.leakage
+def test_a_suspect_session_clears_once_the_owner_accepts_the_difference(tmp_path: Path) -> None:
+    seed(tmp_path, "110.00", also="BBB")  # AAA stored wrong, BBB right
+    confirm = Transport(
+        {"get_bulk_quote": recorded("bulk_quote"), "get_stock_history": recorded("stock_history")}
+    )
+    with pytest.raises(RuntimeError):
+        nse_step(tmp_path, confirm)(TODAY)
+    folder = tmp_path / "checks" / "nse_mcp"
+    (folder / "accepted.json").write_text(
+        json.dumps({"2030-01-03": {"AAA": "NSE corrected the close; checked by hand"}}),
+        encoding="utf-8",
+    )
+    nse_step(tmp_path, confirm)(TODAY)
+    report = json.loads((folder / "2030-01-03.json").read_text())
+    assert report["status"] == "ok"
+    assert report["accepted"] == {"AAA": "NSE corrected the close; checked by hand"}
+
+
+def test_sampled_checks_count_as_passing_for_the_three_in_a_row_rule(tmp_path: Path) -> None:
+    folder = tmp_path / "checks" / "nse_mcp"
+    folder.mkdir(parents=True)
+    (folder / "2030-01-01.json").write_text(json.dumps({"status": "skipped"}), encoding="utf-8")
+    (folder / "2030-01-02.json").write_text(json.dumps({"status": "sampled"}), encoding="utf-8")
+    seed(tmp_path, "102.40")
+    nse_step(tmp_path, Transport({"get_bulk_quote": OSError("down")}))(TODAY)  # no raise
+
+
+def test_history_without_the_eq_row_for_the_day_is_not_cached(tmp_path: Path) -> None:
+    only_w3 = envelope(
+        {
+            "symbol": "AAA",
+            "data": [
+                {
+                    "symbol": "AAA",
+                    "series": "W3",
+                    "open": 5,
+                    "high": 5,
+                    "low": 5,
+                    "close": 5,
+                    "prevClose": 5,
+                    "volume": 1,
+                    "date": "2030-01-03",
+                }
+            ],
+        }
+    )
+    client(Transport({"get_stock_history": only_w3}), tmp_path).stock_history(
+        "AAA", end=SESSION, months=1
+    )
+    assert list(tmp_path.glob("*.json")) == []

@@ -30,13 +30,20 @@ A small, polite client for NSE's official MCP servers, used for verification, in
   not confirmed that way (no quote, another day, an error, a difference) is checked on `EQ`
   history for the session, at most 30 per run. Bulk quotes carry no series (asking for `HDFC`
   returned a 2023 row).
-- Statuses in `checks/nse_mcp/<session>.json`: `ok`; `suspect` (a close confirmed different:
-  the step fails, and the status stays `suspect` until a later check passes, e.g. after the
-  session's bhavcopy is imported); `incomplete` (nothing confirmed, or over 10% unverified);
-  `skipped` (server unreachable or no stored closes). Three sessions in a row without `ok` fail
-  the run. A volume-only difference is a warning.
+- Statuses in `checks/nse_mcp/<session>.json`: `ok` (bulk quotes for the session, all
+  confirmed); `sampled` (bulk quotes were for a later day, as after a catch-up: a fixed sample of
+  30 confirmed on `EQ` history); `suspect` (a close confirmed different: the step fails);
+  `incomplete` (nothing confirmed, or over 10% unverified); `skipped` (server unreachable or no
+  stored closes). `ok` and `sampled` pass. Three sessions in a row without a pass fail the run.
+  A volume-only difference is a warning.
+- A `suspect` session stays suspect until a later check passes; its mismatched symbols are
+  re-checked first. Runbook: import the session's bhavcopy if the broker row was wrong; if NSE's
+  own data changed, record the symbol with a reason in `checks/nse_mcp/accepted.json`
+  (`{"YYYY-MM-DD": {"SYMBOL": "reason"}}`); the reason is copied into the report.
 - Only validated answers about past dates are cached; cache writes are atomic and an unreadable
   cache file is ignored. History keeps series `EQ` only: every ETF checked so far trades as `EQ`.
 - Quant review (2026-12-09): the first version failed open (a wrong close could be reported
   `ok` the next day, unverified symbols counted as fine, symbols missing from a reply vanished);
-  fixed, with leakage-marked tests.
+  fixed, with leakage-marked tests. Second round: catch-ups and old suspect sessions could lock
+  the run (bulk quotes only cover the latest day); fixed with sampling, re-checking earlier
+  mismatches first and the owner's accepted-differences file.

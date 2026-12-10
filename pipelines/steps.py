@@ -21,7 +21,9 @@ from qp.data.nse_mcp import (
     CheckReport,
     NseMcp,
     NseMcpError,
+    accepted_differences,
     check_closes,
+    read_report,
     read_status,
     recent_statuses,
     stored_closes,
@@ -40,6 +42,7 @@ from qp.data.update import MissingDataError, update_day
 
 log = logging.getLogger("qp.daily")
 MIN_FREE_BYTES = 1_000_000_000
+PASSING = frozenset({"ok", "sampled"})  # NSE check statuses that count as a pass
 MAX_UNCHECKED_SESSIONS = 3  # NSE check not passing this many sessions in a row fails the run
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 
@@ -108,11 +111,19 @@ def nse_check_step(
             try:
                 if not clients:
                     clients.append(nse())
-                report = check_closes(clients[0], stored, target)
+                previous = read_report(folder, target)
+                earlier_mismatches = list(previous.get("mismatches", {}))
+                report = check_closes(
+                    clients[0],
+                    stored,
+                    target,
+                    priority=earlier_mismatches,
+                    accepted=accepted_differences(folder, target),
+                )
                 status = report.status
             except NseMcpError as error:  # a check, not a data source
                 status, detail = "skipped", str(error)
-        if status != "ok" and read_status(folder, target) == "suspect":
+        if status not in PASSING and read_status(folder, target) == "suspect":
             raise RuntimeError(f"{target}: still suspect (see checks/nse_mcp/{target}.json)")
         write_report(folder, report, status, detail)
         if status == "suspect":
@@ -120,10 +131,10 @@ def nse_check_step(
                 f"{target}: stored closes differ from NSE for {len(report.mismatches)} symbols "
                 f"(stored, NSE): {report.mismatches}"
             )
-        if status != "ok":
+        if status not in PASSING:
             log.warning("NSE MCP check %s for %s: %s", status, target, detail)
             earlier = recent_statuses(folder, target, MAX_UNCHECKED_SESSIONS - 1)
-            if len(earlier) == MAX_UNCHECKED_SESSIONS - 1 and "ok" not in earlier:
+            if len(earlier) == MAX_UNCHECKED_SESSIONS - 1 and not PASSING & set(earlier):
                 raise RuntimeError(
                     f"the NSE MCP check has not passed for {MAX_UNCHECKED_SESSIONS} sessions "
                     f"up to {target} ({status}: {detail})"
