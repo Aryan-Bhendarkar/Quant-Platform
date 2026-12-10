@@ -8,7 +8,7 @@ import pytest
 from filelock import FileLock
 
 from pipelines.daily import LOCK_NAME, Outcome, RunContext, run_daily
-from pipelines.steps import Step
+from pipelines.steps import Step, StepDeferred
 from qp.data.calendar import IST, NseCalendar
 
 # Made-up calendar. 2030-01-01 is a Tuesday; no holidays.
@@ -109,6 +109,22 @@ def test_failure_stops_the_run_and_is_retried(tmp_path: Path) -> None:
     retry = Recorder()
     run(tmp_path, at(7, 21), [Step("work", retry)])
     assert retry.seen == [date(2030, 1, 4), date(2030, 1, 7)]
+
+
+def test_a_deferred_step_leaves_the_session_pending_without_an_alert(tmp_path: Path) -> None:
+    run(tmp_path, at(2), [Step("work", Recorder())])
+
+    def not_yet(_: date) -> None:
+        raise StepDeferred("close not final before 18:00 IST")
+
+    messages: list[str] = []
+    outcome = run(tmp_path, at(3, 17), [Step("work", not_yet)], messages=messages)
+    assert outcome.status == "deferred"
+    assert "18:00" in outcome.detail
+    assert messages == []
+    later = Recorder()
+    run(tmp_path, at(3, 20), [Step("work", later)])
+    assert later.seen == [date(2030, 1, 3)]
 
 
 def test_halts_when_too_many_sessions_are_pending(tmp_path: Path) -> None:

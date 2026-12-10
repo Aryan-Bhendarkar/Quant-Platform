@@ -3,6 +3,11 @@
 repos:
   - repo: local
     hooks:
+      # Every staged file, any type: refuse values from the local settings file (names only shown).
+      - id: no-local-secrets
+        name: no local secret values
+        entry: uv run python -I scripts/check_secrets.py
+        language: system
       - id: ruff
         name: ruff
         entry: uv run ruff check --fix

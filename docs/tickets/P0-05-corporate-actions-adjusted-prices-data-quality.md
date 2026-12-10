@@ -20,3 +20,9 @@ Prices are adjusted correctly and bad data is caught before any strategy sees it
 ## Real-data check
 
 - [ ] Known splits (pick 3 real ones) show continuous adjusted series; the check passes on all history.
+
+## Note (2026-12-09, P0-04 verification)
+
+NSE's corporate-action files miss some early events (WIPRO and ITC in 2005) and hold no ETF
+actions (NIFTYBEES unit split). Reconcile the actions table with unexplained one-day price jumps
+in raw prices; see `docs/research/p0-04-verification-2026-12-09.md`.

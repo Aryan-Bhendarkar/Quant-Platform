@@ -28,3 +28,4 @@ ui/.next/
 .claude/settings.local.json
 /_incoming/
 /_to_delete/
+/.playwright-mcp/

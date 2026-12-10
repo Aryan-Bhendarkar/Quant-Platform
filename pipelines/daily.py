@@ -11,7 +11,7 @@ import yaml
 from filelock import FileLock, Timeout
 
 from pipelines.state import State
-from pipelines.steps import Step
+from pipelines.steps import Step, StepDeferred
 from qp.data.calendar import IST, NseCalendar
 
 LOCK_NAME = "daily.lock"
@@ -109,7 +109,10 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
             return Outcome("deferred", f"Eco mode; runs by {deadline:%Y-%m-%d %H:%M} IST")
 
     for session in pending:
-        failure = _run_session(state, run_id, session, context.steps)
+        try:
+            failure = _run_session(state, run_id, session, context.steps)
+        except StepDeferred as wait:
+            return Outcome("deferred", f"{session}: {wait}")
         if failure:
             return Outcome("failed", f"{session}: {failure}")
         state.complete_session(run_id, session)
@@ -127,6 +130,9 @@ def _run_session(state: State, run_id: str, session: date, steps: Sequence[Step]
             continue
         try:
             step.run(session)
+        except StepDeferred as wait:
+            state.record_step(run_id, session, step.name, "deferred", str(wait))
+            raise
         except Exception as error:
             detail = f"{type(error).__name__}: {error}"
             state.record_step(run_id, session, step.name, "failed", detail)

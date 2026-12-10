@@ -10,11 +10,17 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-02](P0-02-laptop-environment-native-windows-gpu-scheduler.md) | Laptop environment: native Windows, GPU, scheduler | P0-01 | – | done |
 | [P0-09](P0-09-daily-run-command-with-catch-up.md) | Daily run command with catch-up | P0-01 | – | done |
 | [P0-03](P0-03-indian-cost-and-tax-model.md) | Indian cost and tax model | P0-01 | yes | todo |
-| [P0-04](P0-04-daily-price-ingestion-to-parquet.md) | Daily price ingestion to Parquet | P0-02, P0-09 | – | todo |
-| [P0-05](P0-05-corporate-actions-adjusted-prices-data-quality.md) | Corporate actions, adjusted prices, data quality | P0-04 | – | todo |
-| [P0-06](P0-06-point-in-time-index-membership.md) | Point-in-time index membership | P0-04 | – | todo |
+| [P0-04](P0-04-daily-price-ingestion-to-parquet.md) | Daily price ingestion to Parquet (history check moved to P0-13) | P0-02, P0-09 | – | review |
+| [P0-14](P0-14-nse-mcp-client-and-nightly-cross-check.md) | NSE MCP client and nightly cross-check | P0-01 | – | todo |
+| [P0-10](P0-10-reference-files-and-drop-folder-importer.md) | Reference files and drop-folder importer | P0-09 | – | todo |
+| [P0-12](P0-12-import-third-party-bhavcopy-history-data-only.md) | Import third-party bhavcopy history (data only) | P0-04 | – | todo |
+| [P0-11](P0-11-security-master-permanent-ids-across-renames-and.md) | Security master: permanent IDs across renames and delistings | P0-10 | – | todo |
+| [P0-13](P0-13-verification-against-official-files-and-nse-mcp.md) | Verification against official files and NSE MCP | P0-12, P0-14 | – | todo |
+| [P0-15](P0-15-liquidity-universe-and-the-survivor-only-stamp.md) | Liquidity universe and the SURVIVOR_ONLY stamp | P0-11, P0-13 | – | todo |
+| [P0-05](P0-05-corporate-actions-adjusted-prices-data-quality.md) | Corporate actions, adjusted prices, data quality | P0-04, P0-11 | – | todo |
+| [P0-06](P0-06-point-in-time-index-membership.md) | Point-in-time index membership (reduced: cross-check for P0-15) | P0-04 | – | todo |
 | [P0-07](P0-07-news-and-filings-logger-start-early.md) | News and filings logger (start early) | P0-09 | – | todo |
-| [P0-08](P0-08-reproduce-the-nifty-200-momentum-30-index.md) | Reproduce the Nifty 200 Momentum 30 index | P0-03, P0-05, P0-06 | – | todo |
+| [P0-08](P0-08-reproduce-the-nifty-200-momentum-30-index.md) | Reproduce the Nifty 200 Momentum 30 index | P0-03, P0-05, P0-06, P0-15 | – | todo |
 | [P1-01](P1-01-feature-store-with-as-of-and-leakage-tests.md) | Feature store with as_of and leakage tests | P0-05, P0-06 | – | todo |
 | [P1-02](P1-02-strategy-interface-and-index-trend-filter.md) | Strategy interface and index trend filter | P1-01 | – | todo |
 | [P1-03](P1-03-validation-harness-walk-forward-and-tear-sheet.md) | Validation harness: walk-forward and tear sheet | P0-03, P1-02 | yes | todo |
@@ -22,7 +28,8 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P1-05](P1-05-locked-holdout.md) | Locked holdout | P1-04 | yes | todo |
 | [P1-06](P1-06-nifty-200-momentum-volatility-scaled.md) | Nifty 200 momentum, volatility-scaled | P1-03, P0-08 | – | todo |
 | [P1-07](P1-07-portfolio-construction.md) | Portfolio construction | P1-06 | – | todo |
-| [P1-08](P1-08-risk-engine-and-kill-switch.md) | Risk engine and kill switch | P1-07 | yes | todo |
+| [P1-11](P1-11-risk-flag-data-surveillance-pledges-price-bands.md) | Risk-flag data: surveillance, pledges, price bands, results blackout | P0-10, P0-11 | – | todo |
+| [P1-08](P1-08-risk-engine-and-kill-switch.md) | Risk engine and kill switch | P1-07, P1-11 | yes | todo |
 | [P1-09](P1-09-oms-and-openalgo-adapter-paper-mode.md) | OMS and OpenAlgo adapter (paper mode) | P1-08 | – | todo |
 | [P1-10](P1-10-qp-command-line-tool.md) | `qp` command-line tool | P1-03 | – | todo |
 
