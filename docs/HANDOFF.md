@@ -62,6 +62,16 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Last session
 
+- 2026-12-10 (Claude Code, continued): the scheduled runs of 2026-12-09 19:57 and 2026-12-10
+  11:22 never finished. A manual run took 51 minutes: SmartAPI answered many candle requests
+  with 403 "exceeding access rate", each retried for up to 50 s, past the 30-minute timeout.
+  Fixed on P0-04 (15-minute request budget, ETFs and most traded first, shorter retries, stop
+  after 10 failures in a row); the session 2026-12-09 is now stored (coverage 235 of 252). The
+  anchor check refused PRIVISCL and PVRINOX: SmartAPI's 2026-12-07 closes differ from the
+  official bhavcopy by 0.1–0.2% with no corporate action. P0-14 got two more review rounds
+  (catch-up lock-up, sampling, lag detection); 175 tests pass, 20 leakage-marked.
+  - Watch: tonight's run should finish within 30 minutes; read `logs/` and `checks/nse_mcp/`.
+
 - 2026-12-09 (evening, Claude Code `/continue 2`): P0-04 and P0-14 to review.
   - P0-04: verified stored bars against NSE MCP (NIFTYBEES 5 sessions, exact) and SmartAPI's
     adjusted 2005 prices against NSE corporate actions (5 exact). Two quant-review rounds found
