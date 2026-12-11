@@ -2,19 +2,20 @@
 
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
 import polars as pl
 import typer
 from dotenv import load_dotenv
+from filelock import FileLock, Timeout
 
 from pipelines import notify
-from pipelines.daily import RunContext, max_pending_sessions, run_daily
+from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_daily
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
-from qp.data import smartapi
+from qp.data import smartapi, third_party
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
@@ -26,6 +27,58 @@ run_app = typer.Typer(help="Scheduled jobs.", no_args_is_help=True)
 app.add_typer(run_app, name="run")
 data_app = typer.Typer(help="Market data.", no_args_is_help=True)
 app.add_typer(data_app, name="data")
+history_app = typer.Typer(help="Third-party bhavcopy history (ADR 0014).", no_args_is_help=True)
+data_app.add_typer(history_app, name="history")
+
+
+def _data_dir() -> Path:
+    data_dir = os.environ.get("QP_DATA_DIR")
+    if not data_dir:
+        typer.echo("QP_DATA_DIR is not set", err=True)
+        raise typer.Exit(1)
+    return Path(data_dir)
+
+
+@history_app.command("download")
+def history_download() -> None:
+    """Download TejHQ and NSEDATA4ME data files, pinned and hashed, into raw/third_party/.
+    Data only: neither project's code is run."""
+    data_dir = _data_dir()
+    transport = third_party.UrllibTransport()
+    try:
+        for name, download in (
+            (third_party.TEJHQ, third_party.download_tejhq),
+            (third_party.NSEDATA4ME, third_party.download_nsedata4me),
+        ):
+            folder = download(data_dir, transport, now=datetime.now(UTC))
+            typer.echo(f"{name}: {folder}")
+    except (third_party.ThirdPartyError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+
+
+@history_app.command("import")
+def history_import() -> None:
+    """Add the latest downloads to prices_daily and write a comparison report. Stored rows are
+    never overwritten; differences are reported."""
+    data_dir = _data_dir()
+    now = datetime.now(UTC)
+    try:
+        with FileLock(data_dir / LOCK_NAME, timeout=0):
+            report = third_party.import_history(data_dir, now=now)
+    except Timeout as error:
+        typer.echo("FAILED: the daily run holds the lock; try again when it finishes", err=True)
+        raise typer.Exit(1) from error
+    except (third_party.ThirdPartyError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    for line in third_party.summary(report):
+        typer.echo(line)
+    typer.echo(f"report: {third_party.write_report(data_dir, report, now)}")
+    if found := third_party.problems(report):
+        for line in found:
+            typer.echo(f"FAILED: {line}", err=True)
+        raise typer.Exit(1)
 
 
 @data_app.command("import")
