@@ -3,27 +3,23 @@
 Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "Status" and
 "Last session" sections at the end of every session (`/continue` does this).
 
-## Status (2026-12-09, evening)
+## Status (2026-12-11)
 
-- Open PRs: **#6 P0-04** (`ticket/P0-04-price-ingestion`, CI green) and **P0-14**
-  (`ticket/P0-14-nse-mcp`, stacked on P0-04: its PR targets the P0-04 branch; retarget to `main`
-  after #6 merges).
-- Done: P0-01, P0-02, P0-09. In review: P0-04, P0-14.
-- Data verified against NSE: NIFTYBEES 2026-12-01 to 12-07 equal NSE's MCP server exactly;
-  NSE's corporate-action files explain SmartAPI's adjusted 2005 prices but miss some 2005 events
-  (`docs/research/p0-04-verification-2026-12-09.md`).
-- Daily run now: `market_data` (inbox bhavcopy, else SmartAPI with the anchor check) and
-  `nse_check` (previous session's closes vs NSE MCP).
-- History decision: **ADR 0014** (verified third-party copies of NSE bhavcopy; survivor-only data
-  can never pass a gate). NSE MCP servers are configured for Claude Code in `.mcp.json`
-  (approve them on first use).
+- PRs #6 (P0-04) and #7 (P0-14) merged. Open: **P0-12** PR (`ticket/P0-12-third-party-history`).
+- Done: P0-01, P0-02, P0-04, P0-09, P0-14. In review: P0-12.
+- `prices_daily` now holds 2005-01-03 to 2026-12-10 (8.74 M rows, 252 MB) with a `source`
+  column: `nse_manual` (official files), `nsedata4me` (2005-2009), `tejhq` (2010 on). Two
+  official days match exactly; TejHQ and NSEDATA4ME agree on every shared row
+  (`docs/research/p0-12-history-import-2026-12-11.md`). Not yet verified for research: P0-13.
+- Daily run: `market_data` (stored day, else inbox bhavcopy, else SmartAPI with the anchor check)
+  and `nse_check`. SmartAPI evening candles for 2026-12-09/10 equal the official rows exactly.
+- History decision: **ADR 0014**. NSE MCP servers are configured in `.mcp.json`.
 
 ## Next tickets, in order
 
 1. **P0-10** inbox importer and `qp data todo` (no owner input needed to build). The 222 files
    already in `A:\qp-data\raw\` are filed; the importer must accept that layout.
-2. **P0-12** third-party history import (data only; no third-party code). Needs the owner to
-   download the TejHQ / NSEDATA4ME data files (see Blocked).
+2. **P0-12** in review (history imported).
 3. **P0-11** security master.
 4. **P0-13** verification. Needs the owner's ~60 downloads: generate the list, then stop and ask.
 5. **P0-15** liquidity universe and SURVIVOR_ONLY stamp; then P0-05, P0-06 (reduced), P0-08.
@@ -51,16 +47,25 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Blocked (waiting for the owner)
 
-- Merge PR #6 (P0-04), then the P0-14 PR (retarget it to `main` first).
-- Commit your edit to `.env.example` yourself (agents may not touch env files); the secrets
-  hook found no values in it.
-- P0-12: download the history datasets named in ADR 0014 (TejHQ `tejhq/indian-markets` raw tree
-  from 2010; NSEDATA4ME snapshot 2005–2009) into `A:\qp-data\inbox\third_party\`. Data only.
-- P0-03: start a session with `$env:QP_OWNER_MODE=1` and bring 3 Angel One contract notes or
-  brokerage-calculator results.
+- Review and merge the P0-12 PR.
+- P0-03: restart Claude Code with `$env:QP_OWNER_MODE=1; claude`. The contract notes
+  `CMTR71775.pdf`, `CMTR72260.pdf`, `CMTR72349.pdf` are already in `A:\qp-data\`.
+- Proposal `docs/proposals/2026-12-11-holdout-capped-price-loader.md` (protected zone).
+- Optional: protect `checks/nse_mcp/accepted.json` in the protect hook.
+- Optional: delete `A:\qp-data\inbox\third_party\` (first manual copy; the pinned copy is in
+  `raw/third_party/`) and `A:\qp-data\backup\prices_daily-before-P0-12` once P0-12 is merged.
+- Decide: TejHQ updates daily from the official bhavcopy. Using it as the primary daily source
+  (SmartAPI as fallback) would end the SmartAPI rate-limit failures; needs an ADR.
 - Optional: India VIX before 2010-07-19, if NSE offers it.
 
 ## Last session
+
+- 2026-12-11 (Claude Code): merged #6 and #7. P0-12 built: `qp data history download` (pinned,
+  hashed) and `qp data history import`; real run imported 8.74 M rows in 31 s. Quant review found
+  that official files could no longer be imported over third-party days; fixed (an official file
+  replaces a matching third-party day, refuses a differing one). 199 tests pass, 22 leakage.
+  The run of 2026-12-11 10:09 failed loudly for session 2026-12-10 (SmartAPI 403s, 123 of 250);
+  TejHQ now holds that session. Owner mode was not on, so P0-03 waits.
 
 - 2026-12-10 (Claude Code, continued): the scheduled runs of 2026-12-09 19:57 and 2026-12-10
   11:22 never finished. A manual run took 51 minutes: SmartAPI answered many candle requests

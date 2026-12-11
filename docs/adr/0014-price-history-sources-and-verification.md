@@ -66,3 +66,11 @@ NSE's official MCP server serves raw bhavcopy data for the last 5 years (from 20
 - NSE MCP for history: only 5 years and unreliable for delisted symbols.
 - Broker APIs (SmartAPI, Kite, Upstox, Dhan): adjusted and survivor-only.
 - Paid NSE archive: clean, but wait for the reply to the email first.
+
+## Notes
+
+- 2026-12-11 (P0-12): downloads use plain HTTPS GETs pinned to the revision, not
+  `huggingface_hub` (no new dependency; each TejHQ file's SHA-256 is checked against the one
+  Hugging Face publishes). `retrieved_at` and the revision are kept per download in
+  `raw/third_party/<source>/<revision>/manifest.json`; rows carry `source`. An official file
+  replaces a third-party day only when it confirms every stored row.

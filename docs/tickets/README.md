@@ -13,7 +13,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-04](P0-04-daily-price-ingestion-to-parquet.md) | Daily price ingestion to Parquet (history check moved to P0-13) | P0-02, P0-09 | – | review |
 | [P0-14](P0-14-nse-mcp-client-and-nightly-cross-check.md) | NSE MCP client and nightly cross-check | P0-01 | – | review |
 | [P0-10](P0-10-reference-files-and-drop-folder-importer.md) | Reference files and drop-folder importer | P0-09 | – | todo |
-| [P0-12](P0-12-import-third-party-bhavcopy-history-data-only.md) | Import third-party bhavcopy history (data only) | P0-04 | – | todo |
+| [P0-12](P0-12-import-third-party-bhavcopy-history-data-only.md) | Import third-party bhavcopy history (data only) | P0-04 | – | review |
 | [P0-11](P0-11-security-master-permanent-ids-across-renames-and.md) | Security master: permanent IDs across renames and delistings | P0-10 | – | todo |
 | [P0-13](P0-13-verification-against-official-files-and-nse-mcp.md) | Verification against official files and NSE MCP | P0-12, P0-14 | – | todo |
 | [P0-15](P0-15-liquidity-universe-and-the-survivor-only-stamp.md) | Liquidity universe and the SURVIVOR_ONLY stamp | P0-11, P0-13 | – | todo |
