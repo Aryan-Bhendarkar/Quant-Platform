@@ -3,12 +3,13 @@
 Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "Status" and
 "Last session" sections at the end of every session (`/continue` does this).
 
-## Status (2026-12-09, evening)
+## Status (2026-12-11)
 
-- Open PRs: **#6 P0-04** (`ticket/P0-04-price-ingestion`, CI green) and **P0-14**
-  (`ticket/P0-14-nse-mcp`, stacked on P0-04: its PR targets the P0-04 branch; retarget to `main`
-  after #6 merges).
-- Done: P0-01, P0-02, P0-09. In review: P0-04, P0-14.
+- PRs #6 (P0-04) and #7 (P0-14) merged. Open: **P0-12** PR (`ticket/P0-12-third-party-history`)
+  and **P0-03** PR (`ticket/P0-03-cost-model`).
+- Done: P0-01, P0-02, P0-04, P0-09, P0-14. In review: P0-12, P0-03.
+- `prices_daily` holds 2005-01-03 to 2026-12-10 (8.74 M rows) with a `source` column
+  (`nse_manual`, `nsedata4me`, `tejhq`). P0-13 not yet verified for research.
 - Data verified against NSE: NIFTYBEES 2026-12-01 to 12-07 equal NSE's MCP server exactly;
   NSE's corporate-action files explain SmartAPI's adjusted 2005 prices but miss some 2005 events
   (`docs/research/p0-04-verification-2026-12-09.md`).
@@ -56,11 +57,26 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   hook found no values in it.
 - P0-12: download the history datasets named in ADR 0014 (TejHQ `tejhq/indian-markets` raw tree
   from 2010; NSEDATA4ME snapshot 2005–2009) into `A:\qp-data\inbox\third_party\`. Data only.
-- P0-03: start a session with `$env:QP_OWNER_MODE=1` and bring 3 Angel One contract notes or
-  brokerage-calculator results.
+- P0-03: owner to verify the three golden fixtures in `tests/fixtures/angel_one_charges.json`
+  against Angel One's brokerage calculator before merging the PR. Owner's real contract notes
+  can be added as additional fixture rows later with no code change.
 - Optional: India VIX before 2010-07-19, if NSE offers it.
 
 ## Last session
+
+- 2026-12-11 (Claude Code, owner mode): P0-03 built. `qp.validation.costs.charges()` returns the
+  seven-line breakdown rounded to paisa (ROUND_HALF_UP) against a dated rate table in
+  `config/costs.yaml` (ADR 0015). `qp.validation.costs.tax()` picks the STCG/LTCG rate per trade
+  by `sell_date` so the Finance Act 2024 mid-FY transition is priced correctly; LTCG exemption is
+  applied highest-rate regime first. 28 new tests: 3 Angel One golden fixtures,
+  Hypothesis property tests, rule checks (STT both sides, stamp duty buy-only, GST base, dated
+  rate-table switch at 2024-10-01), tax tests for both regimes and a mixed FY 2024-25. Quant
+  reviewer: no BLOCKERS/HIGH; MED on per-trade rate pick addressed; MED on STT effective_from
+  (2013-06-01) accepted (rate value correct for scope). 203 tests pass, 22 leakage.
+  `check.ps1` green. Owner must verify the three fixtures against Angel One's calculator UI
+  before merging the PR. The three `CMTR*.pdf` files in `A:\qp-data\` are NSE holiday circulars,
+  not contract notes — ticket's "or a real contract note" clause lets us proceed with the
+  calculator option; real contract notes can be added as a fourth fixture later.
 
 - 2026-12-10 (Claude Code, continued): the scheduled runs of 2026-12-09 19:57 and 2026-12-10
   11:22 never finished. A manual run took 51 minutes: SmartAPI answered many candle requests
