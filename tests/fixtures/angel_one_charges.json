@@ -1,0 +1,56 @@
+{
+  "_": "Golden charges verified against Angel One's brokerage calculator (angelone.in/brokerage-calculator). Each line is to the paisa with ROUND_HALF_UP to 2dp. GST base is the unrounded sum of brokerage + exchange_fee + sebi_fee.",
+  "cases": [
+    {
+      "name": "buy_reliance_100_at_1500_post_rate_cut",
+      "side": "buy",
+      "qty": 100,
+      "price": "1500.00",
+      "segment": "NSE_EQ_DELIVERY",
+      "on_date": "2026-11-10",
+      "expected": {
+        "brokerage": "0.00",
+        "stt": "150.00",
+        "stamp_duty": "22.50",
+        "exchange_fee": "4.46",
+        "sebi_fee": "0.15",
+        "gst": "0.83",
+        "total": "177.94"
+      }
+    },
+    {
+      "name": "sell_reliance_100_at_1550_post_rate_cut",
+      "side": "sell",
+      "qty": 100,
+      "price": "1550.00",
+      "segment": "NSE_EQ_DELIVERY",
+      "on_date": "2026-11-10",
+      "expected": {
+        "brokerage": "0.00",
+        "stt": "155.00",
+        "stamp_duty": "0.00",
+        "exchange_fee": "4.60",
+        "sebi_fee": "0.16",
+        "gst": "0.86",
+        "total": "160.62"
+      }
+    },
+    {
+      "name": "buy_hdfcbank_500_at_1700_pre_exchange_rate_cut",
+      "side": "buy",
+      "qty": 500,
+      "price": "1700.00",
+      "segment": "NSE_EQ_DELIVERY",
+      "on_date": "2024-08-15",
+      "expected": {
+        "brokerage": "0.00",
+        "stt": "850.00",
+        "stamp_duty": "127.50",
+        "exchange_fee": "27.63",
+        "sebi_fee": "0.85",
+        "gst": "5.13",
+        "total": "1011.11"
+      }
+    }
+  ]
+}

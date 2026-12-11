@@ -1,0 +1,71 @@
+# PROTECTED. The one source of truth for broker and statutory charges and capital-gains tax.
+# Every rate carries effective_from so historical backtests use the rate that was in force.
+# Changes take effect 24 hours after the commit (same change-control rule as risk_limits.yaml).
+# See ADR 0015 and src/qp/validation/costs.py.
+version: 1
+
+# One segment for now: NSE cash equity delivery (SEBI-compliant retail scope per CLAUDE.md rule 9).
+# Each list is sorted oldest first; charges() picks the last block whose effective_from <= on_date.
+segments:
+  NSE_EQ_DELIVERY:
+    # Angel One iTrade Prime, delivery: zero brokerage from 2023-01-01.
+    # Earlier rows record the pre-Prime slab in case P1-03 backtests pre-2023 with this account.
+    brokerage:
+      - effective_from: 2019-10-01
+        model: flat_or_percent_min
+        percent_of_turnover: 0.00                 # delivery: no percent charge
+        flat_per_order_inr: 0.00                  # delivery: ₹0 under old Smart Prime tier
+      - effective_from: 2023-01-01
+        model: zero
+    # STT delivery equity: 0.1% on both buy and sell (Finance Act 2013, in force since 2013-06-01).
+    stt:
+      - effective_from: 2013-06-01
+        buy_bps: 10.0                             # 10 basis points = 0.1%
+        sell_bps: 10.0
+    # Stamp duty: uniform central duty since the Indian Stamp Act amendment (2020-07-01).
+    # Delivery equity: ₹1500 per crore = 0.015% on buy only.
+    stamp_duty:
+      - effective_from: 2020-07-01
+        buy_bps: 1.5
+        sell_bps: 0.0
+    # NSE transaction charge, cut by the exchange per SEBI's uniform-fee circular (2024-10-01).
+    # Both sides.
+    exchange_fee:
+      - effective_from: 2023-07-01
+        buy_bps: 0.325                            # ₹325 per crore
+        sell_bps: 0.325
+      - effective_from: 2024-10-01
+        buy_bps: 0.297                            # ₹297 per crore
+        sell_bps: 0.297
+    # SEBI turnover fee: ₹10 per crore of traded value on both sides, unchanged for years.
+    sebi_fee:
+      - effective_from: 2013-04-01
+        buy_bps: 0.01                             # ₹10 per crore
+        sell_bps: 0.01
+    # GST at 18% applied to brokerage + exchange_fee + sebi_fee (not STT, not stamp duty).
+    gst:
+      - effective_from: 2017-07-01
+        rate: 0.18
+        applies_to: [brokerage, exchange_fee, sebi_fee]
+
+# Capital-gains tax on equity on which STT has been paid (which is every trade above).
+# Finance Act 2024 raised both rates and the LTCG exemption, effective for transfers from 2024-07-23.
+tax:
+  stcg_percent:                                   # holding <= 12 months
+    - effective_from: 2008-04-01
+      rate: 0.15
+    - effective_from: 2024-07-23
+      rate: 0.20
+  ltcg_percent:                                   # holding > 12 months
+    - effective_from: 2018-04-01
+      rate: 0.10
+      exemption_per_fy_inr: 100000
+    - effective_from: 2024-07-23
+      rate: 0.125
+      exemption_per_fy_inr: 125000
+  holding_days_long_term: 365                     # 12 months, measured calendar-day
+
+# India FY runs April 1 to March 31. Needed by tax() to bucket trades.
+fiscal_year:
+  start_month: 4
+  start_day: 1
