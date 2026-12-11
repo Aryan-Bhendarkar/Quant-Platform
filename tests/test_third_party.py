@@ -414,3 +414,23 @@ def test_differences_against_stored_rows_are_problems(tmp_path: Path) -> None:
     write_year(tmp_path / "other", 2010, official)
     [problem] = tp.problems(tp.import_history(tmp_path / "other", now=NOW))
     assert problem.startswith("2010: 1 price")
+
+
+def test_a_zip_member_with_an_implausible_compression_ratio_is_refused(tmp_path: Path) -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(f"NSEDATA4ME-{N4ME_REV}/data/store/aaa.parquet", b"\0" * (4 << 20))
+    with pytest.raises(tp.ThirdPartyError, match="compression ratio"):
+        tp.download_nsedata4me(tmp_path, n4me_transport(buffer.getvalue()), now=NOW)
+    assert not (
+        tmp_path / "raw" / "third_party" / "nsedata4me" / N4ME_REV / "manifest.json"
+    ).exists()
+
+
+def test_a_zip_member_over_the_size_limit_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = n4me_zip({"aaa.parquet": n4me_frame([(D2009, "AAA", "EQ", 10.0)])})
+    monkeypatch.setattr(tp, "MAX_MEMBER_BYTES", 100)
+    with pytest.raises(tp.ThirdPartyError, match="too large"):
+        tp.download_nsedata4me(tmp_path, n4me_transport(content), now=NOW)

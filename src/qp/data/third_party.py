@@ -48,6 +48,12 @@ FLAGGED_SERIES = ("BE", "BZ")
 MAX_SAMPLES = 20
 STAGING_CHUNK = 250  # NSEDATA4ME member files per staged Parquet file (bounds memory)
 TIMEOUT_SECONDS = 120
+# Limits against a replaced or hostile archive (real data: zip 404 MB, largest member 0.3 MB,
+# members 439 MB in all, compression ratio at most 3.8)
+MAX_DOWNLOAD_BYTES = 2 << 30
+MAX_MEMBER_BYTES = 64 << 20
+MAX_ARCHIVE_BYTES = 4 << 30
+MAX_COMPRESSION_RATIO = 100
 
 REVISION = re.compile(r"[0-9a-f]{40}")
 TEJHQ_PATH = re.compile(r"nse/year=(\d{4})/nse_\1\.parquet")
@@ -96,9 +102,11 @@ class UrllibTransport:
             destination.open("wb") as out,
         ):
             while chunk := response.read(1 << 20):
+                size += len(chunk)
+                if size > MAX_DOWNLOAD_BYTES:
+                    raise ThirdPartyError(f"{url}: larger than {MAX_DOWNLOAD_BYTES} bytes")
                 digest.update(chunk)
                 out.write(chunk)
-                size += len(chunk)
         return digest.hexdigest(), size
 
 
@@ -181,10 +189,10 @@ def download_nsedata4me(data_dir: Path, transport: Transport, *, now: datetime) 
     partial = target.with_name(target.name + ".part")
     try:
         with zipfile.ZipFile(partial) as archive:
+            if not _price_members(archive):  # size limits first, then the CRC check
+                raise ThirdPartyError(f"nsedata4me {revision}: no price files in the zip")
             if archive.testzip() is not None:
                 raise ThirdPartyError(f"nsedata4me {revision}: the zip is corrupt")
-            if not any(STORE_MEMBER.fullmatch(n) for n in archive.namelist()):
-                raise ThirdPartyError(f"nsedata4me {revision}: no price files in the zip")
     except (zipfile.BadZipFile, ThirdPartyError):
         partial.unlink(missing_ok=True)
         raise
@@ -253,6 +261,33 @@ def normalise_nsedata4me(frame: pl.DataFrame) -> pl.DataFrame:
     return _to_schema(frame.with_columns(pl.col("date").dt.date()), NSEDATA4ME).collect()
 
 
+def _price_members(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    """The per-stock price files, refused whole if any is implausibly large or compressed."""
+    members = sorted(
+        (i for i in archive.infolist() if STORE_MEMBER.fullmatch(i.filename)),
+        key=lambda i: i.filename,
+    )
+    total = 0
+    for info in members:
+        total += info.file_size
+        if info.file_size > MAX_MEMBER_BYTES:
+            raise ThirdPartyError(f"nsedata4me {info.filename}: member too large")
+        if info.file_size > MAX_COMPRESSION_RATIO * max(info.compress_size, 1):
+            raise ThirdPartyError(f"nsedata4me {info.filename}: implausible compression ratio")
+    if total > MAX_ARCHIVE_BYTES:
+        raise ThirdPartyError("nsedata4me: archive expands beyond the size limit")
+    return members
+
+
+def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+    """Read at most the limit, whatever size the member declares."""
+    with archive.open(info) as handle:
+        data = handle.read(MAX_MEMBER_BYTES + 1)
+    if len(data) > MAX_MEMBER_BYTES:
+        raise ThirdPartyError(f"nsedata4me {info.filename}: member too large")
+    return data
+
+
 def _stage_nsedata4me(archive_path: Path, staging: Path) -> pl.LazyFrame:
     """Normalise every per-stock file in the zip into a few staged Parquet files, without
     extracting the zip, so memory stays bounded."""
@@ -261,15 +296,16 @@ def _stage_nsedata4me(archive_path: Path, staging: Path) -> pl.LazyFrame:
     staging.mkdir(parents=True)
 
     def chunks(archive: zipfile.ZipFile) -> Iterator[list[pl.DataFrame]]:
-        names = sorted(n for n in archive.namelist() if STORE_MEMBER.fullmatch(n))
-        for start in range(0, len(names), STAGING_CHUNK):
+        members = _price_members(archive)
+        for start in range(0, len(members), STAGING_CHUNK):
             frames = []
-            for name in names[start : start + STAGING_CHUNK]:
+            for info in members[start : start + STAGING_CHUNK]:
                 try:
                     raw = pl.read_parquet(
-                        io.BytesIO(archive.read(name)), columns=NSEDATA4ME_COLUMNS
+                        io.BytesIO(_read_member(archive, info)), columns=NSEDATA4ME_COLUMNS
                     )
                 except pl.exceptions.PolarsError as error:
+                    name = info.filename
                     raise ThirdPartyError(f"nsedata4me {name}: unreadable ({error})") from error
                 frames.append(normalise_nsedata4me(raw))
             yield frames
