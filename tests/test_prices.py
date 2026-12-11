@@ -7,8 +7,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from qp.data.bhavcopy import BhavcopyError, parse
-from qp.data.store import ConflictError, import_file, read_prices
+from qp.data.bhavcopy import SCHEMA, BhavcopyError, parse
+from qp.data.store import ConflictError, import_file, read_prices, scan_prices
 
 OLD_HEADER = "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,LAST,PREVCLOSE,TOTTRDQTY,TOTTRDVAL,TIMESTAMP,"
 OLD_ROW = "AAA,EQ,10,12,9,11,11.1,10.5,100,1100.5,3-JAN-2005,"
@@ -132,3 +132,70 @@ def test_second_day_in_a_year_is_appended(tmp_path: Path) -> None:
     )
     assert import_file(next_day, data) == 1
     assert read_prices(data).select(pl.len()).item() == 2
+
+
+def test_rows_carry_their_source(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    import_file(old_file(tmp_path), data)
+    assert read_prices(data)["source"].to_list() == ["nse_manual"]
+
+
+def test_a_year_file_written_before_the_source_column_reads_as_official(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    import_file(old_file(tmp_path), data)
+    stored = data / "prices_daily" / "year=2005" / "prices.parquet"
+    pl.read_parquet(stored).drop("source").write_parquet(stored)
+    assert read_prices(data)["source"].to_list() == ["nse_manual"]
+    assert scan_prices(data).collect().columns == list(SCHEMA)
+
+
+def third_party_day(data: Path, rows: pl.DataFrame, source: str = "tejhq") -> None:
+    stored = data / "prices_daily" / "year=2026" / "prices.parquet"
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    rows.with_columns(pl.lit(source).alias("source")).write_parquet(stored)
+
+
+SME_ROW = NEW_ROW.replace(",AAA,EQ,", ",SSS,SM,")
+
+
+def test_an_official_file_replaces_a_matching_third_party_day(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    official = new_file(tmp_path, NEW_ROW, SME_ROW)
+    third_party_day(data, parse(official).filter(pl.col("series") == "EQ"))
+
+    assert import_file(official, data) == 2
+    stored = read_prices(data).sort("symbol")
+    assert stored.select("symbol", "source").rows() == [
+        ("AAA", "nse_manual"),
+        ("SSS", "nse_manual"),
+    ]
+    assert (data / "raw" / "bhavcopy" / "2026" / official.name).is_file()
+
+
+def test_an_official_file_that_differs_from_a_third_party_day_is_refused(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    official = new_file(tmp_path, NEW_ROW, SME_ROW)
+    third_party_day(
+        data,
+        parse(official).filter(pl.col("series") == "EQ").with_columns(pl.lit(21.5).alias("close")),
+    )
+    with pytest.raises(ConflictError, match=r"1 of 1 .* differ"):
+        import_file(official, data)
+    assert read_prices(data)["source"].to_list() == ["tejhq"]
+    assert not (data / "raw" / "bhavcopy" / "2026" / official.name).exists()
+
+
+def test_an_official_file_missing_a_third_party_row_is_refused(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    official = new_file(tmp_path, NEW_ROW)
+    extra = parse(official).with_columns(pl.lit("BBB").alias("symbol"))
+    third_party_day(data, pl.concat([parse(official), extra]))
+    with pytest.raises(ConflictError, match="not in"):
+        import_file(official, data)
+
+
+def test_a_differing_official_day_is_still_refused(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    import_file(new_file(tmp_path), data)
+    with pytest.raises(ConflictError, match="2026-12-07"):
+        import_file(new_file(tmp_path, NEW_ROW, SME_ROW), data)

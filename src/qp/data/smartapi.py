@@ -31,7 +31,7 @@ import polars as pl
 
 from qp.data.bhavcopy import SCHEMA as BHAVCOPY_SCHEMA
 from qp.data.calendar import CLOSE_KNOWN_AT, IST
-from qp.data.store import read_prices
+from qp.data.store import scan_prices
 
 # The two documented API hosts. v2 first: v1 refused candle requests with 403 on 2026-12-09.
 HOSTS = ("apiconnect-v2.angelone.in", "apiconnect.angelone.in")
@@ -443,8 +443,15 @@ def cross_check(data_dir: Path, broker: pl.DataFrame | None = None) -> pl.DataFr
     """Broker rows (stored, or the given frame) beside the bhavcopy row for the same day."""
     if broker is None:
         broker = read_broker_prices(data_dir)
-    bhav = read_prices(data_dir).select(
-        *KEY, *(pl.col(c).alias(f"nse_{c}") for c in ("open", "high", "low", "close", "volume"))
+    days = broker["date"].unique().to_list()
+    bhav = (
+        scan_prices(data_dir)
+        .filter(pl.col("date").is_in(days))
+        .select(
+            *KEY,
+            *(pl.col(c).alias(f"nse_{c}") for c in ("open", "high", "low", "close", "volume")),
+        )
+        .collect()
     )
     joined = broker.join(bhav, on=KEY, how="inner")
     return joined.select(
