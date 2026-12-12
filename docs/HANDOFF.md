@@ -7,7 +7,7 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 - PRs #6 (P0-04), #7 (P0-14) and #9 (P0-03) merged. Open: **P0-12** PR
   (`ticket/P0-12-third-party-history`), rebased on the merged P0-03.
-- Done: P0-01, P0-02, P0-03, P0-04, P0-09, P0-14. In review: P0-12.
+- Done: P0-01, P0-02, P0-03, P0-04, P0-09, P0-14. In review: P0-06 (PR open).
 - **The cost model prices nothing before 2023-07-01.** New ticket **P0-16** backfills the dated
   table from circulars; **P1-03 is blocked on it** and must not be worked around. See Blocked.
 - `prices_daily` now holds 2005-01-03 to 2026-12-10 (8.74 M rows, 252 MB) with a `source`
@@ -81,6 +81,13 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 - Optional: India VIX before 2010-07-19, if NSE offers it.
 
 ## Last session
+
+- 2026-12-12 (Claude Code): **P0-06 built, in review** (`ticket/P0-06-pit-index-membership`).
+  `qp data universe download|build`, `qp.data.universe(index, day)`; Nifty 50 / Next 50 / 100 / 500
+  from marketcalls (pinned commit, git-blob checked), exact nominal counts on every day
+  2015-01-01 to 2026-12-02. **Nifty 200 is not in the dataset.** Check against NSE's own lists NOT
+  done (no legal source): owner downloads in `docs/owner-downloads.md` section E. Callers must
+  clamp dates below the holdout start. See `docs/research/p0-06-membership-check-2026-12-12.md`.
 
 - 2026-12-12 (Claude Code): **PR #9 merged; P0-12 brought up to date.** Replaced PR #9's
   description, which still described zero brokerage, three fixtures and an owner-verification
