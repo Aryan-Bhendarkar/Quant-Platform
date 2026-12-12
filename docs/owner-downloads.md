@@ -40,3 +40,20 @@ Bhavcopy Final").
    2005–2026 for an individual student doing non-commercial research (SEBI research data-sharing
    policy), and for written permission to download the public archive slowly for personal use.
 2. **College library (BITS / Scaler)**: ask whether students get CMIE Prowess or NSE data access.
+3. **NSE Data & Analytics, same address (P0-07):** ask whether an announcements tool is planned for
+   NSE MCP, and whether low-rate personal automated fetching of announcements can be permitted in
+   writing.
+4. **TrueData (P0-07, optional):** request the Corporate Announcements API sandbox from
+   truedata.in/products/marketdataapi. Ask the price, whether an individual may store the data for
+   personal research, and whether past days can be replayed with original timestamps.
+
+## E. News and filings (P0-07, pending ADR 0016 being accepted)
+
+1. **Once, a test file:** nseindia.com → Companies → Announcements → pick the longest date range
+   offered → download. Drop it in `A:\qp-data\inbox\` and tell Claude: the column names, whether a
+   broadcast time column exists, the longest range allowed, and whether each row has a PDF link.
+2. **Then daily, or weekly if the range allows 7 days:** same download, same folder. Do not
+   automate it. Skipped days are permanent gaps; say so if you will not keep this up.
+3. **Read BSE's terms by hand** (bseindia.com → Terms & Conditions, and `/robots.txt`). Write
+   whether low-rate personal automated fetching is allowed in
+   `docs/research/p0-07-news-source-evaluation-2026-12-12.md` section 11.

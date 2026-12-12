@@ -5,6 +5,7 @@
 - Depends on: P0-09
 - protected: no
 - Spec: docs/architecture/system-spec.md §10
+- **Blocked on:** ADR 0016 (source decision, status proposed). The announcements page on nseindia.com cannot be automated (CLAUDE.md); do not write a fetcher until the owner accepts the ADR. See also docs/proposals/2026-12-12-news-data-and-holdout.md.
 
 ## Goal
 
