@@ -29,7 +29,7 @@ from qp.data.smartapi import (
     read_broker_prices,
     store_broker_prices,
 )
-from qp.data.store import read_prices
+from qp.data.store import scan_prices
 from qp.data.update import MissingDataError
 
 DAILY_TOP_N = 250  # about 7.5 minutes at the documented 2,000 candle requests per hour
@@ -58,9 +58,8 @@ def daily_symbols(
 ) -> list[str]:
     """Allowed ETFs plus the `top_n` EQ stocks by traded value on the latest bhavcopy day on or
     before `on_or_before` (never a later day)."""
-    prices = read_prices(data_dir).filter(
-        (pl.col("series") == "EQ") & (pl.col("date") <= on_or_before)
-    )
+    eq = scan_prices(data_dir).filter((pl.col("series") == "EQ") & (pl.col("date") <= on_or_before))
+    prices = eq.filter(pl.col("date") == pl.col("date").max()).collect()
     if prices.is_empty():
         raise MissingDataError(
             f"no stored bhavcopy on or before {on_or_before} to choose daily symbols from"
@@ -76,7 +75,16 @@ def daily_symbols(
 def _anchors(data_dir: Path, symbols: Collection[str], before: date) -> pl.DataFrame:
     """Last stored session before `before` per symbol, from either store (bhavcopy preferred)."""
     columns = ["symbol", "date", "close", "volume"]
-    bhav = read_prices(data_dir).filter(pl.col("series") == "EQ").select(columns)
+    bhav = (
+        scan_prices(data_dir)
+        .filter(
+            (pl.col("series") == "EQ")
+            & (pl.col("date") < before)
+            & (pl.col("date") >= before - MAX_ANCHOR_AGE)
+        )
+        .select(columns)
+        .collect()
+    )
     broker = read_broker_prices(data_dir).select(columns)
     both = pl.concat(
         [bhav.with_columns(pl.lit(0).alias("rank")), broker.with_columns(pl.lit(1).alias("rank"))]

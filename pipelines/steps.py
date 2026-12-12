@@ -37,7 +37,7 @@ from qp.data.smartapi import (
     download_scrip_master,
     read_broker_prices,
 )
-from qp.data.store import read_prices
+from qp.data.store import scan_prices
 from qp.data.update import MissingDataError, update_day
 
 log = logging.getLogger("qp.daily")
@@ -98,7 +98,8 @@ def nse_check_step(
             return
         target = previous_session(session)
         folder = data_dir / "checks" / "nse_mcp"
-        stored = stored_closes(read_prices(data_dir), read_broker_prices(data_dir), target)
+        prices = scan_prices(data_dir).filter(pl.col("date") == target).collect()
+        stored = stored_closes(prices, read_broker_prices(data_dir), target)
         etf_list = list(etfs) if etfs is not None else allowed_etfs()
         try:
             scope = set(daily_symbols(data_dir, etf_list, on_or_before=target))

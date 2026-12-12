@@ -1,7 +1,7 @@
 # P0-03: Indian cost and tax model
 
 - Phase: 0
-- Status: in review (PR #9)
+- Status: done (PR #9, merged 2026-12-12)
 - Depends on: P0-01
 - protected: owner-mode
 - Spec: docs/architecture/system-spec.md §6, §15; config/validation.yaml

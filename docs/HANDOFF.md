@@ -5,33 +5,35 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Status (2026-12-12)
 
-- PRs #6 (P0-04) and #7 (P0-14) merged. Open: **P0-12** PR (`ticket/P0-12-third-party-history`)
-  and **P0-03** PR (`ticket/P0-03-cost-model`).
-- Done: P0-01, P0-02, P0-04, P0-09, P0-14. In review: P0-12, P0-03 (PR #9).
+- PRs #6 (P0-04), #7 (P0-14) and #9 (P0-03) merged. Open: **P0-12** PR
+  (`ticket/P0-12-third-party-history`), rebased on the merged P0-03.
+- Done: P0-01, P0-02, P0-03, P0-04, P0-09, P0-14. In review: P0-12.
 - **The cost model prices nothing before 2023-07-01.** New ticket **P0-16** backfills the dated
   table from circulars; **P1-03 is blocked on it** and must not be worked around. See Blocked.
-- `prices_daily` holds 2005-01-03 to 2026-12-10 (8.74 M rows) with a `source` column
-  (`nse_manual`, `nsedata4me`, `tejhq`). P0-13 not yet verified for research.
+- `prices_daily` now holds 2005-01-03 to 2026-12-10 (8.74 M rows, 252 MB) with a `source`
+  column: `nse_manual` (official files), `nsedata4me` (2005-2009), `tejhq` (2010 on). Two
+  official days match exactly; TejHQ and NSEDATA4ME agree on every shared row
+  (`docs/research/p0-12-history-import-2026-12-11.md`). Not yet verified for research: P0-13.
 - Data verified against NSE: NIFTYBEES 2026-12-01 to 12-07 equal NSE's MCP server exactly;
   NSE's corporate-action files explain SmartAPI's adjusted 2005 prices but miss some 2005 events
   (`docs/research/p0-04-verification-2026-12-09.md`).
-- Daily run now: `market_data` (inbox bhavcopy, else SmartAPI with the anchor check) and
-  `nse_check` (previous session's closes vs NSE MCP).
+- Daily run: `market_data` (stored day, else inbox bhavcopy, else SmartAPI with the anchor check)
+  and `nse_check` (previous session's closes vs NSE MCP). SmartAPI evening candles for
+  2026-12-09/10 equal the official rows exactly.
 - History decision: **ADR 0014** (verified third-party copies of NSE bhavcopy; survivor-only data
-  can never pass a gate). NSE MCP servers are configured for Claude Code in `.mcp.json`
-  (approve them on first use).
+  can never pass a gate). Cost and tax decision: **ADR 0015**. NSE MCP servers are configured for
+  Claude Code in `.mcp.json` (approve them on first use).
 
 ## Next tickets, in order
 
 1. **P0-10** inbox importer and `qp data todo` (no owner input needed to build). The 222 files
    already in `A:\qp-data\raw\` are filed; the importer must accept that layout.
-2. **P0-12** third-party history import (data only; no third-party code). Needs the owner to
-   download the TejHQ / NSEDATA4ME data files (see Blocked).
+2. **P0-12** in review (history imported).
 3. **P0-11** security master.
 4. **P0-13** verification. Needs the owner's ~60 downloads: generate the list, then stop and ask.
 5. **P0-15** liquidity universe and SURVIVOR_ONLY stamp; then P0-05, P0-06 (reduced), P0-08.
-6. ~~**P0-03** cost model~~ — built; PR #9 in review. Then **P0-16** (backfill the cost table
-   from circulars) before P1-03, which cannot run its walk-forward without it.
+6. ~~**P0-03** cost model~~ — merged (PR #9). Next in that line is **P0-16** (backfill the cost
+   table from circulars), which needs owner downloads and blocks P1-03's walk-forward.
 7. P1 tickets in index order; **P1-11** (risk-flag data) before P1-08.
 8. Check after the first evening runs: compare SmartAPI rows stored on the evening of their
    session with NSE MCP (closes final at 18:00 IST? ADR 0013), and read `checks/nse_mcp/`.
@@ -55,11 +57,7 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Blocked (waiting for the owner)
 
-- Merge PR #6 (P0-04), then the P0-14 PR (retarget it to `main` first).
-- Commit your edit to `.env.example` yourself (agents may not touch env files); the secrets
-  hook found no values in it.
-- P0-12: download the history datasets named in ADR 0014 (TejHQ `tejhq/indian-markets` raw tree
-  from 2010; NSEDATA4ME snapshot 2005–2009) into `A:\qp-data\inbox\third_party\`. Data only.
+- Review and merge the P0-12 PR (now rebased on the merged P0-03; conflicts resolved).
 - **P0-16 needs owner downloads: NSE circulars for the transaction-charge history.** The cost
   model raises `CostsError` for any date before **2023-07-01** (earliest `exchange_fee` block), so
   all three `must_include_periods` in `config/validation.yaml` and the §15 gate's 12-year minimum
@@ -69,15 +67,30 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   generate the list. Never let a session guess a historical rate to unblock itself.
   First item on that list: the 2023-07-01 boundary is itself unsourced — the rate is right for the
   era but no circular is cited for the date, and sourced coverage really starts 2024-10-01.
-- P0-03: nothing blocks the PR merge. The five golden fixtures were read off Angel One's
-  calculator on 2026-12-12 and the model reconciles within ₹0.02. Still worth doing when
-  convenient: a real contract note would settle whether the ₹5 brokerage minimum really applies to
-  sell legs (their calculator floors the buy leg only; we encode the published policy, both legs)
-  and whether DP is ₹20 flat or ₹20 plus a separate CDSL component. Adding one as a sixth fixture
-  row needs no code change.
+- P0-03 is merged and nothing blocks it. Still worth doing when convenient: a real Angel One
+  contract note would settle whether the ₹5 brokerage minimum really applies to sell legs (their
+  calculator floors the buy leg only; we encode the published policy, both legs) and whether DP is
+  ₹20 flat or ₹20 plus a separate CDSL component. Adding one as a sixth fixture row needs no code
+  change.
+- Proposal `docs/proposals/2026-12-11-holdout-capped-price-loader.md` (protected zone).
+- Optional: protect `checks/nse_mcp/accepted.json` in the protect hook.
+- Optional: delete `A:\qp-data\inbox\third_party\` (first manual copy; the pinned copy is in
+  `raw/third_party/`) and `A:\qp-data\backup\prices_daily-before-P0-12` once P0-12 is merged.
+- Decide: TejHQ updates daily from the official bhavcopy. Using it as the primary daily source
+  (SmartAPI as fallback) would end the SmartAPI rate-limit failures; needs an ADR.
 - Optional: India VIX before 2010-07-19, if NSE offers it.
 
 ## Last session
+
+- 2026-12-12 (Claude Code): **PR #9 merged; P0-12 brought up to date.** Replaced PR #9's
+  description, which still described zero brokerage, three fixtures and an owner-verification
+  table that no longer applied — materially wrong at merge time. Then merged `main` into
+  `ticket/P0-12-third-party-history`: the only conflict was this file (and
+  `docs/tickets/README.md`, which auto-merged), because both sides had rewritten Status, Blocked
+  and Last session. Resolved as a union, dropping items both sides had left stale — "merge PR #6
+  and #7", the `.env.example` commit, "download the history datasets" and "restart in owner mode
+  for P0-03" are all done. No code conflict: P0-03 only added files P0-12 never touched.
+  `check.ps1` green on the merge result.
 
 - 2026-12-12 (Claude Code, owner mode, second pass): **three review findings on PR #9 fixed, and
   the quant reviewer then found more.** 240 tests pass (was 228), `check.ps1` green, and no golden
@@ -149,6 +162,13 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   before merging the PR. The three `CMTR*.pdf` files in `A:\qp-data\` are NSE holiday circulars,
   not contract notes — ticket's "or a real contract note" clause lets us proceed with the
   calculator option; real contract notes can be added as a fourth fixture later.
+
+- 2026-12-11 (Claude Code): merged #6 and #7. P0-12 built: `qp data history download` (pinned,
+  hashed) and `qp data history import`; real run imported 8.74 M rows in 31 s. Quant review found
+  that official files could no longer be imported over third-party days; fixed (an official file
+  replaces a matching third-party day, refuses a differing one). 199 tests pass, 22 leakage.
+  The run of 2026-12-11 10:09 failed loudly for session 2026-12-10 (SmartAPI 403s, 123 of 250);
+  TejHQ now holds that session. Owner mode was not on, so P0-03 waits.
 
 - 2026-12-10 (Claude Code, continued): the scheduled runs of 2026-12-09 19:57 and 2026-12-10
   11:22 never finished. A manual run took 51 minutes: SmartAPI answered many candle requests

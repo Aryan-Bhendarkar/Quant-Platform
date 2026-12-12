@@ -30,7 +30,9 @@ SCHEMA: dict[str, pl.DataType] = {
     "turnover": pl.Float64(),
     "trades": pl.Int64(),
     "as_of": pl.Datetime("us", "UTC"),
+    "source": pl.String(),  # provenance (ADR 0014): nse_manual, tejhq, nsedata4me
 }
+SOURCE = "nse_manual"  # an official bhavcopy file downloaded by hand
 OLD_COLUMNS = {
     "symbol": "SYMBOL",
     "series": "SERIES",
@@ -121,22 +123,28 @@ def parse(path: Path) -> pl.DataFrame:
     day: date = frame["date"][0]
     known_at = datetime.combine(day, CLOSE_KNOWN_AT, IST)
     return frame.with_columns(
-        pl.lit(known_at).dt.convert_time_zone("UTC").cast(SCHEMA["as_of"]).alias("as_of")
+        pl.lit(known_at).dt.convert_time_zone("UTC").cast(SCHEMA["as_of"]).alias("as_of"),
+        pl.lit(SOURCE).alias("source"),
     ).select(list(SCHEMA))
 
 
 def _check(frame: pl.DataFrame, name: str) -> None:
-    needed = ["date", "symbol", "series", *PRICES, "volume"]
-    if sum(frame.select(needed).null_count().row(0)):
-        raise BhavcopyError(f"{name}: missing values in required columns")
     if frame["date"].n_unique() != 1:
         raise BhavcopyError(f"{name}: more than one trade date")
     expected = date_in_name(name)
     if expected and frame["date"][0] != expected:
         raise BhavcopyError(f"{name}: holds {frame['date'][0]}, not the date in the file name")
+    check_rows(frame, name)
+
+
+def check_rows(frame: pl.DataFrame, name: str) -> None:
+    """Rules every stored price row meets, whatever its source. Raises BhavcopyError."""
+    needed = ["date", "symbol", "series", *PRICES, "volume"]
+    if sum(frame.select(needed).null_count().row(0)):
+        raise BhavcopyError(f"{name}: missing values in required columns")
     if frame.select(pl.any_horizontal(pl.col(*PRICES) <= 0).any()).item():
         raise BhavcopyError(f"{name}: non-positive price")
     if not frame.filter(pl.col("high") < pl.col("low")).is_empty():
         raise BhavcopyError(f"{name}: high below low")
-    if frame.select("symbol", "series").is_duplicated().any():
-        raise BhavcopyError(f"{name}: duplicate symbol and series")
+    if frame.select("date", "symbol", "series").is_duplicated().any():
+        raise BhavcopyError(f"{name}: duplicate date, symbol and series")
