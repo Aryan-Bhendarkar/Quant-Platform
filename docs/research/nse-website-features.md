@@ -1,13 +1,16 @@
 # NSE website and MCP: what to use for better decisions
 
 - Date: 2026-12-09
-- Rule: everything here comes from NSE's own pages or files, fetched **by hand** (allowed), through
-  **NSE MCP** (official, light use), or through the **broker API**. Never by scraping or browser
-  automation of nseindia.com (Terms of Use; ADR 0014).
+- Rule: everything here comes from NSE's own pages or files, fetched **by hand**, by **low-rate
+  automated request** (≤ 4 a minute through `qp.data.nse_web.nse_transport()`; ADR 0017, which
+  replaced the earlier ban as of 2026-12-12), through **NSE MCP** (official, light use), or
+  through the **broker API**. Still never: bulk backfills, browser automation of nseindia.com, or
+  retrying around a 403.
 - Every idea below is a *candidate*. It earns a place only by passing the validation gates.
 - Paths are as of Dec 2026; NSE moves pages. If a path is wrong, search the site for the name.
 
-Legend for **Route**: `M` = manual download, `MCP` = NSE MCP tool, `API` = broker API,
+Legend for **Route**: `M` = manual download (since ADR 0017, most `M` rows may instead be fetched
+by code at ≤ 4 requests a minute), `MCP` = NSE MCP tool, `API` = broker API,
 `D` = already in the third-party daily datasets (TejHQ / NSEDATA4ME).
 
 ## 1. Prices, liquidity and market regime (core inputs)

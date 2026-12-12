@@ -2,6 +2,9 @@
 
 - Status: accepted
 - Date: 2026-12-09
+- Amended by: ADR 0017 (the Context's "code must not download bhavcopy files" rested on an
+  absolute ban on automated NSE requests; low-rate requests are now allowed, but ADR 0017
+  clause 7 keeps **bulk** price history off NSE, so this ADR's decision is unchanged)
 
 ## Context
 ADR 0012 fixed the `prices_daily` schema but not where files come from. NSE's Terms of Use forbid
