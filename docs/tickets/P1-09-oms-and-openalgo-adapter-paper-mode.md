@@ -12,6 +12,15 @@ Orders flow through one path; for now only to the paper adapter.
 
 ## Acceptance criteria
 
+- [ ] Day-end settlement calls `qp.validation.costs.settlement_charges(sell_isins, on_date)` with
+      the count of **distinct ISINs** sold that day, not the number of sell orders. Two sells of
+      one scrip on one day must be charged once (ADR 0015 §5). `settlement_charges` cannot enforce
+      this — it only sees the count — so the aggregation needs its own test here: feed two fills on
+      one ISIN plus one on another and assert the charge is ₹47.20, not ₹70.80. A spurious DP
+      charge is ₹23.60, about 0.5% of a ₹5,000 position
+- [ ] Paper fills apply slippage from `config/validation.yaml` as well as `charges()`, so paper and
+      backtest cost the same trade identically (ADR 0015 §7)
+
 - [ ] Idempotent client order IDs; retries cannot double-send
 - [ ] Limit orders within the price band; algo tag field carried on every order
 - [ ] Adapters: `PaperAdapter` (next-open fills with slippage + `costs.charges`; disaster stop triggers on the day's low, fills at the stop or at the open on a gap) and `OpenAlgoAdapter` (disabled unless mode is live)
