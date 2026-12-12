@@ -40,3 +40,24 @@ Bhavcopy Final").
    2005–2026 for an individual student doing non-commercial research (SEBI research data-sharing
    policy), and for written permission to download the public archive slowly for personal use.
 2. **College library (BITS / Scaler)**: ask whether students get CMIE Prowess or NSE data access.
+
+## E. Index membership checks (P0-06; optional, no build waits on them)
+
+**No longer owner-only as of ADR 0017 (2026-12-12):** three press releases is three requests, well
+inside the 4-a-minute budget, so a session can fetch these itself through
+`qp.data.nse_web.nse_transport()`. Kept here because downloading them by hand is still fine and is
+faster if the owner is at the machine. Save these three NSE Indices press releases (niftyindices.com
+→ Media → Press Release, or `https://www.niftyindices.com/Press_Release/<file>`) into
+`A:\qp-data\inbox\`, then ask Claude to run the check. Each is a Nifty 50 change with effective
+date shown; the check is that the named stocks are members the day before or after as stated.
+
+| # | File | Nifty 50 change effective |
+| --- | --- | --- |
+| 1 | `ind_prs28082017.pdf` | 2017-09-29 (7 names: ACC, Bank of Baroda, Tata Motors DVR, Tata Power out) |
+| 2 | `ind_prs20082020.pdf` | 2020-09-25 (Infratel, Zee out; Divi's Labs, SBI Life in) |
+| 3 | `ind_prs23082024.pdf` | 2024-09-30 (Divi's Labs, LTIMindtree out; BEL, Trent in) |
+
+**Nifty 200 is not in the marketcalls dataset** (it holds Nifty 50, Next 50, 100, 500, Midcap 150,
+Smallcap 250 and sectors). If P0-08 needs the official Nifty 200 (it reproduces Nifty 200
+Momentum 30), the Nifty 200 constituent files and every Nifty 200 review press release since 2015
+are needed too. P0-15's liquidity universe does not need them.

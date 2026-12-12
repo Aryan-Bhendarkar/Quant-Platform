@@ -15,7 +15,7 @@ from pipelines import notify
 from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_daily
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
-from qp.data import smartapi, third_party
+from qp.data import smartapi, third_party, universe_membership
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
@@ -29,6 +29,8 @@ data_app = typer.Typer(help="Market data.", no_args_is_help=True)
 app.add_typer(data_app, name="data")
 history_app = typer.Typer(help="Third-party bhavcopy history (ADR 0014).", no_args_is_help=True)
 data_app.add_typer(history_app, name="history")
+universe_app = typer.Typer(help="Point-in-time index membership (P0-06).", no_args_is_help=True)
+data_app.add_typer(universe_app, name="universe")
 
 
 def _data_dir() -> Path:
@@ -79,6 +81,38 @@ def history_import() -> None:
         for line in found:
             typer.echo(f"FAILED: {line}", err=True)
         raise typer.Exit(1)
+
+
+@universe_app.command("download")
+def universe_download() -> None:
+    """Download the marketcalls index-membership data files from GitHub, pinned and hashed, into
+    raw/third_party/. Data only: the project's code is not run."""
+    transport = third_party.UrllibTransport()
+    try:
+        folder = universe_membership.download_membership(
+            _data_dir(), transport, now=datetime.now(UTC)
+        )
+    except (universe_membership.UniverseError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"{universe_membership.SOURCE}: {folder}")
+
+
+@universe_app.command("build")
+def universe_build() -> None:
+    """Build reference/universe_membership.parquet from the latest download, checked against the
+    dataset's own month-end lists. Refuses the whole build on any disagreement."""
+    try:
+        summary = universe_membership.build_membership(_data_dir(), now=datetime.now(UTC))
+    except (universe_membership.UniverseError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"revision {summary['revision']}")
+    for index, entry in summary["indices"].items():
+        typer.echo(
+            f"{index}: {entry['covered_from']} to {entry['covered_through']}, "
+            f"{entry['month_end_lists_checked']} month-end lists matched"
+        )
 
 
 @data_app.command("import")
