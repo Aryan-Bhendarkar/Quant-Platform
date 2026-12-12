@@ -41,8 +41,13 @@ segments:
     # NSE transaction charge, cut by the exchange per SEBI's uniform-fee circular (2024-10-01).
     # Both sides.
     exchange_fee:
+      # ₹325 per crore is the right rate for this era, but the 2023-07-01 START DATE IS NOT
+      # SOURCED: no circular number is recorded for it anywhere in the repo, and 0.00325% long
+      # predates 2023. This block is therefore the earliest date charges() can price, and that
+      # edge is an artefact of this file rather than a fact about NSE's fee history. First item
+      # on ticket P0-16's download list.
       - effective_from: 2023-07-01
-        buy_bps: 0.325                            # ₹325 per crore — circular only, UNVERIFIED
+        buy_bps: 0.325                            # ₹325 per crore — UNVERIFIED, date unsourced
         sell_bps: 0.325
       - effective_from: 2024-10-01
         buy_bps: 0.297                            # ₹297 per crore — VERIFIED 2026-12-12
@@ -94,7 +99,10 @@ tax:
     - effective_from: 2024-07-23
       rate: 0.125
       exemption_per_fy_inr: 125000
-  holding_days_long_term: 365                     # 12 months, measured calendar-day
+  # Section 2(42A): listed equity with STT paid is long-term when held for MORE than 12 months.
+  # Measured in calendar months, not 365 days: buy 2024-01-01 / sell 2025-01-01 is exactly 12
+  # months but 366 days, and is short-term. Selling on the 12-month mark itself is short-term.
+  holding_months_long_term: 12
 
 # India FY runs April 1 to March 31. Needed by tax() to bucket trades.
 fiscal_year:

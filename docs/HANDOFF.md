@@ -7,8 +7,9 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 - PRs #6 (P0-04) and #7 (P0-14) merged. Open: **P0-12** PR (`ticket/P0-12-third-party-history`)
   and **P0-03** PR (`ticket/P0-03-cost-model`).
-- Done: P0-01, P0-02, P0-04, P0-09, P0-14. In review: P0-12, P0-03 (PR #9 corrected
-  2026-12-12 and ready to merge).
+- Done: P0-01, P0-02, P0-04, P0-09, P0-14. In review: P0-12, P0-03 (PR #9).
+- **The cost model prices nothing before 2023-07-01.** New ticket **P0-16** backfills the dated
+  table from circulars; **P1-03 is blocked on it** and must not be worked around. See Blocked.
 - `prices_daily` holds 2005-01-03 to 2026-12-10 (8.74 M rows) with a `source` column
   (`nse_manual`, `nsedata4me`, `tejhq`). P0-13 not yet verified for research.
 - Data verified against NSE: NIFTYBEES 2026-12-01 to 12-07 equal NSE's MCP server exactly;
@@ -29,7 +30,8 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 3. **P0-11** security master.
 4. **P0-13** verification. Needs the owner's ~60 downloads: generate the list, then stop and ask.
 5. **P0-15** liquidity universe and SURVIVOR_ONLY stamp; then P0-05, P0-06 (reduced), P0-08.
-6. ~~**P0-03** cost model~~ — built and corrected; PR #9 ready to merge.
+6. ~~**P0-03** cost model~~ — built; PR #9 in review. Then **P0-16** (backfill the cost table
+   from circulars) before P1-03, which cannot run its walk-forward without it.
 7. P1 tickets in index order; **P1-11** (risk-flag data) before P1-08.
 8. Check after the first evening runs: compare SmartAPI rows stored on the evening of their
    session with NSE MCP (closes final at 18:00 IST? ADR 0013), and read `checks/nse_mcp/`.
@@ -58,15 +60,56 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   hook found no values in it.
 - P0-12: download the history datasets named in ADR 0014 (TejHQ `tejhq/indian-markets` raw tree
   from 2010; NSEDATA4ME snapshot 2005–2009) into `A:\qp-data\inbox\third_party\`. Data only.
-- P0-03: nothing blocking the merge — the five golden fixtures were read off Angel One's
-  calculator on 2026-12-12 and the model reconciles with them. Still worth doing when convenient:
-  a real Angel One contract note would settle whether the ₹5 brokerage minimum really applies to
+- **P0-16 needs owner downloads: NSE circulars for the transaction-charge history.** The cost
+  model raises `CostsError` for any date before **2023-07-01** (earliest `exchange_fee` block), so
+  all three `must_include_periods` in `config/validation.yaml` and the §15 gate's 12-year minimum
+  are unpriceable against ~22 years of prices. **P1-03's walk-forward is blocked.** Claude may not
+  download from nseindia.com (CLAUDE.md), and broker blogs are not citable evidence for a rate
+  that prices real money, so the owner has to supply the circulars; P0-16's first job is to
+  generate the list. Never let a session guess a historical rate to unblock itself.
+  First item on that list: the 2023-07-01 boundary is itself unsourced — the rate is right for the
+  era but no circular is cited for the date, and sourced coverage really starts 2024-10-01.
+- P0-03: nothing blocks the PR merge. The five golden fixtures were read off Angel One's
+  calculator on 2026-12-12 and the model reconciles within ₹0.02. Still worth doing when
+  convenient: a real contract note would settle whether the ₹5 brokerage minimum really applies to
   sell legs (their calculator floors the buy leg only; we encode the published policy, both legs)
-  and whether DP is ₹20 flat or ₹20 plus a separate CDSL component. Adding a contract note as a
-  sixth fixture row needs no code change.
+  and whether DP is ₹20 flat or ₹20 plus a separate CDSL component. Adding one as a sixth fixture
+  row needs no code change.
 - Optional: India VIX before 2010-07-19, if NSE offers it.
 
 ## Last session
+
+- 2026-12-12 (Claude Code, owner mode, second pass): **three review findings on PR #9 fixed, and
+  the quant reviewer then found more.** 240 tests pass (was 228), `check.ps1` green, and no golden
+  charge line moved — the five round trips still reconcile within ₹0.02.
+  - **The cost model prices nothing before 2023-07-01** (earliest `exchange_fee` block; the other
+    components reach back further). Documented rather than patched: ADR 0015 Consequences,
+    `test_earliest_priceable_date_is_pinned`, and `test_validation_gate_periods_are_not_yet_
+    priceable` which reads the gate windows out of `config/validation.yaml`. New ticket **P0-16**
+    backfills the table; P1-03 now depends on it and says explicitly not to skip sessions, default
+    a rate or catch the error. **No rate was guessed** — the circulars need owner downloads.
+  - `settlement_charges()` read its GST rate from whichever segment came first in the YAML. It now
+    takes an explicit keyword-only `segment` and raises on an unknown one.
+  - **Tax bug the reviewer caught:** the long-term test was `holding_days > 365`, so a hold of
+    exactly 12 months across a leap year (buy 2024-01-01, sell 2025-01-01 = 366 days) was called
+    long-term and taxed at 12.5% inside the ₹1.25 lakh exemption — **₹0 instead of ₹4,000** on a
+    ₹20,000 gain. Now counted in calendar months per Section 2(42A); `config/costs.yaml` carries
+    `holding_months_long_term: 12` in place of the days key. Selling on the 12-month mark is
+    short-term (the law, and the conservative side of a tie).
+  - Two silent defaults removed: a `gst` block missing `applies_to`, naming a component that does
+    not exist, or a `dp_charge` block missing `gst_applies`, all used to quietly cut the charge.
+    They now raise, which matters because P0-16 is about to hand-write many blocks by that route.
+  - `charges(qty=True)` priced as qty=1 (`bool` is an `int`); both functions now guard it.
+  - Honest-test cleanup: the DP test was a tautology comparing two identical calls. It now asserts
+    what it can (linearity in ISIN count, no size parameter) and the property it cannot —
+    that a caller passes distinct-ISIN counts — moved to a P1-09 acceptance criterion.
+  - ADR 0015 corrections: it claimed a fills-ledger test that does not exist (`charges()` has no
+    caller outside its own tests yet — now stated as a P1-03/P1-09 criterion), claimed
+    contract-note parity in its title (calculator parity, note pending), said a ₹5,000 position
+    costs "around 0.5%" round trip when it is **0.93%** (₹46.55; the figure feeds P1-07's minimum
+    position size), and said nothing about **slippage** — 30 bps a round trip, larger than every
+    statutory charge here combined, owned by the fill engines and now a §7 decision clause plus
+    acceptance criteria on P1-03 and P1-09.
 
 - 2026-12-12 (Claude Code, owner mode): **P0-03 cost model corrected and PR #9 made mergeable.**
   The branch had modelled Angel One delivery brokerage as ₹0 and omitted the IPFT levy and the DP
@@ -89,6 +132,7 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
     leg (a calculator bug — we encode Angel One's published policy). ADR 0015 corrected.
   - 228 tests pass (was 203), `check.ps1` green. Worst reconciliation residual ₹0.02 on a round
     trip, inside the ticket's ₹0.05 tolerance; the gap is the calculator's float half-paisa ties.
+    (Superseded by the second pass above: 240 tests now, and three more findings fixed.)
   - Open for the owner: a real contract note to confirm the ₹5 sell-leg floor and the DP split.
 
 - 2026-12-11 (Claude Code, owner mode): P0-03 built. `qp.validation.costs.charges()` returns the
@@ -100,7 +144,8 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   rate-table switch at 2024-10-01), tax tests for both regimes and a mixed FY 2024-25. Quant
   reviewer: no BLOCKERS/HIGH; MED on per-trade rate pick addressed; MED on STT effective_from
   (2013-06-01) accepted (rate value correct for scope). 203 tests pass, 22 leakage.
-  `check.ps1` green. Owner must verify the three fixtures against Angel One's calculator UI
+  `check.ps1` green. (The "22 leakage" count in this entry was stale bookkeeping; it is 20, and
+  no leakage test is cost-related.) Owner must verify the three fixtures against Angel One's UI
   before merging the PR. The three `CMTR*.pdf` files in `A:\qp-data\` are NSE holiday circulars,
   not contract notes — ticket's "or a real contract note" clause lets us proceed with the
   calculator option; real contract notes can be added as a fourth fixture later.

@@ -1,0 +1,94 @@
+# P0-16: Backfill the dated cost table toward 2005
+
+- Phase: 0
+- Status: todo
+- Depends on: P0-03
+- protected: owner-mode
+- Spec: docs/architecture/system-spec.md §6, §15; ADR 0015; config/validation.yaml
+
+## Goal
+
+`charges()` prices a trade on any session the price history covers, using the rate that was
+actually in force, so the §15 backtest gate can run over its full window.
+
+## Why this exists
+
+P0-03 built the cost model against Angel One's calculator, which has **no date input**: only the
+regime in force on 2026-12-12 could be verified. The dated table therefore starts late, and
+`charges()` raises `CostsError` for every date before **2023-07-01** — the earliest `exchange_fee`
+block, which is the binding constraint.
+
+Earliest block per component today:
+
+| Component | Earliest block | Verified |
+|---|---|---|
+| `exchange_fee` | 2023-07-01 | 2024-10-01 block only |
+| `stamp_duty` | 2020-07-01 | current regime |
+| `brokerage`, `depository.dp_charge` | 2019-10-01 | current regime |
+| `gst` | 2017-07-01 | current regime |
+| `stt` | 2013-06-01 | current regime |
+| `sebi_fee`, `ipft_fee` | 2013-04-01 | current regime |
+
+Consequences: P0-12 gives roughly 22 years of prices against 3.4 years of cost coverage; all three
+`must_include_periods` in `config/validation.yaml` (2008-09, 2020, 2022) are unpriceable; the
+12-year minimum history cannot be met. **P1-03 is blocked on this ticket.**
+
+## The hard rule
+
+**Never invent or interpolate a rate.** Every block added must cite a specific NSE circular, SEBI
+notification or Finance Act in a comment beside it — circular number and date, not "around 2014".
+Mark every backfilled block `UNVERIFIED` in the config: the calculator cannot check history, so a
+circular citation is the only evidence available short of a contract note from that year.
+
+Where a rate cannot be sourced, **leave the gap** and let `CostsError` fire. A wrong historical
+rate silently misprices a backtest and is strictly worse than a refusal. Partial backfill is a
+valid outcome: moving the earliest priceable date from 2023-07-01 to 2013 is worth having even if
+2005-2012 stays unpriceable.
+
+## Why the owner has to supply the sources
+
+CLAUDE.md and `docs/HANDOFF.md` forbid automated downloads from nseindia.com and
+niftyindices.com, by script or browser agent. NSE's circular archive is the primary source for the
+transaction-charge history, so Claude cannot fetch it. Secondary sources (broker blogs, comparison
+sites) are **not** acceptable evidence here: they are undated, frequently wrong about old slabs,
+and cannot be cited as a circular.
+
+So the work splits: the owner downloads the circulars, Claude reads them and writes the blocks.
+
+## Acceptance criteria
+
+- [ ] **First item: source the 2023-07-01 `exchange_fee` boundary itself.** The ₹325-per-crore
+      rate is right for that era, but no circular is cited for the start date, and 0.00325% long
+      predates 2023 — so the "earliest priceable date" the repo now advertises rests on an
+      invented boundary. Sourced coverage really begins at the 2024-10-01 block. The one circular
+      that fixes this probably pushes coverage back several years at once, so it is the cheapest
+      win in this ticket.
+- [ ] Generate the download list first: for each component, the exact circulars needed to cover
+      2005-01-01 to the current earliest block. Write it into `docs/owner-downloads.md` as a new
+      section, then stop and ask the owner.
+- [ ] For each circular the owner supplies, add a dated block to `config/costs.yaml` with the
+      circular number and date in a comment, marked `UNVERIFIED`.
+- [ ] `EARLIEST_PRICEABLE_DATE` in `tests/test_costs.py` is updated to whatever the backfill
+      achieves, and `test_earliest_priceable_date_is_pinned` still passes.
+- [ ] `test_validation_gate_periods_are_not_yet_priceable` is inverted (gate periods now price) or
+      narrowed to the periods still uncovered — never deleted while a gap remains.
+- [ ] A test per backfilled regime boundary: the rate on the day before and the day of each
+      `effective_from` differ as the circular says.
+- [ ] ADR 0015's Consequences bullet is updated with the new earliest priceable date, or a short
+      follow-up ADR records what could not be sourced and why.
+- [ ] `scripts\windows\check.ps1` passes.
+
+## Real-data check
+
+- [ ] Price one trade in each `must_include_periods` window and reconcile the breakdown by hand
+      against the cited circulars. Paste the arithmetic in the PR.
+- [ ] If the owner has a contract note from any backfilled year, reconcile against it and upgrade
+      that block from `UNVERIFIED` to contract-note-verified.
+
+## Out of scope
+
+- Capital-gains tax history before 2008-04-01 (STCG) and 2018-04-01 (LTCG): the current blocks
+  already cover every FY the owner can have traded, and `tax()` is bucketed by `sell_date`.
+- Brokerage before 2019-10-01: the owner's Angel One account did not exist. If a backtest needs
+  pre-2019 brokerage, use the 2019-10-01 block's rates and say so in the tear sheet, or add a
+  block citing Angel One's own historical pricing page — not a guess.

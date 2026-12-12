@@ -19,6 +19,19 @@ Every backtest, paper fill and live fill uses one charges function that matches 
 - [x] Hypothesis property tests: charges >= 0, monotonic in quantity, round trip > 0, every line quantised to paisa
 - [x] Golden test against **5** round trips read off Angel One's brokerage calculator on 2026-12-12 (`tests/fixtures/angel_one_charges.json`); derivation in `docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md`
 
+## Known limitation that ships with this ticket
+
+**The model prices nothing before 2023-07-01.** The dated table's earliest `exchange_fee` block
+starts there, so `charges()` raises `CostsError` for any earlier date. That is the designed
+behaviour (a guessed historical rate would silently misprice a backtest) but it means:
+
+- all three `must_include_periods` in `config/validation.yaml` (2008-09, 2020, 2022) are unpriceable;
+- the §15 backtest gate's 12-year minimum cannot be met against ~22 years of available prices;
+- **P1-03 is blocked on the backfill**, tracked as ticket P0-16.
+
+Pinned by `test_earliest_priceable_date_is_pinned` and
+`test_validation_gate_periods_are_not_yet_priceable`; recorded in ADR 0015 Consequences.
+
 ## Real-data check
 
 - [x] Matches Angel One's brokerage calculator to within ₹0.05 per order. Worst residual on the

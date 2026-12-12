@@ -14,10 +14,12 @@ import json
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -229,9 +231,100 @@ def test_dp_charge_is_flat_per_selling_isin() -> None:
     assert three.total == Decimal("70.80")  # 60 + 18% GST
 
 
-def test_dp_charge_does_not_scale_with_quantity_or_price() -> None:
-    """Per ISIN per day, so two sells of one scrip on one day are charged once (ADR 0015 s5)."""
-    assert settlement_charges(1, date(2026, 12, 12)) == settlement_charges(1, date(2026, 12, 12))
+def test_dp_charge_is_linear_in_isin_count_and_blind_to_order_size() -> None:
+    """Per ISIN per day: not per order, not per share, not per rupee (ADR 0015 s5).
+
+    What this can assert is the signature and the arithmetic: the charge takes no qty and no
+    price, so it cannot vary with them, and n ISINs cost n times one. What it *cannot* assert is
+    the property that matters downstream — that a caller holding two sells of one scrip on one day
+    passes `sell_isins=1` rather than 2. Nothing in the repo aggregates fills yet, so that
+    property belongs to whoever builds the fills ledger; it is an acceptance criterion on P1-09.
+    An earlier version of this test pretended to cover it by comparing two identical calls.
+    """
+    day = date(2026, 12, 12)
+    one = settlement_charges(sell_isins=1, on_date=day)
+    two = settlement_charges(sell_isins=2, on_date=day)
+    five = settlement_charges(sell_isins=5, on_date=day)
+
+    assert one.total == Decimal("23.60")  # Rs 20 + 18% GST
+    assert two.total == Decimal("47.20")
+    assert two.dp_charge == 2 * one.dp_charge
+    assert five.dp_charge == 5 * one.dp_charge
+
+    # The charge cannot see order size: there is no parameter for it. The contrast is with
+    # charges(), where turnover does move the total.
+    assert "qty" not in signature(settlement_charges).parameters
+    assert "price" not in signature(settlement_charges).parameters
+    big = charges("sell", 10_000, Decimal("2500"), SEGMENT, day)
+    small = charges("sell", 1, Decimal("50"), SEGMENT, day)
+    assert big.total > small.total
+
+
+def test_settlement_gst_comes_from_the_named_segment() -> None:
+    """Regression: the GST block must not be read from whichever segment is first in the YAML.
+
+    ADR 0015 s4 anticipates more segments. A decoy segment placed first in insertion order -- which
+    is exactly what the old `next(iter(cfg.segments.values()))` consumed -- must not change the DP
+    charge's GST.
+    """
+    config = CostsConfig.load()
+    real = config.segments[SEGMENT]
+    decoy = {
+        **real,
+        "gst": [{"effective_from": date(2017, 7, 1), "rate": 0.99, "applies_to": ["brokerage"]}],
+    }
+    with_decoy = replace(config, segments={"ZZ_DECOY": decoy, SEGMENT: real})
+
+    result = settlement_charges(1, date(2026, 12, 12), config=with_decoy)
+    assert result.gst == Decimal("3.60")  # 18% of Rs 20, not the decoy's 99%
+
+    # ...and asking for the decoy explicitly does use its rate, so the lookup is really by name.
+    decoyed = settlement_charges(1, date(2026, 12, 12), segment="ZZ_DECOY", config=with_decoy)
+    assert decoyed.gst == Decimal("19.80")
+
+
+def test_gst_block_with_an_unknown_component_raises() -> None:
+    """Regression: a typo in `applies_to` used to be filtered out, quietly cutting the GST base."""
+    config = CostsConfig.load()
+    real = config.segments[SEGMENT]
+    typo = {
+        **real,
+        "gst": [
+            {
+                "effective_from": date(2017, 7, 1),
+                "rate": 0.18,
+                "applies_to": ["brokerage", "transaction_fee", "sebi_fee", "ipft_fee"],
+            }
+        ],
+    }
+    broken = replace(config, segments={SEGMENT: typo})
+    with pytest.raises(CostsError, match="transaction_fee"):
+        charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 12, 12), config=broken)
+
+
+def test_gst_block_without_applies_to_raises() -> None:
+    config = CostsConfig.load()
+    real = config.segments[SEGMENT]
+    bare = {**real, "gst": [{"effective_from": date(2017, 7, 1), "rate": 0.18}]}
+    broken = replace(config, segments={SEGMENT: bare})
+    with pytest.raises(CostsError, match="applies_to"):
+        charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 12, 12), config=broken)
+
+
+def test_dp_block_without_gst_applies_raises() -> None:
+    """Regression: an omitted `gst_applies` used to charge Rs 20 with no GST instead of raising."""
+    config = CostsConfig.load()
+    broken = replace(
+        config,
+        dp_charge=[{"effective_from": date(2019, 10, 1), "per_sell_isin_inr": 20.00}],
+    )
+    with pytest.raises(CostsError, match="gst_applies"):
+        settlement_charges(1, date(2026, 12, 12), config=broken)
+
+
+def test_settlement_unknown_segment_raises() -> None:
+    with pytest.raises(CostsError, match="segment"):
+        settlement_charges(1, date(2026, 12, 12), segment="NSE_FO")
 
 
 def test_no_sells_means_no_dp_charge() -> None:
@@ -262,6 +355,52 @@ def test_date_before_any_coverage_raises() -> None:
         charges("buy", 100, Decimal("1000"), SEGMENT, date(2005, 1, 3))
 
 
+# The dated table starts later than the price history, so the model cannot price an old trade.
+# Earliest block per component: exchange_fee 2023-07-01 (the binding one), stamp_duty 2020-07-01,
+# brokerage and dp_charge 2019-10-01, gst 2017-07-01, stt 2013-06-01, sebi_fee and ipft_fee
+# 2013-04-01. Until the table is backfilled from circulars (ticket P0-16), any backtest that
+# reaches a pre-2023-07-01 session raises rather than mispricing it. ADR 0015, Consequences.
+EARLIEST_PRICEABLE_DATE = date(2023, 7, 1)
+
+
+def test_earliest_priceable_date_is_pinned() -> None:
+    """Fails loud before the exchange-fee table starts; a backfill must move this assertion."""
+    day_before = date.fromordinal(EARLIEST_PRICEABLE_DATE.toordinal() - 1)
+    with pytest.raises(CostsError, match="exchange_fee"):
+        charges("buy", 100, Decimal("1000"), SEGMENT, day_before)
+    priced = charges("buy", 100, Decimal("1000"), SEGMENT, EARLIEST_PRICEABLE_DATE)
+    assert priced.total > 0
+
+
+def _gate_period_starts() -> list[date]:
+    """The start of each `must_include_periods` window in config/validation.yaml."""
+    config = yaml.safe_load(
+        (Path(__file__).parents[1] / "config" / "validation.yaml").read_text(encoding="utf-8")
+    )
+    periods: list[str] = config["data"]["must_include_periods"]
+    return [date.fromisoformat(window.split("/")[0]) for window in periods]
+
+
+def test_validation_gate_periods_are_not_yet_priceable() -> None:
+    """Every `must_include_periods` window in config/validation.yaml predates the table.
+
+    Read from the config rather than hard-coded, so changing the gate windows cannot leave this
+    test passing while no longer describing the gate. It documents the gap that blocks P1-03's
+    walk-forward; a backfill must invert or narrow it, never delete it while a gap remains
+    (ticket P0-16).
+
+    Note the raising component varies by date and is not always the exchange fee: 2008 trips on
+    `brokerage` and 2020-03-23 on `stamp_duty`. `exchange_fee` is what binds the *earliest
+    priceable date*, not what fails at every gate date.
+    """
+    starts = _gate_period_starts()
+    assert starts, "config/validation.yaml lists no must_include_periods"
+    for gate_date in starts:
+        assert gate_date < EARLIEST_PRICEABLE_DATE
+        with pytest.raises(CostsError, match=r"no .* rate"):
+            charges("buy", 100, Decimal("1000"), SEGMENT, gate_date)
+
+
 def test_unknown_segment_raises() -> None:
     with pytest.raises(CostsError, match="segment"):
         charges("buy", 100, Decimal("1000"), "NSE_FO", date(2026, 11, 10))
@@ -275,6 +414,17 @@ def test_unknown_side_raises() -> None:
 def test_zero_quantity_raises() -> None:
     with pytest.raises(CostsError, match="qty"):
         charges("buy", 0, Decimal("1000"), SEGMENT, date(2026, 11, 10))
+
+
+def test_boolean_qty_raises() -> None:
+    """bool is an int in Python: True must not price as qty=1."""
+    with pytest.raises(CostsError, match="qty"):
+        charges("buy", True, Decimal("1000"), SEGMENT, date(2026, 12, 12))
+
+
+def test_boolean_sell_isins_raises() -> None:
+    with pytest.raises(CostsError, match="sell_isins"):
+        settlement_charges(True, date(2026, 12, 12))
 
 
 def test_negative_price_raises() -> None:
@@ -381,6 +531,34 @@ def test_holding_366_days_is_long_term() -> None:
     result = tax(trades)["2026-27"]
     assert result.ltcg_gain == Decimal("20000.00")
     assert result.stcg_gain == Decimal("0.00")
+
+
+def test_exactly_twelve_months_over_a_leap_year_is_short_term() -> None:
+    """Regression: 2024-01-01 to 2025-01-01 is 366 days but exactly 12 months, so short-term.
+
+    Counting days called this long-term and taxed the gain at 12.5% with the Rs 1.25 lakh
+    exemption instead of 20% — an understatement that flattered any hold straddling 29 February.
+    """
+    trades = [_trade(date(2024, 1, 1), date(2025, 1, 1), 100, "1000", "1200")]
+    result = tax(trades)["2024-25"]
+    assert result.stcg_gain == Decimal("20000.00")
+    assert result.ltcg_gain == Decimal("0.00")
+    assert result.stcg_tax == Decimal("4000.00")  # 20%, not 12.5% after exemption
+
+
+def test_one_day_past_twelve_months_over_a_leap_year_is_long_term() -> None:
+    trades = [_trade(date(2024, 1, 1), date(2025, 1, 2), 100, "1000", "1200")]
+    result = tax(trades)["2024-25"]
+    assert result.ltcg_gain == Decimal("20000.00")
+    assert result.stcg_gain == Decimal("0.00")
+
+
+def test_leap_day_purchase_marks_twelve_months_at_the_end_of_february() -> None:
+    """Bought 29 February: the 12-month mark clamps to 28 February, and that day is short-term."""
+    on_the_mark = [_trade(date(2024, 2, 29), date(2025, 2, 28), 100, "1000", "1200")]
+    assert tax(on_the_mark)["2024-25"].stcg_gain == Decimal("20000.00")
+    day_after = [_trade(date(2024, 2, 29), date(2025, 3, 1), 100, "1000", "1200")]
+    assert tax(day_after)["2024-25"].ltcg_gain == Decimal("20000.00")
 
 
 def test_fy_2024_25_splits_ltcg_by_sell_date_and_shares_fy_exemption() -> None:

@@ -21,13 +21,33 @@ Angel One's published pricing instead and floors both legs, so it charges slight
 calculator on sell orders below ₹5,000 turnover. The calculator also computes in floats and so
 rounds half-paisa ties by bit pattern; this module is deliberately not bug-compatible with either.
 
-Not covered here:
-  - Surcharge and cess on capital-gains tax: depend on the owner's slab income; the daily report
-    adds them from outside this module.
+Not covered here. Each line says who owns it instead, because a reader who assumes this module
+is the whole cost of a trade will ship a backtest that is too cheap:
+
+  - **Slippage.** The statutory charges below come to roughly 27 bps on a round trip;
+    `config/validation.yaml`'s `costs.slippage_per_side: 0.0015` is 30 bps on top of that, so
+    slippage is *larger* than everything modelled here. It is applied by the backtest and paper
+    fill engines (P1-03, P1-09), not by this module, because it depends on the fill price rather
+    than the rate table. A cost total that omits it is roughly half the real figure.
+  - **Demat AMC**, around ₹20-25 a month on Angel One plans after the first year: per account per
+    year, not per trade. The daily report charges it.
+  - **Surcharge and cess on capital-gains tax**: depend on the owner's slab income; the daily
+    report adds them from outside this module.
+  - **Charges as a deduction from capital gains.** `Trade.gain` is gross. Brokerage, stamp duty,
+    the DP charge and GST are deductible transfer expenses (STT correctly is not), and `tax()`
+    does not net them off. It also has no short-term-loss set-off against LTCG and no eight-year
+    loss carry-forward. All three *overstate* tax, so no backtest is flattered, but a tax figure
+    from here is an upper bound rather than a return.
+  - Two readings in `tax()` do lean the other way, and are the only places this module is
+    optimistic: the LTCG exemption uses the FY-end block, and it is applied to the highest-rate
+    regime first. Both match how the FY 2024-25 ITR utility applies a single Section 112A
+    deduction; the most either can be worth is the exemption times the rate gap (about ₹3,125 in
+    an FY).
 """
 
 from __future__ import annotations
 
+from calendar import monthrange
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date
@@ -124,7 +144,7 @@ class CostsConfig:
     dp_charge: list[Mapping[str, Any]]
     stcg: list[Mapping[str, Any]]
     ltcg: list[Mapping[str, Any]]
-    holding_days_long_term: int
+    holding_months_long_term: int
     fy_start_month: int
     fy_start_day: int
 
@@ -146,7 +166,7 @@ class CostsConfig:
             dp_charge=list(depository_cfg.get("dp_charge") or []),
             stcg=list(tax_cfg.get("stcg_percent") or []),
             ltcg=list(tax_cfg.get("ltcg_percent") or []),
-            holding_days_long_term=int(tax_cfg.get("holding_days_long_term", 365)),
+            holding_months_long_term=int(tax_cfg.get("holding_months_long_term", 12)),
             fy_start_month=int(fy_cfg.get("start_month", 4)),
             fy_start_day=int(fy_cfg.get("start_day", 1)),
         )
@@ -200,7 +220,8 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
     """
     if side not in ("buy", "sell"):
         raise CostsError(f"side must be 'buy' or 'sell', got {side!r}")
-    if not isinstance(qty, int) or qty <= 0:
+    if not isinstance(qty, int) or isinstance(qty, bool) or qty <= 0:
+        # bool is an int in Python: True would silently price as qty=1.
         raise CostsError(f"qty must be a positive int, got {qty!r}")
     price_dec = Decimal(str(price))
     if price_dec <= 0:
@@ -226,10 +247,7 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         "sebi_fee": sebi_fee,
         "ipft_fee": ipft_fee,
     }
-    gst_base = sum(
-        (components[name] for name in gst_block.get("applies_to", []) if name in components),
-        start=Decimal("0"),
-    )
+    gst_base = _gst_base(gst_block, components)
     gst = gst_base * Decimal(str(gst_block["rate"]))
 
     rounded = Charges(
@@ -261,6 +279,29 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         gst=rounded.gst,
         total=total,
     )
+
+
+def _gst_base(
+    gst_block: Mapping[str, Any],
+    components: Mapping[str, Decimal],
+) -> Decimal:
+    """Sum the components a GST block applies to, raising on anything unrecognised.
+
+    A name in `applies_to` that does not match a component used to be filtered out silently, which
+    turned a config typo into a quietly cheaper backtest. ADR 0015 §2: never a silent default.
+    """
+    if "applies_to" not in gst_block:
+        raise CostsError(
+            f"gst block effective {gst_block.get('effective_from')} is missing applies_to"
+        )
+    names = list(gst_block["applies_to"])
+    unknown = [name for name in names if name not in components]
+    if unknown:
+        raise CostsError(
+            f"gst block effective {gst_block.get('effective_from')} applies_to names "
+            f"{unknown} which are not charge components; known: {sorted(components)}"
+        )
+    return sum((components[name] for name in names), start=Decimal("0"))
 
 
 def _side_bps(
@@ -301,6 +342,8 @@ def _brokerage(
 def settlement_charges(
     sell_isins: int,
     on_date: date,
+    *,
+    segment: str = "NSE_EQ_DELIVERY",
     config: CostsConfig | None = None,
 ) -> SettlementCharges:
     """Return the depository charges for one settlement day.
@@ -308,19 +351,29 @@ def settlement_charges(
     `sell_isins` is the number of *distinct* ISINs sold that day, not the number of sell orders:
     the DP charge is levied once per ISIN per day, so two sells of the same scrip pay it once.
     Pass 0 on a day with no sells.
+
+    `segment` names the GST block to apply to the charge. It must be an explicit key of
+    `config/costs.yaml`'s `segments`, never whichever segment happens to come first in the file:
+    ADR 0015 §4 anticipates more segments being added.
     """
     if not isinstance(sell_isins, int) or isinstance(sell_isins, bool) or sell_isins < 0:
         raise CostsError(f"sell_isins must be a non-negative int, got {sell_isins!r}")
 
     cfg = config or CostsConfig.load()
+    if segment not in cfg.segments:
+        raise CostsError(f"unknown segment {segment!r}; known: {sorted(cfg.segments)}")
     block = _pick(cfg.dp_charge, on_date, "dp_charge")
     per_isin = Decimal(str(block["per_sell_isin_inr"]))
     dp_charge = per_isin * Decimal(sell_isins)
 
+    if "gst_applies" not in block:
+        raise CostsError(
+            f"dp_charge block effective {block.get('effective_from')} is missing gst_applies; "
+            "state it explicitly rather than defaulting to no GST"
+        )
     gst = Decimal("0")
-    if block.get("gst_applies", False) and dp_charge > 0:
-        segment_blocks = next(iter(cfg.segments.values()), {})
-        gst_block = _pick(list(segment_blocks.get("gst") or []), on_date, "gst")
+    if block["gst_applies"] and dp_charge > 0:
+        gst_block = _pick(list(cfg.segments[segment].get("gst") or []), on_date, "gst")
         gst = dp_charge * Decimal(str(gst_block["rate"]))
 
     rounded_dp = _paisa(dp_charge)
@@ -341,8 +394,12 @@ def tax(
 ) -> dict[str, TaxResult]:
     """Return STCG/LTCG capital-gains tax per financial year.
 
-    Trades are classified by `holding_days > holding_days_long_term` (365 by default) and bucketed
-    by the FY of `sell_date` (the Indian CGT convention: tax triggers on transfer).
+    A trade is long-term when it was held for *more than* 12 months (Section 2(42A) for listed
+    equity on which STT is paid), measured in calendar months, not 365 days: buy 2024-01-01 and
+    sell 2025-01-01 is exactly 12 months over a leap year, so it is 366 days but still short-term.
+    Counting days classified it long-term and taxed it at 12.5% with the ₹1.25 lakh exemption
+    instead of 20% — an understatement that flattered any hold straddling 29 February. Trades are
+    bucketed by the FY of `sell_date` (the Indian CGT convention: tax triggers on transfer).
 
     Rate per trade is picked by `sell_date`, so a mid-FY rate change (e.g. Finance Act 2024 on
     2024-07-23) taxes each trade at the rate in force on its sell date. The FY-wide LTCG exemption
@@ -373,7 +430,7 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
     ltcg_gain_total = Decimal("0")
 
     for trade in group:
-        if trade.holding_days > cfg.holding_days_long_term:
+        if _is_long_term(trade, cfg):
             block = _pick(cfg.ltcg, trade.sell_date, "ltcg")
             key = _as_date(block["effective_from"])
             bucket = ltcg_buckets.setdefault(key, _RegimeBucket(block=block, gain=Decimal("0")))
@@ -426,6 +483,27 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
 class _RegimeBucket:
     block: Mapping[str, Any]
     gain: Decimal
+
+
+def _months_after(start: date, months: int) -> date:
+    """`start` plus `months` calendar months, clamped to the end of the target month.
+
+    Buying on 29 February means the 12-month mark falls on 28 February the next year.
+    """
+    total = start.year * 12 + (start.month - 1) + months
+    year, month = divmod(total, 12)
+    month += 1
+    last_day = monthrange(year, month)[1]
+    return date(year, month, min(start.day, last_day))
+
+
+def _is_long_term(trade: Trade, cfg: CostsConfig) -> bool:
+    """True when the holding period exceeds the long-term threshold in calendar months.
+
+    Strict inequality: selling exactly on the 12-month mark is short-term, which is both the law
+    and the conservative direction (the higher rate, so no backtest is flattered by a tie).
+    """
+    return trade.sell_date > _months_after(trade.buy_date, cfg.holding_months_long_term)
 
 
 def _fy_of(day: date, cfg: CostsConfig) -> str:

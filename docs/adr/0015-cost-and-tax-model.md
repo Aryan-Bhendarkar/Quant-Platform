@@ -1,4 +1,8 @@
-# ADR 0015: One cost and tax function for every trade, dated rates, Angel One contract-note parity
+# ADR 0015: One cost and tax function for every trade, dated rates, Angel One calculator parity
+
+> Parity is against Angel One's **brokerage calculator**, verified 2026-12-12. Contract-note parity
+> is still outstanding: no contract note has been reconciled, so the title claim is calculator-level
+> only. See Consequences.
 
 - Status: accepted
 - Date: 2026-12-11 (rates corrected 2026-12-12 after calculator verification)
@@ -57,19 +61,38 @@ broker-, exchange- and depository-controlled components.
    `charges(buy) + charges(sell) + settlement_charges(1)`, and that is the sum that reconciles
    against the calculator.
 6. **Tax function.** `qp.validation.costs.tax(trades)` groups trades by the FY of `sell_date`,
-   classifies each trade by holding period (`> 365` days = long term), and picks the STCG/LTCG
+   classifies each trade by holding period (**more than 12 calendar months** = long term, per
+   Section 2(42A)) and picks the STCG/LTCG
    **rate per trade** using `sell_date`. This handles the Finance Act 2024 mid-FY transition
    (2024-07-23): pre-cutoff FY 2024-25 sells pay STCG 15% / LTCG 10%; post-cutoff pay STCG 20% /
    LTCG 12.5%. The FY-wide LTCG exemption uses the FY-end block (₹1.25L for FY 2024-25 and
    later; ₹1L before) and is applied to the highest-rate regime first — both choices are the
-   taxpayer-favourable reading of the Section 112A proviso added by Finance Act 2024.
-7. **No surcharge or cess in `tax()`.** Surcharge and cess depend on the owner's total income and
+   taxpayer-favourable reading of the Section 112A proviso added by Finance Act 2024, and the only
+   two places this model leans optimistic (worth at most the exemption times the rate gap, about
+   ₹3,125 in an FY).
+   The threshold is counted in **calendar months, not 365 days**. Days got it wrong across a leap
+   year: buy 2024-01-01 and sell 2025-01-01 is exactly 12 months but 366 days, so it was called
+   long-term and taxed at 12.5% inside the ₹1.25 lakh exemption — ₹0 instead of ₹4,000 on a
+   ₹20,000 gain. Selling exactly on the 12-month mark is short-term (the law, and the conservative
+   direction on a tie).
+7. **Slippage is not in this module.** `config/validation.yaml`'s `costs.slippage_per_side`
+   (15 bps) is applied by the backtest and paper fill engines, because it depends on the fill
+   price rather than on the rate table. It is deliberately *outside* `charges()` but it is **not
+   optional**: at 30 bps a round trip it is larger than every statutory charge here combined
+   (~27 bps), so a cost total that omits it is roughly half the real figure. P1-03 and P1-09 each
+   carry an acceptance criterion that the tear sheet's cost total includes it. The module docstring
+   lists this and the other exclusions (demat AMC, CGT surcharge and cess, charges as a deduction
+   from gains, loss set-off and carry-forward).
+8. **No surcharge or cess in `tax()`.** Surcharge and cess depend on the owner's total income and
    are computed outside the strategy. The function returns the base CGT only; the daily report
    can add the owner's slab-dependent surcharge separately.
 
 ## Consequences
-- A backtest without costs is impossible: every strategy calls `charges()` for every trade; a
-  test asserts that the fills ledger has non-zero statutory charges.
+- A backtest without costs *will be* impossible, but is not yet: `charges()` has no caller
+  outside its own tests today. There is no fills ledger. The enforcement this ADR intends — every
+  strategy calls `charges()` for every trade, and a test asserts the fills ledger carries non-zero
+  statutory charges — is an acceptance criterion on P1-03 and P1-09, not something already in
+  place. Until then, nothing in the repo stops a strategy from costing nothing.
 - Raising or cutting a rate is a one-line YAML edit with an `effective_from` date; past backtests
   are not affected.
 - A real Angel One contract note can be added as a sixth fixture row at any time with a one-line
@@ -77,8 +100,26 @@ broker-, exchange- and depository-controlled components.
   applies to sell legs, and whether DP is ₹20 flat or ₹20 plus a separate CDSL component.
 - Brokerage is a flat ₹20 a leg above ₹20,000 turnover, so the cost of a rebalance now scales with
   the number of orders, not just turnover. Small positions are disproportionately expensive: a
-  ₹5,000 order pays ₹5 brokerage plus ₹20 DP on exit, around 0.5% round trip. Portfolio
+  ₹5,000 position costs ₹11.85 to buy, ₹11.10 to sell and ₹23.60 to settle — ₹46.55, **0.93% round
+  trip** before slippage, against 0.27% on a ₹1.5 lakh position. (An earlier draft of this bullet
+  said "around 0.5%"; that was wrong, and the figure matters because it feeds the rule.) Portfolio
   construction (P1-07) has to respect a minimum position size.
+- **The earliest priceable date is 2023-07-01.** `charges()` raises `CostsError` for every date
+  before it, because the `exchange_fee` table's earliest block starts there — that one component
+  is the binding constraint (the others reach further back: stamp duty 2020-07-01, brokerage and
+  the DP charge 2019-10-01, GST 2017-07-01, STT 2013-06-01, SEBI and IPFT fees 2013-04-01).
+  P0-12 gives roughly 22 years of prices against 3.4 years of cost coverage, and all three
+  `must_include_periods` in `config/validation.yaml` (2008-09, 2020, 2022) fall in the gap, so a
+  **backtest over the gate window of system spec §15 is impossible until the table is
+  backfilled**: P1-03's walk-forward will raise on its first pre-2023-07-01 trade.
+  That 2023-07-01 edge is itself an artefact of this repo, not a fact about NSE's fee history: the
+  ₹325-per-crore rate is right for the era, but **no circular is cited for the start date**, and
+  0.00325% long predates 2023. Sourced coverage effectively begins at the calculator-verified
+  2024-10-01 block, so the gap is if anything understated. It is the first item on P0-16's
+  download list. Failing loud is
+  the intended behaviour — a guessed historical rate silently misprices a backtest, which is worse
+  than a refusal — but the gap is a real blocker, tracked as ticket P0-16 and pinned by
+  `test_earliest_priceable_date_is_pinned`.
 - If Angel One changes its rounding (e.g. starts rounding each line before summing GST), the fix
   is in one place.
 
