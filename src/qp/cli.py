@@ -15,6 +15,7 @@ from pipelines import notify
 from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_daily
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
+from qp.data import inbox as inbox_import
 from qp.data import smartapi, third_party
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
@@ -123,6 +124,86 @@ def update_data(
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     typer.echo(f"{day:%Y-%m-%d}: {added} rows added" if added else f"{day:%Y-%m-%d}: unchanged")
+
+
+@data_app.command("inbox")
+def inbox_data(
+    settle: Annotated[
+        float, typer.Option(help="Leave files saved less than this many seconds ago.")
+    ] = 10.0,
+) -> None:
+    """File every reference file in QP_DATA_DIR/inbox/ under raw/, unchanged, and log its SHA-256.
+    Broken or unknown files move to inbox/rejected/ with a reason; nothing is deleted."""
+    data_dir = _data_dir()
+    try:
+        with FileLock(data_dir / "inbox.lock", timeout=0):
+            outcomes = inbox_import.process_inbox(
+                data_dir,
+                bhavcopy_lock=lambda: FileLock(data_dir / LOCK_NAME, timeout=0),
+                settle_seconds=settle,
+            )
+    except Timeout as error:
+        typer.echo("FAILED: another `qp data inbox` is running", err=True)
+        raise typer.Exit(1) from error
+    if not outcomes:
+        typer.echo(f"the inbox is empty ({data_dir / inbox_import.INBOX})")
+        return
+    for outcome in outcomes:
+        typer.echo(f"{outcome.status:<9} {outcome.name}: {outcome.detail}")
+    count = {s: sum(o.status == s for o in outcomes) for s in ("filed", "duplicate", "rejected")}
+    typer.echo(
+        f"{count['filed']} filed, {count['duplicate']} duplicate, {count['rejected']} rejected"
+    )
+    if count["rejected"]:
+        typer.echo(
+            f"see the .reason.txt files in {data_dir / inbox_import.INBOX / 'rejected'}", err=True
+        )
+        raise typer.Exit(1)
+
+
+def _plain(text: str) -> str:
+    """ASCII only: the Windows console (cp1252) cannot print the arrows the doc uses."""
+    return text.replace("\u2192", "->").replace("\u2013", "-").encode("ascii", "replace").decode()
+
+
+@data_app.command("todo")
+def todo_data(
+    file: Annotated[
+        Path | None, typer.Option("--file", help="The owner-downloads list (default: the repo's).")
+    ] = None,
+    show_all: Annotated[
+        bool, typer.Option("--all", help="Also list what is already up to date.")
+    ] = False,
+) -> None:
+    """Print the manual downloads still outstanding, with the exact NSE / niftyindices page."""
+    data_dir = _data_dir()
+    source = file or Path(__file__).resolve().parents[2] / "docs" / "owner-downloads.md"
+    try:
+        items = inbox_import.parse_todo(source.read_text(encoding="utf-8"))
+    except (OSError, inbox_import.InboxError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    verification = source.with_name("owner-downloads-verification.md").is_file()
+    rows = inbox_import.read_manifest(data_dir)
+    statuses = inbox_import.outstanding(items, rows, datetime.now(IST).date(), verification)
+    shown = [s for s in statuses if show_all or s.reason]
+    section = ""
+    for status in shown:
+        if status.item.section != section:
+            section = status.item.section
+            typer.echo(_plain(f"\n{section}"))
+        typer.echo(_plain(f"  [{'TODO' if status.reason else 'ok  '}] {status.item.label}"))
+        if status.reason:
+            typer.echo(_plain(f"         why:   {status.reason}"))
+        if status.reason or show_all:
+            typer.echo(_plain(f"         where: {status.item.where}"))
+    waiting = sum(bool(s.reason) for s in statuses)
+    typer.echo(f"\n{waiting} outstanding. Save the files into {data_dir / inbox_import.INBOX},")
+    typer.echo("then run: qp data inbox")
+    if manual := inbox_import.manual_items(items):
+        typer.echo("\nNot checkable by file (yours to track):")
+        for item in manual:
+            typer.echo(_plain(f"  - {item.label}"))
 
 
 @data_app.command("broker")

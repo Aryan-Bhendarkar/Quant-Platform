@@ -5,6 +5,9 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Status (2026-12-12)
 
+- **P0-10 built, in review** (`ticket/P0-10-inbox-importer`): `qp data inbox` and `qp data todo`.
+  The owner's real drop into `A:\qp-data\inbox\` is still untested (inbox was empty).
+
 - PRs #6 (P0-04), #7 (P0-14) and #9 (P0-03) merged. Open: **P0-12** PR
   (`ticket/P0-12-third-party-history`), rebased on the merged P0-03.
 - Done: P0-01, P0-02, P0-03, P0-04, P0-09, P0-14. In review: P0-12.
@@ -26,7 +29,7 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Next tickets, in order
 
-1. **P0-10** inbox importer and `qp data todo` (no owner input needed to build). The 222 files
+1. ~~**P0-10** inbox importer and `qp data todo`~~ built, in review. The 222 files
    already in `A:\qp-data\raw\` are filed; the importer must accept that layout.
 2. **P0-12** in review (history imported).
 3. **P0-11** security master.
@@ -81,6 +84,13 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 - Optional: India VIX before 2010-07-19, if NSE offers it.
 
 ## Last session
+
+- 2026-12-12 (Claude Code, P0-10): built `src/qp/data/inbox.py`, `qp data inbox`, `qp data todo`,
+  tagged `docs/owner-downloads.md`. Accepts the hand-filed layout (verified on all 222 files).
+  Quant review fixed: jsonl no longer proves a bhavcopy day was imported, same-day zip/csv,
+  one bad file aborting the run, re-downloads refreshing `todo`, in-progress files, a run lock.
+  Open: VIX rows say `niftyindices_manual` while 17 hand-filed ones say `nse_manual`; `tzdata` is
+  not a declared dependency (a fresh venv on Windows fails 19 older tests without it).
 
 - 2026-12-12 (Claude Code): **PR #9 merged; P0-12 brought up to date.** Replaced PR #9's
   description, which still described zero brokerage, three fixtures and an owner-verification
