@@ -4,7 +4,13 @@
 - Zone: protected (`config/costs.yaml`, `src/qp/validation/costs.py`)
 - Needs: an owner-mode session (`$env:QP_OWNER_MODE=1; claude`)
 - Evidence: `docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md`
-- Affects: PR #9 (`ticket/P0-03-cost-model`) — **do not merge as it stands**
+- Affects: PR #9 (`ticket/P0-03-cost-model`)
+- **Status: APPLIED 2026-12-12** in an owner-mode session (`QP_OWNER_MODE=1`). Every change below
+  is in the branch; `scripts\windows\check.ps1` green, 228 tests pass (was 203). Two deviations
+  from the plan, both noted in place: the round-trip reconciliation tolerance is the ticket's
+  ₹0.05, not ₹0.01 (line-level paisa rounding of the SEBI and IPFT lines leaves up to ₹0.02), and
+  the fixture keeps all five rows including the two the calculator's floor bug touches, storing
+  that gap per row so the test still reconciles. The open item below stands.
 
 ## Why
 

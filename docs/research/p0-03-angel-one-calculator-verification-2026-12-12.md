@@ -96,3 +96,18 @@ the failure mode CLAUDE.md rule 3 exists to prevent.
 
 `config/costs.yaml` and `src/qp/validation/costs.py` are both in the protected zone, so the fix
 needs an owner-mode session. See `docs/proposals/2026-12-12-cost-model-corrections.md`.
+
+## Applied (2026-12-12, owner mode)
+
+The proposal is in the branch. `config/costs.yaml` now carries `percent_capped` brokerage, the
+IPFT block, IPFT in the GST base and a `depository.dp_charge` block, each marked verified or
+unverified; `charges()` returns an `ipft_fee` line and the new `settlement_charges(sell_isins,
+on_date)` returns the DP charge and its GST. The five round trips above are the fixture. 228 tests
+pass, `check.ps1` green.
+
+One detail this note's reproduction did not catch: it summed the proportional block as a single
+line, while the module rounds the SEBI and IPFT lines separately to paisa (what a contract note
+shows). On row 1 each is ₹0.155, so rounding them apart costs a paisa more than rounding them
+together — the module reports other charges of ₹369.72 where this note computed ₹369.71 against an
+observed ₹369.70. Line-level rounding is the right convention, so the reconciliation test uses the
+ticket's ₹0.05-per-order tolerance rather than ₹0.01. Worst residual across the five rows: ₹0.02.

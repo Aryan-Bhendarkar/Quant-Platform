@@ -2,11 +2,26 @@
 
 One function for backtest, paper and live. Rates are dated (see `config/costs.yaml` and ADR 0015);
 `charges()` picks the rate block whose `effective_from <= on_date`. Money is `decimal.Decimal`
-throughout; each returned line is rounded to paisa with `ROUND_HALF_UP`. The convention matches
-Angel One's brokerage calculator to the paisa (three golden fixtures in `tests/test_costs.py`).
+throughout; each returned line is rounded to paisa with `ROUND_HALF_UP`.
+
+A full round trip costs::
+
+    charges("buy", qty, buy_price, segment, buy_date).total
+    + charges("sell", qty, sell_price, segment, sell_date).total
+    + settlement_charges(sell_isins=1, on_date=sell_date).total
+
+That sum is what reconciles against Angel One's brokerage calculator (five golden round trips in
+`tests/fixtures/angel_one_charges.json`, read off the calculator on 2026-12-12 and derived in
+`docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md`). The DP charge is kept out
+of `charges()` because it is levied per selling ISIN per settlement day, not per order: two sells
+of one scrip on one day pay it once (ADR 0015 §5).
+
+Angel One's calculator applies the ₹5 brokerage floor to the buy leg only. This module follows
+Angel One's published pricing instead and floors both legs, so it charges slightly more than the
+calculator on sell orders below ₹5,000 turnover. The calculator also computes in floats and so
+rounds half-paisa ties by bit pattern; this module is deliberately not bug-compatible with either.
 
 Not covered here:
-  - DP charges: per-ISIN-per-sell-day, settled by the daily job in `fills_ledger`, not per order.
   - Surcharge and cess on capital-gains tax: depend on the owner's slab income; the daily report
     adds them from outside this module.
 """
@@ -46,6 +61,20 @@ class Charges:
     stamp_duty: Decimal
     exchange_fee: Decimal
     sebi_fee: Decimal
+    ipft_fee: Decimal
+    gst: Decimal
+    total: Decimal
+
+
+@dataclass(frozen=True)
+class SettlementCharges:
+    """Depository charges for one settlement day, rounded to paisa.
+
+    Per selling ISIN per day, so it cannot live in `charges()`: two sells of the same scrip on one
+    day are charged once (ADR 0015 §5).
+    """
+
+    dp_charge: Decimal
     gst: Decimal
     total: Decimal
 
@@ -92,6 +121,7 @@ class TaxResult:
 @dataclass(frozen=True)
 class CostsConfig:
     segments: Mapping[str, Mapping[str, list[Mapping[str, Any]]]]
+    dp_charge: list[Mapping[str, Any]]
     stcg: list[Mapping[str, Any]]
     ltcg: list[Mapping[str, Any]]
     holding_days_long_term: int
@@ -108,10 +138,12 @@ class CostsConfig:
         if not isinstance(raw, dict):
             raise CostsError(f"costs config {path} is not a mapping")
         segments = raw.get("segments") or {}
+        depository_cfg = raw.get("depository") or {}
         tax_cfg = raw.get("tax") or {}
         fy_cfg = raw.get("fiscal_year") or {}
         return cls(
             segments=segments,
+            dp_charge=list(depository_cfg.get("dp_charge") or []),
             stcg=list(tax_cfg.get("stcg_percent") or []),
             ltcg=list(tax_cfg.get("ltcg_percent") or []),
             holding_days_long_term=int(tax_cfg.get("holding_days_long_term", 365)),
@@ -185,12 +217,14 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
     stamp_duty = _side_bps(blocks, "stamp_duty", side, turnover, on_date)
     exchange_fee = _side_bps(blocks, "exchange_fee", side, turnover, on_date)
     sebi_fee = _side_bps(blocks, "sebi_fee", side, turnover, on_date)
+    ipft_fee = _side_bps(blocks, "ipft_fee", side, turnover, on_date)
 
     gst_block = _pick(list(blocks.get("gst") or []), on_date, "gst")
     components = {
         "brokerage": brokerage,
         "exchange_fee": exchange_fee,
         "sebi_fee": sebi_fee,
+        "ipft_fee": ipft_fee,
     }
     gst_base = sum(
         (components[name] for name in gst_block.get("applies_to", []) if name in components),
@@ -204,6 +238,7 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         stamp_duty=_paisa(stamp_duty),
         exchange_fee=_paisa(exchange_fee),
         sebi_fee=_paisa(sebi_fee),
+        ipft_fee=_paisa(ipft_fee),
         gst=_paisa(gst),
         total=Decimal("0.00"),
     )
@@ -213,6 +248,7 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         + rounded.stamp_duty
         + rounded.exchange_fee
         + rounded.sebi_fee
+        + rounded.ipft_fee
         + rounded.gst
     )
     return Charges(
@@ -221,6 +257,7 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         stamp_duty=rounded.stamp_duty,
         exchange_fee=rounded.exchange_fee,
         sebi_fee=rounded.sebi_fee,
+        ipft_fee=rounded.ipft_fee,
         gst=rounded.gst,
         total=total,
     )
@@ -247,24 +284,52 @@ def _brokerage(
     on_date: date,
 ) -> Decimal:
     block = _pick(list(blocks.get("brokerage") or []), on_date, "brokerage")
-    model = block.get("model", "zero")
-    if model == "zero":
-        return Decimal("0")
-    if model == "flat_or_percent_min":
-        percent = Decimal(str(block.get("percent_of_turnover", 0)))
-        flat = Decimal(str(block.get("flat_per_order_inr", 0)))
-        pct_charge = turnover * percent / HUNDRED
-        # delivery charge ₹0 under Angel One's historic Smart Prime slab; in the general case
-        # (e.g. intraday, not modelled yet) the charge is min(pct, flat) per NSE convention.
-        if pct_charge == 0 and flat == 0:
-            return Decimal("0")
-        if pct_charge == 0:
-            return flat
-        if flat == 0:
-            return pct_charge
-        return min(pct_charge, flat)
+    model = block.get("model")
+    if model == "percent_capped":
+        # Angel One delivery: lower of the cap or the percent charge, never below the floor.
+        # The floor applies to both legs (published pricing); their calculator floors buy only.
+        raw = turnover * Decimal(str(block["percent_of_turnover"])) / HUNDRED
+        capped = min(Decimal(str(block["cap_per_order_inr"])), raw)
+        return max(Decimal(str(block["min_per_order_inr"])), capped)
     _ = side  # not used for delivery-equity models today; reserved for future segments
     raise CostsError(f"unknown brokerage model {model!r}")
+
+
+# -------------------------- settlement_charges() ---------------------------
+
+
+def settlement_charges(
+    sell_isins: int,
+    on_date: date,
+    config: CostsConfig | None = None,
+) -> SettlementCharges:
+    """Return the depository charges for one settlement day.
+
+    `sell_isins` is the number of *distinct* ISINs sold that day, not the number of sell orders:
+    the DP charge is levied once per ISIN per day, so two sells of the same scrip pay it once.
+    Pass 0 on a day with no sells.
+    """
+    if not isinstance(sell_isins, int) or isinstance(sell_isins, bool) or sell_isins < 0:
+        raise CostsError(f"sell_isins must be a non-negative int, got {sell_isins!r}")
+
+    cfg = config or CostsConfig.load()
+    block = _pick(cfg.dp_charge, on_date, "dp_charge")
+    per_isin = Decimal(str(block["per_sell_isin_inr"]))
+    dp_charge = per_isin * Decimal(sell_isins)
+
+    gst = Decimal("0")
+    if block.get("gst_applies", False) and dp_charge > 0:
+        segment_blocks = next(iter(cfg.segments.values()), {})
+        gst_block = _pick(list(segment_blocks.get("gst") or []), on_date, "gst")
+        gst = dp_charge * Decimal(str(gst_block["rate"]))
+
+    rounded_dp = _paisa(dp_charge)
+    rounded_gst = _paisa(gst)
+    return SettlementCharges(
+        dp_charge=rounded_dp,
+        gst=rounded_gst,
+        total=rounded_dp + rounded_gst,
+    )
 
 
 # -------------------------- tax() ------------------------------------------

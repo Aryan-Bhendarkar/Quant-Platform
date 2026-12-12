@@ -3,11 +3,12 @@
 Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "Status" and
 "Last session" sections at the end of every session (`/continue` does this).
 
-## Status (2026-12-11)
+## Status (2026-12-12)
 
 - PRs #6 (P0-04) and #7 (P0-14) merged. Open: **P0-12** PR (`ticket/P0-12-third-party-history`)
   and **P0-03** PR (`ticket/P0-03-cost-model`).
-- Done: P0-01, P0-02, P0-04, P0-09, P0-14. In review: P0-12, P0-03.
+- Done: P0-01, P0-02, P0-04, P0-09, P0-14. In review: P0-12, P0-03 (PR #9 corrected
+  2026-12-12 and ready to merge).
 - `prices_daily` holds 2005-01-03 to 2026-12-10 (8.74 M rows) with a `source` column
   (`nse_manual`, `nsedata4me`, `tejhq`). P0-13 not yet verified for research.
 - Data verified against NSE: NIFTYBEES 2026-12-01 to 12-07 equal NSE's MCP server exactly;
@@ -28,7 +29,7 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 3. **P0-11** security master.
 4. **P0-13** verification. Needs the owner's ~60 downloads: generate the list, then stop and ask.
 5. **P0-15** liquidity universe and SURVIVOR_ONLY stamp; then P0-05, P0-06 (reduced), P0-08.
-6. **P0-03** cost model: protected, owner mode only.
+6. ~~**P0-03** cost model~~ — built and corrected; PR #9 ready to merge.
 7. P1 tickets in index order; **P1-11** (risk-flag data) before P1-08.
 8. Check after the first evening runs: compare SmartAPI rows stored on the evening of their
    session with NSE MCP (closes final at 18:00 IST? ADR 0013), and read `checks/nse_mcp/`.
@@ -57,12 +58,38 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   hook found no values in it.
 - P0-12: download the history datasets named in ADR 0014 (TejHQ `tejhq/indian-markets` raw tree
   from 2010; NSEDATA4ME snapshot 2005–2009) into `A:\qp-data\inbox\third_party\`. Data only.
-- P0-03: owner to verify the three golden fixtures in `tests/fixtures/angel_one_charges.json`
-  against Angel One's brokerage calculator before merging the PR. Owner's real contract notes
-  can be added as additional fixture rows later with no code change.
+- P0-03: nothing blocking the merge — the five golden fixtures were read off Angel One's
+  calculator on 2026-12-12 and the model reconciles with them. Still worth doing when convenient:
+  a real Angel One contract note would settle whether the ₹5 brokerage minimum really applies to
+  sell legs (their calculator floors the buy leg only; we encode the published policy, both legs)
+  and whether DP is ₹20 flat or ₹20 plus a separate CDSL component. Adding a contract note as a
+  sixth fixture row needs no code change.
 - Optional: India VIX before 2010-07-19, if NSE offers it.
 
 ## Last session
+
+- 2026-12-12 (Claude Code, owner mode): **P0-03 cost model corrected and PR #9 made mergeable.**
+  The branch had modelled Angel One delivery brokerage as ₹0 and omitted the IPFT levy and the DP
+  charge, so a ₹1.5 lakh round trip came out ₹338.56 against an actual ₹409.70 — 21% light, the
+  exact failure CLAUDE.md rule 3 exists to prevent. Driving Angel One's own calculator over five
+  round trips pinned the real model
+  (`docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md`), and this session applied
+  `docs/proposals/2026-12-12-cost-model-corrections.md` in full:
+  - `config/costs.yaml`: brokerage is now `percent_capped` — `min(₹20, 0.1% × turnover)` floored at
+    ₹5 per order, from 2019-10-01 (the `zero` and `flat_or_percent_min` blocks are gone); new
+    `ipft_fee` block at 0.0001% both sides; IPFT added to the GST base; new top-level `depository`
+    section with a ₹20-per-selling-ISIN DP charge. Every block now states whether it is
+    calculator-verified (2026-12-12 regime) or circular-only.
+  - `src/qp/validation/costs.py`: `Charges` gains an `ipft_fee` line; new
+    `settlement_charges(sell_isins, on_date) -> SettlementCharges` returns the DP charge and its
+    GST, kept out of `charges()` because it is per ISIN per day (ADR 0015 §5). A round trip is
+    `charges(buy) + charges(sell) + settlement_charges(1)`.
+  - Fixture rewritten: five observed round trips replacing the three invented ones, each with the
+    per-leg breakdown and the per-row brokerage gap caused by the calculator flooring only the buy
+    leg (a calculator bug — we encode Angel One's published policy). ADR 0015 corrected.
+  - 228 tests pass (was 203), `check.ps1` green. Worst reconciliation residual ₹0.02 on a round
+    trip, inside the ticket's ₹0.05 tolerance; the gap is the calculator's float half-paisa ties.
+  - Open for the owner: a real contract note to confirm the ₹5 sell-leg floor and the DP split.
 
 - 2026-12-11 (Claude Code, owner mode): P0-03 built. `qp.validation.costs.charges()` returns the
   seven-line breakdown rounded to paisa (ROUND_HALF_UP) against a dated rate table in

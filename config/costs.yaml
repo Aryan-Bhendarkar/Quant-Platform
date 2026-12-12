@@ -2,21 +2,31 @@
 # Every rate carries effective_from so historical backtests use the rate that was in force.
 # Changes take effect 24 hours after the commit (same change-control rule as risk_limits.yaml).
 # See ADR 0015 and src/qp/validation/costs.py.
+#
+# Verification status is marked per block. "VERIFIED 2026-12-12" means the rate was reproduced from
+# Angel One's own brokerage calculator on that date
+# (docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md). The calculator has no date
+# input, so only the regime in force on 2026-12-12 can be checked that way: the 2023-07-01 exchange
+# fee and every pre-2020 rate come from circulars and are UNVERIFIED. A real contract note would
+# upgrade the current regime from calculator-verified to contract-note-verified.
 version: 1
 
 # One segment for now: NSE cash equity delivery (SEBI-compliant retail scope per CLAUDE.md rule 9).
 # Each list is sorted oldest first; charges() picks the last block whose effective_from <= on_date.
 segments:
   NSE_EQ_DELIVERY:
-    # Angel One iTrade Prime, delivery: zero brokerage from 2023-01-01.
-    # Earlier rows record the pre-Prime slab in case P1-03 backtests pre-2023 with this account.
+    # Angel One delivery brokerage: "lower of ₹20 or 0.1% of transaction value per executed
+    # order, minimum ₹5". VERIFIED against Angel One's brokerage calculator on 2026-12-12
+    # (docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md): the ₹20 cap, the
+    # 0.1% rate and the ₹5 floor are each pinned by a separate observed round trip.
+    # The floor is applied to BOTH legs, per Angel One's published pricing text. Their calculator
+    # floors the buy leg only; that is treated as a calculator bug (research note, caution 1).
     brokerage:
       - effective_from: 2019-10-01
-        model: flat_or_percent_min
-        percent_of_turnover: 0.00                 # delivery: no percent charge
-        flat_per_order_inr: 0.00                  # delivery: ₹0 under old Smart Prime tier
-      - effective_from: 2023-01-01
-        model: zero
+        model: percent_capped
+        percent_of_turnover: 0.10                 # 0.10% of turnover
+        cap_per_order_inr: 20.00
+        min_per_order_inr: 5.00
     # STT delivery equity: 0.1% on both buy and sell (Finance Act 2013, in force since 2013-06-01).
     stt:
       - effective_from: 2013-06-01
@@ -32,21 +42,42 @@ segments:
     # Both sides.
     exchange_fee:
       - effective_from: 2023-07-01
-        buy_bps: 0.325                            # ₹325 per crore
+        buy_bps: 0.325                            # ₹325 per crore — circular only, UNVERIFIED
         sell_bps: 0.325
       - effective_from: 2024-10-01
-        buy_bps: 0.297                            # ₹297 per crore
+        buy_bps: 0.297                            # ₹297 per crore — VERIFIED 2026-12-12
         sell_bps: 0.297
     # SEBI turnover fee: ₹10 per crore of traded value on both sides, unchanged for years.
+    # VERIFIED 2026-12-12 (as part of the 0.00317% proportional block; see note below).
     sebi_fee:
       - effective_from: 2013-04-01
         buy_bps: 0.01                             # ₹10 per crore
         sell_bps: 0.01
-    # GST at 18% applied to brokerage + exchange_fee + sebi_fee (not STT, not stamp duty).
+    # NSE Investor Protection Fund Trust levy: ₹10 per crore, both sides. Same rate and same GST
+    # treatment as the SEBI fee, recorded separately so the breakdown matches a contract note.
+    # VERIFIED 2026-12-12: solving an observed round trip for the proportional block gives
+    # 0.00317% = exchange 0.00297% + SEBI 0.0001% + IPFT 0.0001%.
+    ipft_fee:
+      - effective_from: 2013-04-01
+        buy_bps: 0.01                             # ₹10 per crore
+        sell_bps: 0.01
+    # GST at 18% on the broker- and exchange-controlled components (not STT, not stamp duty).
+    # The DP charge is also in the GST base; see the `depository` section below.
+    # VERIFIED 2026-12-12: leaving DP out of the base lands an observed round trip ₹3.60 low.
     gst:
       - effective_from: 2017-07-01
         rate: 0.18
-        applies_to: [brokerage, exchange_fee, sebi_fee]
+        applies_to: [brokerage, exchange_fee, sebi_fee, ipft_fee]
+
+# Depository (CDSL via Angel One) charges. NOT per order: the DP charge is levied once per
+# selling ISIN per settlement day, so it is computed by settlement_charges(), not charges().
+# VERIFIED 2026-12-12: solving two observed round trips for a flat per-sell term gives ₹19.99
+# and ₹20.00, and the GST base includes it.
+depository:
+  dp_charge:
+    - effective_from: 2019-10-01
+      per_sell_isin_inr: 20.00
+      gst_applies: true
 
 # Capital-gains tax on equity on which STT has been paid (which is every trade above).
 # Finance Act 2024 raised both rates and the LTCG exemption, effective for transfers from 2024-07-23.
