@@ -17,6 +17,14 @@ Removed and delisted names stay in the table with their real exit date (survivor
 the dataset's coverage and indices it does not hold (Nifty 200 is not in this dataset): it never
 returns a plausible-looking answer for a date it cannot know.
 
+It also refuses days on or after `holdout.start` in `config/validation.yaml` (CLAUDE.md rule 5:
+research never loads data from the locked holdout). Live and paper trading legitimately need
+today's membership, and so does building this table, so there is a way through — but it has to be
+asked for: `universe(..., allow_holdout=True)`. Pass it only from `pipelines/` or from
+`qp.validation.holdout.open_once()`, never from research, feature or strategy code, and `grep`
+for it when you want to know who does. `load_membership` and `members_on` are the uncapped
+primitives underneath, in the same way `qp.data.store.scan_prices` is uncapped for ingestion.
+
 This is a cross-check for the liquidity universe of P0-15 and for the index-replication test of
 P0-08, not the backtest universe itself.
 """
@@ -30,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+import yaml
 
 from qp.data.third_party import (
     ThirdPartyError,
@@ -67,6 +76,8 @@ DUMMY_PREFIX = "DUMMY"  # zero-price demerger placeholders (not tradable)
 TABLE_NAME = "universe_membership.parquet"
 COVERAGE_NAME = "universe_membership.json"
 MAX_FILE_BYTES = 64 << 20
+# CLAUDE.md rule 5. Read, never written, from here: config/ is in the protected zone.
+VALIDATION_CONFIG_PATH = Path(__file__).resolve().parents[3] / "config" / "validation.yaml"
 
 
 class UniverseError(Exception):
@@ -371,14 +382,50 @@ def load_membership(data_dir: Path) -> tuple[pl.DataFrame, dict[str, dict[str, A
     return pl.read_parquet(table_file), coverage
 
 
+def holdout_start(config: Path | None = None) -> date:
+    """`holdout.start` from `config/validation.yaml`. Never hard-coded here: the gate owns it."""
+    path = config if config is not None else VALIDATION_CONFIG_PATH
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        value = loaded["holdout"]["start"]
+    except OSError as error:
+        raise UniverseError(f"cannot read {path}: {error}") from error
+    except (KeyError, TypeError, yaml.YAMLError) as error:
+        raise UniverseError(f"{path}: no holdout.start ({error})") from error
+    if isinstance(value, date):  # PyYAML parses an unquoted date as a date
+        return value
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError as error:
+        raise UniverseError(f"{path}: holdout.start {value!r} is not a date") from error
+
+
 def universe(
-    index: str, day: date, *, data_dir: Path | None = None, include_extra: bool = False
+    index: str,
+    day: date,
+    *,
+    data_dir: Path | None = None,
+    include_extra: bool = False,
+    allow_holdout: bool = False,
+    validation_config: Path | None = None,
 ) -> list[str]:
     """The members of `index` on `day`, as tickers traded on that day, sorted.
 
     Raises `UniverseError` for an index the dataset does not hold, or a day before its start or
     after the last day it covers. `include_extra` adds zero-price demerger placeholders and the
-    Tata Motors DVR line, which push counts above the nominal size on documented days."""
+    Tata Motors DVR line, which push counts above the nominal size on documented days.
+
+    Days on or after `holdout.start` are refused unless `allow_holdout=True` (CLAUDE.md rule 5).
+    Only live, paper and the daily run pass it; research code must not. The check comes first, so
+    a refused day does not even read the table."""
+    if not allow_holdout:
+        locked = holdout_start(validation_config)
+        if day >= locked:
+            raise UniverseError(
+                f"{day} is in the locked holdout (holdout.start {locked} in "
+                "config/validation.yaml): research must not load it (CLAUDE.md rule 5). Live, "
+                "paper and the daily run pass allow_holdout=True; research picks an earlier day."
+            )
     if data_dir is None:
         value = os.environ.get("QP_DATA_DIR")
         if not value:

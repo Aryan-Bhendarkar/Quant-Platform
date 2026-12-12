@@ -43,8 +43,10 @@ Bhavcopy Final").
 
 ## E. Index membership checks (P0-06; optional, no build waits on them)
 
-P0-06 could not check its membership table against NSE's own published lists, because Claude may
-not download from niftyindices.com. Save these three NSE Indices press releases (niftyindices.com
+**No longer owner-only as of ADR 0017 (2026-12-12):** three press releases is three requests, well
+inside the 4-a-minute budget, so a session can fetch these itself through
+`qp.data.nse_web.nse_transport()`. Kept here because downloading them by hand is still fine and is
+faster if the owner is at the machine. Save these three NSE Indices press releases (niftyindices.com
 → Media → Press Release, or `https://www.niftyindices.com/Press_Release/<file>`) into
 `A:\qp-data\inbox\`, then ask Claude to run the check. Each is a Nifty 50 change with effective
 date shown; the check is that the named stocks are members the day before or after as stated.

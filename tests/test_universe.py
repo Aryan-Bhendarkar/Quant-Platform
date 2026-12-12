@@ -219,8 +219,9 @@ def test_universe_refuses_dates_and_indices_it_has_no_data_for(tmp_path: Path) -
     built(tmp_path)
     with pytest.raises(um.UniverseError, match="before"):
         universe_function("NIFTY_50", D(2014, 12, 31), data_dir=tmp_path)
+    # past the dataset's last day; allow_holdout so this tests coverage, not the holdout guard
     with pytest.raises(um.UniverseError, match="after"):
-        universe_function("NIFTY_50", D(2026, 12, 3), data_dir=tmp_path)
+        universe_function("NIFTY_50", D(2026, 12, 3), data_dir=tmp_path, allow_holdout=True)
     with pytest.raises(um.UniverseError, match="NIFTY_200"):
         universe_function("NIFTY_200", D(2020, 1, 1), data_dir=tmp_path)
 
@@ -380,3 +381,83 @@ def test_real_member_counts_on_20_random_dates(index: str, size: int) -> None:
     days = [first + timedelta(days=rng.randrange((last - first).days + 1)) for _ in range(20)]
     for day in days:
         assert len(um.members_on(table, index, day)) == size, (index, day)
+
+
+# --- leakage: the locked holdout ----------------------------------------------------------------
+
+
+@pytest.mark.leakage
+def test_universe_refuses_a_day_inside_the_locked_holdout(tmp_path: Path) -> None:
+    """CLAUDE.md rule 5. The default answer for a holdout day is a refusal, not a list."""
+    built(tmp_path)
+    locked = um.holdout_start()
+    with pytest.raises(um.UniverseError, match="locked holdout"):
+        universe_function("NIFTY_50", locked, data_dir=tmp_path)
+    with pytest.raises(um.UniverseError, match="locked holdout"):
+        universe_function("NIFTY_50", locked + timedelta(days=400), data_dir=tmp_path)
+
+
+@pytest.mark.leakage
+def test_the_day_before_the_holdout_still_answers(tmp_path: Path) -> None:
+    """The boundary is inclusive on the holdout side only: the last research day must work."""
+    built(tmp_path)
+    locked = um.holdout_start()
+    assert universe_function("NIFTY_50", locked - timedelta(days=1), data_dir=tmp_path) == [
+        "AAANEW",
+        "CCC",
+    ]
+
+
+@pytest.mark.leakage
+def test_the_holdout_boundary_comes_from_the_gate_config(tmp_path: Path) -> None:
+    """Not hard-coded here: move the date in a copy of the gate file and the refusal moves."""
+    built(tmp_path)
+    looser = tmp_path / "validation.yaml"
+    looser.write_text('holdout:\n  start: "2019-01-01"\n', encoding="utf-8")
+    assert um.holdout_start(looser) == D(2019, 1, 1)
+    with pytest.raises(um.UniverseError, match="2019-01-01"):
+        universe_function("NIFTY_50", D(2019, 6, 1), data_dir=tmp_path, validation_config=looser)
+    # a day the real gate locks is fine against this looser copy, so the file really is the source
+    assert universe_function(
+        "NIFTY_50", D(2018, 5, 1), data_dir=tmp_path, validation_config=looser
+    ) == ["AAA", "BBB"]
+
+
+@pytest.mark.leakage
+def test_the_holdout_check_runs_before_the_table_is_read(tmp_path: Path) -> None:
+    """A holdout day is refused even with no table built, so no holdout row is ever read."""
+    with pytest.raises(um.UniverseError, match="locked holdout"):
+        universe_function("NIFTY_50", um.holdout_start(), data_dir=tmp_path)
+
+
+@pytest.mark.leakage
+def test_live_and_paper_can_still_ask_for_today(tmp_path: Path) -> None:
+    """Trading needs today's members; the way through is explicit and greppable."""
+    built(tmp_path)
+    assert universe_function("NIFTY_50", D(2026, 12, 1), data_dir=tmp_path, allow_holdout=True) == [
+        "AAANEW",
+        "CCC",
+    ]
+
+
+def test_a_broken_gate_file_is_a_refusal_not_a_default(tmp_path: Path) -> None:
+    """Unreadable or keyless must never silently become "no holdout"."""
+    with pytest.raises(um.UniverseError, match="cannot read"):
+        um.holdout_start(tmp_path / "nope.yaml")
+    keyless = tmp_path / "keyless.yaml"
+    keyless.write_text("costs: {}\n", encoding="utf-8")
+    with pytest.raises(um.UniverseError, match=r"no holdout\.start"):
+        um.holdout_start(keyless)
+    junk = tmp_path / "junk.yaml"
+    junk.write_text("holdout:\n  start: soon\n", encoding="utf-8")
+    with pytest.raises(um.UniverseError, match="not a date"):
+        um.holdout_start(junk)
+
+
+def test_an_unquoted_date_in_the_gate_file_is_read_the_same_way(tmp_path: Path) -> None:
+    """PyYAML gives a `date` for an unquoted value and a `str` for a quoted one."""
+    unquoted = tmp_path / "a.yaml"
+    unquoted.write_text("holdout:\n  start: 2025-01-01\n", encoding="utf-8")
+    quoted = tmp_path / "b.yaml"
+    quoted.write_text('holdout:\n  start: "2025-01-01"\n', encoding="utf-8")
+    assert um.holdout_start(unquoted) == um.holdout_start(quoted) == D(2025, 1, 1)

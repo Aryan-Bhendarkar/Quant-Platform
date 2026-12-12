@@ -15,10 +15,19 @@ Backtests use the stocks that were actually in Nifty 50 / Nifty 200 on each date
 - [x] `universe_membership(index, symbol, from_date, to_date)` built from NSE index change notices / historical constituent files (marketcalls reconstruction of NSE press releases, not NSE files directly; `reference/universe_membership.parquet`, `to_date` exclusive)
 - [x] `qp.data.universe(index, date)` returns that date's members (raises outside coverage and for NIFTY_200)
 - [x] Test: member count is 50 / 100 on 20 random dates (200 not possible: Nifty 200 is not in the dataset; documented extras excluded)
+- [x] `universe()` refuses a day on or after `holdout.start` unless the caller passes
+      `allow_holdout=True` (CLAUDE.md rule 5). Five leakage tests; three of them fail when the
+      guard is defeated. The boundary is read from `config/validation.yaml`, not hard-coded.
 
 ## Real-data check
 
-- [ ] Membership on 3 dates matches NSE's published lists for those dates. **Not done:** no NSE list could be sourced without scraping. Owner downloads: `docs/owner-downloads.md` section E.
+- [ ] Membership on 3 dates matches NSE's published lists for those dates. **Not done, no longer
+      blocked.** It was blocked because the project forbade any automated request to
+      niftyindices.com; **ADR 0017 (2026-12-12) lifted that** — the three press releases in
+      `docs/owner-downloads.md` section E are three requests at 4 a minute. Run it as soon as the
+      ADR 0017 branch is merged, through `qp.data.nse_web.nse_transport()`. This is the only
+      check that tests the table against NSE itself rather than against the dataset's own
+      internal consistency, so it matters more than the ticked boxes above.
 
 ## Note (2026-12-09, ADR 0014)
 
