@@ -33,6 +33,11 @@ and 2022, and the locked holdout starts on 2025-01-01.
 - NSE Terms of Use: "systematic or automated data collection (including scraping, data mining,
   data extraction and data harvesting)" is prohibited. Driving a browser with a script is still
   automated collection. Manual download is allowed, but about 5,000 files for 2005 to 2026.
+- **Updated 2026-12-12 (ADR 0017):** the owner now permits our own low-rate automated requests to
+  NSE (≤ 4 a minute, cached, stop on a refusal). That does **not** change the conclusion here:
+  ~5,450 bhavcopy files is bulk collection by any reading, so price history still comes from the
+  third-party route in ADR 0014. What it changes is the small stuff — reference files and the
+  circular archive — which no longer needs a human.
 
 ### 2.2 Angel One SmartAPI: works for recent days, not for history
 - Login + daily candles work on host `apiconnect-v2.angelone.in`. The documented host

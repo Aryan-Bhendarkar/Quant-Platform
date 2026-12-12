@@ -4,7 +4,7 @@
 - Status: todo
 - Depends on: P0-03
 - protected: owner-mode
-- Spec: docs/architecture/system-spec.md §6, §15; ADR 0015; config/validation.yaml
+- Spec: docs/architecture/system-spec.md §6, §15; ADR 0015; ADR 0017; config/validation.yaml
 
 ## Goal
 
@@ -45,15 +45,31 @@ rate silently misprices a backtest and is strictly worse than a refusal. Partial
 valid outcome: moving the earliest priceable date from 2023-07-01 to 2013 is worth having even if
 2005-2012 stays unpriceable.
 
-## Why the owner has to supply the sources
+## Where the sources come from (changed by ADR 0017, 2026-12-12)
 
-CLAUDE.md and `docs/HANDOFF.md` forbid automated downloads from nseindia.com and
-niftyindices.com, by script or browser agent. NSE's circular archive is the primary source for the
-transaction-charge history, so Claude cannot fetch it. Secondary sources (broker blogs, comparison
-sites) are **not** acceptable evidence here: they are undated, frequently wrong about old slabs,
-and cannot be cited as a circular.
+This ticket used to be blocked on owner downloads, because the project forbade any automated
+request to nseindia.com. **ADR 0017 lifted that**: a session may now fetch NSE's circular archive
+itself at 4 requests a minute through `qp.data.nse_web.nse_transport()`.
 
-So the work splits: the owner downloads the circulars, Claude reads them and writes the blocks.
+Verified on 2026-12-12 (`docs/research/nse-web-access-probe-2026-12-12.md`):
+
+- `GET https://www.nseindia.com/api/circulars` returns JSON, takes `fromDate`/`toDate`, and each
+  row carries `cirDate`, `circDepartment`, `sub` (the subject line) and `circFilelink` (a direct
+  archive URL). So the right circulars can be **found** by reading subject lines over a date
+  range, not guessed by number.
+- `GET https://nsearchives.nseindia.com/content/circulars/<name>.pdf` serves the PDF directly,
+  HTTP 200, no cookie handshake, honest `User-Agent` accepted.
+
+Budget for the whole search: roughly 88 quarterly index calls from 2005 plus the matching PDFs.
+Split it across runs — ADR 0017 caps one run at 60 NSE requests. **A 403 or 429 is a stop:** write
+it under "Blocked" and fall back to owner downloads for the rest; do not retry or change headers.
+
+Secondary sources (broker blogs, comparison sites) remain **not** acceptable evidence: they are
+undated, frequently wrong about old slabs, and cannot be cited as a circular.
+
+Still owner-only: nothing in this ticket. The owner is needed only for the `config/costs.yaml`
+edit itself, which is protected (`protected: owner-mode`). So the work splits: any session can do
+the search, the download and the evidence note; owner mode writes the blocks.
 
 ## Acceptance criteria
 
@@ -63,9 +79,15 @@ So the work splits: the owner downloads the circulars, Claude reads them and wri
       invented boundary. Sourced coverage really begins at the 2024-10-01 block. The one circular
       that fixes this probably pushes coverage back several years at once, so it is the cheapest
       win in this ticket.
-- [ ] Generate the download list first: for each component, the exact circulars needed to cover
-      2005-01-01 to the current earliest block. Write it into `docs/owner-downloads.md` as a new
-      section, then stop and ask the owner.
+- [ ] Search the circular index over 2005-01-01 to today in quarterly windows, keep rows whose
+      subject names transaction charges (and the capital-market or membership departments), and
+      write the candidate list — circular number, date, subject, link — into
+      `docs/research/` before downloading anything.
+- [ ] Download only the matching PDFs, cached under `QP_DATA_DIR/raw/nse/`, through
+      `nse_transport()`. Record every request in a manifest so the run is auditable.
+- [ ] Read the **effective date out of the PDF body**, not `cirDate`: a circular is usually dated
+      weeks before the rate changes. A block whose `effective_from` came from the index row is a
+      bug.
 - [ ] For each circular the owner supplies, add a dated block to `config/costs.yaml` with the
       circular number and date in a comment, marked `UNVERIFIED`.
 - [ ] `EARLIEST_PRICEABLE_DATE` in `tests/test_costs.py` is updated to whatever the backfill

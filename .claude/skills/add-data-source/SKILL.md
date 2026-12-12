@@ -8,7 +8,10 @@ description: Use when adding or changing any external dataset in this project, s
 1. **Official first.** Use the exchange, index provider or broker. If it cannot be fetched, ask the
    owner to download it. Never fill gaps from memory or unofficial lists.
 2. **Terms.** Check that automated access and storage are allowed. Never commit market data: the
-   repository is public.
+   repository is public. For NSE and NSE Indices hosts, ADR 0017 sets the budget (≤ 4 requests a
+   minute, one at a time, cached, stop on a 403 or 429) and
+   `qp.data.nse_web.nse_transport()` is the only permitted route — bulk backfills stay owner
+   downloads.
 3. **Provenance.** Record source, document or endpoint, and retrieval time beside the data.
 4. **Raw is immutable.** Keep the downloaded file unchanged under `QP_DATA_DIR`; derive from it.
 5. **Point in time.** Every row carries `as_of`. Keep earlier revisions; never overwrite history.
