@@ -10,16 +10,18 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   source-years carry a `verified` flag (a sample of about 1.3% of sessions).
 - **Index membership:** Nifty 50, Next 50 and 100 match NSE Indices releases on three rebalances.
   Nifty 500 has three unexplained differences and unlisted swaps (P0-06 ticket).
-- **Cost rates found:** exchange fee, IPFT and STT are sourced back to 2005
-  (`docs/proposals/2026-12-13-backfill-exchange-fee-ipft-stt.md`). Not applied yet, and stamp duty,
-  service tax, SEBI fee and brokerage still stop the model before 2020.
+- **Cost rates applied (P0-16, PR from `ticket/P0-16-apply-rates`):** exchange fee from
+  2005-09-20, STT from 2005-06-01, IPFT from 2006-12-01, SEBI fee from 2009-07-01. **Earliest
+  priceable date 2020-07-01** (stamp duty), so 2022 prices and 2008 and early 2020 do not.
+- **Holdout:** research loads prices only through `qp.validation.holdout.research_prices`.
 - **Security master:** built; 17.67% of 2005-01-03 traded value is still `unknown` (mergers).
 - `prices_daily`: 2005-01-03 to 2026-12-10, 8.74 M rows.
 - NSE website access: ADR 0017, at most 4 requests a minute through `qp.data.nse_web`.
 
 ## Next tickets, in order
 
-1. **P0-16**, apply the rate proposal in owner mode, then decide the four unsourced components.
+1. **P0-16**, two owner decisions: `docs/proposals/2026-12-13-assumed-rates-for-unsourced-
+   components.md` and `docs/proposals/2026-12-13-etf-stt-by-instrument.md`.
 2. **P0-11**, close the `unknown` share with sourced merger rows, and give securities an id that
    does not change when history is extended (needed before anything stores one).
 - **P0-17** automated news and Claude research (ADR 0018); start early, every missed day is lost.
@@ -64,6 +66,10 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 - Optional: India VIX before 2010-07-19; TejHQ as primary daily source (needs an ADR).
 
 ## Last session
+
+- 2026-12-13 (Claude Code, owner mode): applied the P0-16 circular rates, sourced the SEBI fee,
+  added the capped price loader, and wrote the two proposals above. Nothing assumed is in the
+  cost table. Sources: `docs/research/p0-16-rate-sources-2026-12-13.md`.
 
 - 2026-12-13: combined P0-06, 07, 10, 11, 13, 16 and ADR 0017. Downloaded 69 verification files,
   3 index releases and 56 circulars at 4 a minute with no refusals. Decisions: ADR 0016 accepted;
