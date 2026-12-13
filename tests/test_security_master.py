@@ -356,6 +356,7 @@ def test_post_cutoff_rename_is_recorded_but_prices_after_cutoff_are_never_read()
     assert sm.resolve(master.symbol_history, "OLDCO", date(2025, 6, 2)) is None
 
 
+@pytest.mark.leakage
 def test_summarise_prices_never_reads_the_holdout() -> None:
     frame = pl.DataFrame(
         {
