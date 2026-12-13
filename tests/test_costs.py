@@ -527,7 +527,7 @@ def test_backfilled_blocks_are_marked_unverified() -> None:
     segment = config.segments[SEGMENT]
     # The blocks in force on the day of the calculator check, confirmed only inside a total.
     combined = {("exchange_fee", date(2026, 3, 1)), ("ipft_fee", date(2026, 3, 1))}
-    combined.add(("sebi_fee", date(2019, 4, 1)))
+    combined |= {("sebi_fee", date(2019, 4, 1)), ("stt", date(2012, 7, 1))}
     for component in ("exchange_fee", "ipft_fee", "stt", "sebi_fee"):
         for block in segment[component]:
             key = (component, block["effective_from"])
@@ -535,23 +535,35 @@ def test_backfilled_blocks_are_marked_unverified() -> None:
             assert block["verification"] == expected, (component, block["effective_from"])
 
 
-def test_rate_verification_reports_the_block_in_force() -> None:
-    old = rate_verification(SEGMENT, date(2022, 6, 1))
-    assert old["exchange_fee"] == "unverified"
-    assert old["ipft_fee"] == "unverified"
-    now = rate_verification(SEGMENT, date(2026, 12, 12))
-    assert now["exchange_fee"] == "calculator_combined"
-    assert now["brokerage"] == "calculator"
-    assert set(now) == {
-        "brokerage",
-        "stt",
-        "stamp_duty",
-        "exchange_fee",
-        "sebi_fee",
-        "ipft_fee",
-        "gst",
-        "dp_charge",
-    }
+COMPONENTS = (
+    "brokerage",
+    "stt",
+    "stamp_duty",
+    "exchange_fee",
+    "sebi_fee",
+    "ipft_fee",
+    "gst",
+    "dp_charge",
+)
+
+
+@pytest.mark.parametrize("on_date", [date(2022, 6, 1), date(2026, 12, 11)])
+def test_rate_verification_before_the_calculator_check_is_unverified(on_date: date) -> None:
+    """The calculator takes no date: it says nothing about any day before it was read."""
+    assert rate_verification(SEGMENT, on_date) == dict.fromkeys(COMPONENTS, "unverified")
+
+
+def test_rate_verification_from_the_calculator_check_on() -> None:
+    """Only brokerage has its own figure on the calculator; the rest sit inside one total."""
+    expected = dict.fromkeys(COMPONENTS, "calculator_combined")
+    expected["brokerage"] = "calculator"
+    assert rate_verification(SEGMENT, date(2026, 12, 12)) == expected
+
+
+def test_rate_verification_without_a_check_date_raises() -> None:
+    broken = replace(CostsConfig.load(), calculator_checked_on=None)
+    with pytest.raises(CostsError, match="calculator_checked_on"):
+        rate_verification(SEGMENT, date(2026, 12, 12), config=broken)
 
 
 @pytest.mark.parametrize("value", [None, "verified", True])

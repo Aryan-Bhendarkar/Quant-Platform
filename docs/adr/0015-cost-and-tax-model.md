@@ -43,7 +43,7 @@ broker-, exchange- and depository-controlled components.
    Each block of the segment table carries a `verification` field (`calculator`,
    `calculator_combined`, `unverified`) that `rate_verification(segment, on_date)` returns, so a
    tear sheet can say which rates it used were never observed. The calculator takes no date, so
-   every historical rate is `unverified`.
+   the function answers `unverified` for every day before `calculator_checked_on` (2026-12-12).
 3. **Decimal money, paisa rounding.** All math uses `decimal.Decimal`. Each returned line is
    rounded to 2 dp with `ROUND_HALF_UP`. GST is computed on the unrounded sum of its base
    components, then rounded. The returned `total` equals the sum of the rounded lines.

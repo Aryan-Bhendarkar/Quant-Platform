@@ -15,15 +15,15 @@ from qp.data.store import write_year
 from qp.validation.holdout import holdout_start, research_prices
 
 ROOT = Path(__file__).parents[1]
-# Code that fits, selects or evaluates strategies. data/ and pipelines/ need the latest sessions.
-RESEARCH_PATHS = (
-    "research",
-    "src/qp/features",
-    "src/qp/strategies",
-    "src/qp/decision",
-    "src/qp/validation",
-)
-THE_LOADER = "src/qp/validation/holdout.py"
+# Everything under research/ and src/qp/ is checked except these, which need the latest sessions
+# (ingestion, data checks, the CLI) or are the sanctioned loader itself. A new package that needs
+# uncapped prices has to be added here, where a reviewer sees it.
+UNCAPPED = ("src/qp/data/", "src/qp/cli.py", "src/qp/validation/holdout.py")
+# The only names checked code may import from the data layer or the holdout module.
+ALLOWED = {
+    "qp.validation.holdout": {"research_prices", "holdout_start", "HoldoutError"},
+    "qp.data.universe_membership": {"universe", "UniverseError"},
+}
 
 
 def _store_prices(data_dir: Path, days: list[date]) -> None:
@@ -56,19 +56,48 @@ def test_research_prices_on_an_empty_store_is_empty(tmp_path: Path) -> None:
     assert research_prices(tmp_path).collect().is_empty()
 
 
-def _holdout_bypasses(source: str) -> list[str]:
-    """Ways `source` reaches prices or membership without the holdout cap."""
+def _absolute(node: ast.ImportFrom, path: str) -> str:
+    """The module a `from ... import` names, with relative dots resolved against `path`."""
+    if not node.level:
+        return node.module or ""
+    package = path.removeprefix("src/").removesuffix(".py").split("/")[: -node.level]
+    return ".".join([*package, *([node.module] if node.module else [])])
+
+
+def _guarded(module: str) -> bool:
+    return module == "qp.data" or module.startswith("qp.data.") or module in ALLOWED
+
+
+def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[str]:
+    """Ways `source` could reach prices or membership without the holdout cap.
+
+    A static check: it catches the ordinary import paths, not someone determined to evade it.
+    """
     found = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
-            found += [a.name for a in node.names if a.name.startswith("qp.data.store")]
+            found += [
+                a.name
+                for a in node.names
+                # `import qp...` of a package or guarded module exposes every loader under it
+                if _guarded(a.name) or a.name in ("qp", "importlib", "qp.validation")
+            ]
         elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            names = [a.name for a in node.names]
-            if module.startswith("qp.data.store") or (module == "qp.data" and "store" in names):
-                found.append(f"from {module} import {', '.join(names)}")
+            module = _absolute(node, path)
+            for name in (a.name for a in node.names):
+                full = f"{module}.{name}"
+                if (
+                    module == "importlib"
+                    or (_guarded(module) and name not in ALLOWED.get(module, set()))
+                    or (module in ("qp", "qp.validation") and _guarded(full))
+                ):
+                    found.append(f"from {module} import {name}")
         elif isinstance(node, ast.keyword) and node.arg == "allow_holdout":
             found.append("allow_holdout")
+        elif isinstance(node, ast.Name) and node.id == "__import__":
+            found.append("__import__")
+        elif isinstance(node, ast.Constant) and node.value == "prices_daily":
+            found.append("prices_daily")
     return found
 
 
@@ -81,6 +110,21 @@ def _holdout_bypasses(source: str) -> list[str]:
         "import qp.data.store",
         "import qp.data.store as prices",
         "from qp.data import store",
+        "from qp import data",
+        "import qp.data",
+        "import qp",
+        "from ..data.store import read_prices",
+        "from ..data import store",
+        "from qp.data.smartapi import scan_prices",
+        "from qp.data.third_party import read_year",
+        "from qp.validation.holdout import scan_prices",
+        "from qp.validation import holdout",
+        "from ..validation.holdout import scan_prices",
+        "import qp.validation.holdout",
+        "import importlib",
+        "from importlib import import_module",
+        "__import__('qp.data.store')",
+        "pl.scan_parquet(folder / 'prices_daily')",
         "universe(day, allow_holdout=True)",
     ],
 )
@@ -88,31 +132,57 @@ def test_the_bypass_check_catches(source: str) -> None:
     assert _holdout_bypasses(source)
 
 
+@pytest.mark.leakage
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from qp.validation.holdout import research_prices",
+        "from qp.data.universe_membership import universe",
+        "from ..validation.holdout import holdout_start",
+        "from qp.validation.costs import charges",
+        "from .base import Strategy",
+    ],
+)
+def test_the_bypass_check_allows(source: str) -> None:
+    assert not _holdout_bypasses(source)
+
+
 def _research_sources() -> list[tuple[str, str]]:
     sources = []
-    for folder in RESEARCH_PATHS:
-        for path in sorted((ROOT / folder).rglob("*")):
-            name = path.relative_to(ROOT).as_posix()
-            if name == THE_LOADER:
-                continue
-            if path.suffix == ".py":
-                sources.append((name, path.read_text(encoding="utf-8")))
-            elif path.suffix == ".ipynb":
-                cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
-                code = [
-                    line
-                    for cell in cells
-                    if cell["cell_type"] == "code"
-                    for line in "".join(cell["source"]).splitlines()
-                    if not line.lstrip().startswith(("%", "!"))  # notebook magics are not Python
-                ]
-                sources.append((name, "\n".join(code)))
+    paths = [*(ROOT / "research").rglob("*"), *(ROOT / "src/qp").rglob("*")]
+    for path in sorted(paths):
+        name = path.relative_to(ROOT).as_posix()
+        if name.startswith(UNCAPPED):
+            continue
+        if path.suffix == ".py":
+            sources.append((name, path.read_text(encoding="utf-8")))
+        elif path.suffix == ".ipynb":
+            cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+            code = [
+                line
+                for cell in cells
+                if cell["cell_type"] == "code"
+                for line in "".join(cell["source"]).splitlines()
+                if not line.lstrip().startswith(("%", "!"))  # notebook magics are not Python
+            ]
+            sources.append((name, "\n".join(code)))
     return sources
+
+
+@pytest.mark.leakage
+def test_the_bypass_check_reads_the_research_packages() -> None:
+    """A renamed folder must not leave the check passing over nothing."""
+    names = [name for name, _ in _research_sources()]
+    for package in ("features", "strategies", "decision", "llm", "validation"):
+        assert any(name.startswith(f"src/qp/{package}/") for name in names), package
+    assert (ROOT / "research").is_dir()
 
 
 @pytest.mark.leakage
 def test_no_research_code_bypasses_the_holdout_cap() -> None:
     bypasses = {
-        name: found for name, source in _research_sources() if (found := _holdout_bypasses(source))
+        name: found
+        for name, source in _research_sources()
+        if (found := _holdout_bypasses(source, name))
     }
     assert not bypasses

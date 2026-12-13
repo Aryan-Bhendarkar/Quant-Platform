@@ -147,6 +147,7 @@ class CostsConfig:
     holding_months_long_term: int
     fy_start_month: int
     fy_start_day: int
+    calculator_checked_on: date | None = None
 
     @classmethod
     def load(cls, path: Path | None = None) -> Self:
@@ -161,6 +162,7 @@ class CostsConfig:
         depository_cfg = raw.get("depository") or {}
         tax_cfg = raw.get("tax") or {}
         fy_cfg = raw.get("fiscal_year") or {}
+        checked = raw.get("calculator_checked_on")
         return cls(
             segments=segments,
             dp_charge=list(depository_cfg.get("dp_charge") or []),
@@ -169,6 +171,7 @@ class CostsConfig:
             holding_months_long_term=int(tax_cfg.get("holding_months_long_term", 12)),
             fy_start_month=int(fy_cfg.get("start_month", 4)),
             fy_start_day=int(fy_cfg.get("start_day", 1)),
+            calculator_checked_on=None if checked is None else _as_date(checked),
         )
 
 
@@ -339,7 +342,7 @@ def _brokerage(
 # -------------------------- rate_verification() ----------------------------
 
 
-# What stands behind a rate block. "calculator": reproduced from Angel One's calculator.
+# What stands behind a rate. "calculator": Angel One's calculator shows the figure on its own.
 # "calculator_combined": the calculator confirmed it only as part of a sum with other lines.
 # "unverified": a circular (or nothing) and no observation at all.
 VERIFICATION_LEVELS = ("calculator", "calculator_combined", "unverified")
@@ -352,12 +355,17 @@ def rate_verification(
 ) -> dict[str, str]:
     """Return what stands behind each rate in force on `on_date`, by component.
 
-    For tear sheets and gates: a result priced from a historical rate must be able to say so. A
-    block that does not state its `verification` raises rather than passing as checked.
+    For tear sheets and gates: a result priced from a historical rate must be able to say so. The
+    calculator takes no date, so any day before `calculator_checked_on` is "unverified" whichever
+    block prices it. A block that does not state its `verification` raises rather than passing as
+    checked.
     """
     cfg = config or CostsConfig.load()
     if segment not in cfg.segments:
         raise CostsError(f"unknown segment {segment!r}; known: {sorted(cfg.segments)}")
+    if cfg.calculator_checked_on is None:
+        raise CostsError("costs config has no calculator_checked_on date")
+    seen = on_date >= cfg.calculator_checked_on
     tables = {**cfg.segments[segment], "dp_charge": cfg.dp_charge}
     status: dict[str, str] = {}
     for component, blocks in tables.items():
@@ -368,7 +376,7 @@ def rate_verification(
                 f"{component} block effective {block.get('effective_from')} has verification "
                 f"{value!r}; expected one of {VERIFICATION_LEVELS}"
             )
-        status[component] = value
+        status[component] = value if seen else "unverified"
     return status
 
 

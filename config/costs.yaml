@@ -4,14 +4,16 @@
 # See ADR 0015 and src/qp/validation/costs.py.
 #
 # Each segment block carries `verification`, read by rate_verification():
-#   calculator           reproduced from Angel One's brokerage calculator on 2026-12-12
+#   calculator           Angel One's brokerage calculator showed the figure on its own
 #   calculator_combined  that calculator confirmed it only as part of a sum with other lines
 #   unverified           a circular, or nothing: no observation at all
 # Evidence: docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md (calculator) and
 # docs/research/p0-16-rate-sources-2026-12-13.md (circulars, with SHA-256). The calculator has no
-# date input, so it says nothing about any historical rate or about any block's start date. A real
-# contract note would upgrade the current regime.
+# date input, so it says nothing about any historical rate or about any block's start date:
+# rate_verification() answers "unverified" for every day before the date below. A real contract
+# note would upgrade the current regime.
 version: 1
+calculator_checked_on: 2026-12-12
 
 # One segment for now: NSE cash equity delivery (SEBI-compliant retail scope per CLAUDE.md rule 9).
 # Each list is sorted oldest first; charges() picks the last block whose effective_from <= on_date.
@@ -45,14 +47,14 @@ segments:
       - effective_from: 2012-07-01                # NSE/FATAX/20990, 2012-06-12 (Finance Act 2012)
         buy_bps: 10.0                             # 0.1%
         sell_bps: 10.0
-        verification: unverified
+        verification: calculator_combined
     # Stamp duty: uniform central duty since the Indian Stamp Act amendment (2020-07-01).
     # Delivery equity: ₹1500 per crore = 0.015% on buy only.
     stamp_duty:
       - effective_from: 2020-07-01
         buy_bps: 1.5
         sell_bps: 0.0
-        verification: calculator
+        verification: calculator_combined
     # NSE transaction charge, capital market segment, both sides. Rs per lakh / 10 = bps.
     # Until 2024-10-01 the charge was slabbed by the member's monthly volume; the FIRST (highest)
     # slab is used, because a backtest cannot know its broker's volume. Each circular from 6665 to
@@ -96,6 +98,8 @@ segments:
     # SEBI turnover fee on non-debt securities, both sides. Nothing before 2009-07-01 is sourced.
     # Not modelled: a temporary reduction reported for June 2020 to March 2021 (no official source
     # read); ignoring it overstates cost, the safe direction.
+    # Conflict: SEBI's consolidated regulations quote a 2015-09-28 table with Rs 10, against the
+    # Rs 20 of the 2014 Gazette and the 2017 cut "from Rs 20". Rs 20 is kept, the higher cost.
     # Sources: docs/research/p0-16-rate-sources-2026-12-13.md.
     sebi_fee:
       - effective_from: 2009-07-01                # SEBI notification 2009-06-29 (NSE/MEM/12656)
@@ -137,7 +141,7 @@ segments:
       - effective_from: 2017-07-01
         rate: 0.18
         applies_to: [brokerage, exchange_fee, sebi_fee, ipft_fee]
-        verification: calculator
+        verification: calculator_combined
 
 # Depository (CDSL via Angel One) charges. NOT per order: the DP charge is levied once per
 # selling ISIN per settlement day, so it is computed by settlement_charges(), not charges().
@@ -148,7 +152,7 @@ depository:
     - effective_from: 2019-10-01
       per_sell_isin_inr: 20.00
       gst_applies: true
-      verification: calculator
+      verification: calculator_combined
 
 # Capital-gains tax on equity on which STT has been paid (which is every trade above).
 # Finance Act 2024 raised both rates and the LTCG exemption, effective for transfers from 2024-07-23.

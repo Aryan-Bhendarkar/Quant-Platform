@@ -65,5 +65,11 @@ URLs: <https://www.sebi.gov.in/sebi_data/commondocs/stockbroamendregu_p.pdf>,
 <https://www.cse-india.com/upload/cse_notice/REVISED_SEBI_TURNOVER_FEES.htm>. The 2014 Gazette
 copy is the file linked from SEBI's press release of 2014-05-23.
 
-The earlier table's Rs 10 from 2013-04-01 had no citation and was too low from 2014-05-23 to
-2019-03-31. No result used it: nothing before 2020-07-01 could be priced.
+**Conflict.** Footnote 103 (p.37) of the consolidated regulations quotes the table it replaced,
+inserted 2015-09-28, with cash at **Rs 10**. That disagrees with the 2014 Gazette (Rs 20) and
+with SEBI's January 2017 decision to cut "from Rs.20/- ... to Rs.15/-" (board memorandum of
+March 2019, para 2.3.1). It looks like a consolidation error, but that is not established. The
+table keeps Rs 20 for 2015-09-28 to 2017-03-31, the higher cost.
+
+The earlier table's Rs 10 from 2013-04-01 had no citation and disagrees with these sources
+from 2014-05-23 to 2019-03-31. No result used it: nothing before 2020-07-01 could be priced.

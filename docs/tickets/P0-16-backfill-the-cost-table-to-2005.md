@@ -114,6 +114,8 @@ circulars count; owner mode writes the blocks.
       the owner physically fetched each PDF, which was the check on *which* circular got used;
       automating the download removes that check, so it is replaced explicitly rather than
       dropped. Write the list, stop, ask.
+      (Sign-off: the owner delegated the list to the supervising session, recorded in
+      `p0-16-circular-search-2026-12-13.md`, and approved applying these blocks on 2026-12-13.)
 - [x] For each approved circular, add a dated block to `config/costs.yaml` with the citation above,
       marked `UNVERIFIED`.
 - [ ] **A block is a stop that survives the next scheduled run.** If an NSE request is refused,
