@@ -41,3 +41,29 @@ STT circulars chain the same way (each "effective rate till" equals the previous
 FATAX/23500, 56235 and 73524 show the share delivery rate still 0.1%. FA/56129 quotes Rs 0.01 as
 the IPFT rate existing in 2023, which matches F&A/8337. A change made and reversed between two
 quoting circulars would not show; the index search found no IPFT revision between them.
+
+## SEBI turnover fee, non-debt securities (checked 2026-12-13)
+
+| Block starts | Rs per crore | Source and sentence relied on |
+| --- | --- | --- |
+| 2009-07-01 | 10 | NSE/MEM/12656 (2009-06-30, p.1) reproducing SEBI notification LAD-NRO/GN/2009-10/11/167759: rates "applicable with effect from July 1, 2009", "0.0001 per cent ... (Rs. 10 per crore)" |
+| 2014-05-23 | 20 | SEBI (Payment of Fees) (Amendment) Regulations 2014, LAD-NRO/GN/2014-15/03/1089: Gazette of 2014-05-23, in force on publication, cash "0.0002 per cent ... (20 per crore)" |
+| 2017-04-01 | 15 | SEBI consolidated Stock Brokers Regulations, footnote 103: tables "Substituted ... by the SEBI (Payment of Fees and Mode of Payment) (Amendment) Regulations, 2017, w.e.f. 01-04-2017"; cash "0.00015 per cent ... (15 per crore)" |
+| 2019-04-01 | 10 | SEBI/LAD-NRO/GN/2019/03 (2019-03-22), read in CSE's notice of 2019-04-03: "come into force with effect from April 01, 2019", "0.00010 per cent of his turnover (Rs 10 per crore)" |
+
+Files, under `QP_DATA_DIR/raw/` (the SEBI and CSE copies were fetched by hand, not through the
+NSE cache, so they have no manifest row):
+
+| File | SHA-256 |
+| --- | --- |
+| nse/memb12656.zip | `f6311e976f376bae543c65a2441b2637250cafd695a9e9ad4cf51bccc7479f5d` |
+| sebi/sebi-payment-of-fees-amendment-2014-05-23.pdf | `4a78abbe563f18f40fc719858b37c757decf525954d5b14b396e6efb2c759a3c` |
+| sebi/sebi-stock-brokers-regulations-consolidated.pdf | `3d78ad1d5a00894d8ce57577514507bfb4d6f1e9fedde1a8673655793ff49e2a` |
+| sebi/cse-notice-sebi-turnover-fees-2019-04-03.htm | `99ebdca9a5ce4ceeccfece0e68bf80b341862a2dbacec5b509a5fcdc5838cccc` |
+
+URLs: <https://www.sebi.gov.in/sebi_data/commondocs/stockbroamendregu_p.pdf>,
+<https://www.cse-india.com/upload/cse_notice/REVISED_SEBI_TURNOVER_FEES.htm>. The 2014 Gazette
+copy is the file linked from SEBI's press release of 2014-05-23.
+
+The earlier table's Rs 10 from 2013-04-01 had no citation and was too low from 2014-05-23 to
+2019-03-31. No result used it: nothing before 2020-07-01 could be priced.

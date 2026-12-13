@@ -358,7 +358,7 @@ def test_date_before_any_coverage_raises() -> None:
 
 # The dated table starts later than the price history, so the model cannot price an old trade.
 # Earliest block per component: stamp_duty 2020-07-01 (the binding one), brokerage and dp_charge
-# 2019-10-01, gst 2017-07-01, sebi_fee 2013-04-01, ipft_fee 2006-12-01, exchange_fee 2005-09-20,
+# 2019-10-01, gst 2017-07-01, sebi_fee 2009-07-01, ipft_fee 2006-12-01, exchange_fee 2005-09-20,
 # stt 2005-06-01. The first four have no sourced history yet (ticket P0-16, ADR 0015).
 EARLIEST_PRICEABLE_DATE = date(2020, 7, 1)
 
@@ -471,6 +471,10 @@ BOUNDARIES: list[tuple[str, date, str | None, str]] = [
     ("stt", date(2005, 6, 1), None, "100000.00"),  # NSE/F&A/6164
     ("stt", date(2006, 6, 1), "100000.00", "125000.00"),  # NSE/F&A/7526
     ("stt", date(2012, 7, 1), "125000.00", "100000.00"),  # NSE/FATAX/20990
+    ("sebi_fee", date(2009, 7, 1), None, "100.00"),  # SEBI notification, NSE/MEM/12656
+    ("sebi_fee", date(2014, 5, 23), "100.00", "200.00"),  # SEBI Payment of Fees Amdt 2014
+    ("sebi_fee", date(2017, 4, 1), "200.00", "150.00"),  # SEBI Payment of Fees Amdt 2017
+    ("sebi_fee", date(2019, 4, 1), "150.00", "100.00"),  # SEBI/LAD-NRO/GN/2019/03
 ]
 
 
@@ -492,7 +496,7 @@ def test_rate_changes_on_the_circular_date(
     assert _line(component, side, day) == Decimal(on)
 
 
-@pytest.mark.parametrize("component", ["exchange_fee", "ipft_fee", "stt"])
+@pytest.mark.parametrize("component", ["exchange_fee", "ipft_fee", "stt", "sebi_fee"])
 def test_sourced_tables_hold_only_the_circular_dates(component: str) -> None:
     """A leftover unsourced block (ipft 2013-04-01) would silently override the sourced one."""
     blocks = CostsConfig.load().segments[SEGMENT][component]
@@ -521,13 +525,13 @@ def test_every_rate_list_is_sorted_by_effective_from() -> None:
 def test_backfilled_blocks_are_marked_unverified() -> None:
     config = CostsConfig.load()
     segment = config.segments[SEGMENT]
-    for component in ("exchange_fee", "ipft_fee", "stt"):
+    # The blocks in force on the day of the calculator check, confirmed only inside a total.
+    combined = {("exchange_fee", date(2026, 3, 1)), ("ipft_fee", date(2026, 3, 1))}
+    combined.add(("sebi_fee", date(2019, 4, 1)))
+    for component in ("exchange_fee", "ipft_fee", "stt", "sebi_fee"):
         for block in segment[component]:
-            expected = (
-                "calculator_combined"
-                if block["effective_from"] == date(2026, 3, 1)
-                else "unverified"
-            )
+            key = (component, block["effective_from"])
+            expected = "calculator_combined" if key in combined else "unverified"
             assert block["verification"] == expected, (component, block["effective_from"])
 
 

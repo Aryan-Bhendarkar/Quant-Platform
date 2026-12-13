@@ -133,8 +133,9 @@ circulars count; owner mode writes the blocks.
 
 Progress 2026-12-13: exchange fee from 2005-09-20, IPFT from 2006-12-01, STT from 2005-06-01.
 Earliest priceable date 2020-07-01. Still unsourced: stamp duty before 2020-07-01, service tax
-before 2017-07-01, SEBI fee before 2013-04-01, brokerage before 2019-10-01, IPFT before
-2006-12-01.
+before 2017-07-01, SEBI fee before 2009-07-01, brokerage before 2019-10-01, IPFT before
+2006-12-01. Proposed values wait for the owner:
+`docs/proposals/2026-12-13-assumed-rates-for-unsourced-components.md`.
 
 ## Real-data check
 

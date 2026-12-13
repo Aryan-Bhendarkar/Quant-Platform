@@ -35,8 +35,9 @@ broker-, exchange- and depository-controlled components.
    `CostsError` (never a silent default). Coverage: brokerage `min(₹20, 0.1% × turnover)` floored
    at ₹5 per order, from 2019-10-01; STT on shares from 2005-06-01; exchange transaction charge from
    2005-09-20; IPFT contribution from 2006-12-01; stamp duty 0.015% on buy from 2020-07-01; SEBI
-   turnover fee from 2013-04-01; GST 18% from 2017-07-01; DP charge ₹20 per selling ISIN per day
-   from 2019-10-01. The exchange, IPFT and STT histories come from NSE circulars (P0-16; files and
+   turnover fee from 2009-07-01 (₹10, ₹20 from 2014-05-23, ₹15 from 2017-04-01, ₹10 from
+   2019-04-01, per crore); GST 18% from 2017-07-01; DP charge ₹20 per selling ISIN per day
+   from 2019-10-01. The exchange, IPFT and STT histories come from NSE circulars, the SEBI fee from SEBI (P0-16; files and
    SHA-256 in `docs/research/p0-16-rate-sources-2026-12-13.md`). Where the transaction charge was
    slabbed by volume, the highest slab is used.
    Each block of the segment table carries a `verification` field (`calculator`,
@@ -109,7 +110,7 @@ broker-, exchange- and depository-controlled components.
   construction (P1-07) has to respect a minimum position size.
 - **The earliest priceable date is 2020-07-01** (was 2023-07-01 before P0-16 applied the NSE
   circulars). Stamp duty now binds; brokerage and the DP charge (2019-10-01), GST (2017-07-01) and
-  the SEBI fee (2013-04-01) also stop short of 2005, and IPFT starts 2006-12-01. Of the three
+  the SEBI fee (2009-07-01) also stop short of 2005, and IPFT starts 2006-12-01. Of the three
   `must_include_periods` in `config/validation.yaml`, 2022 can be priced; 2008-09 and
   February-June 2020 cannot, so the §15 backtest gate still cannot run over its full window.
   Failing loud is intended: a guessed rate silently misprices a backtest. Pinned by

@@ -93,10 +93,24 @@ segments:
         sell_bps: 0.30699
         # The split is from the circular. The calculator showed only the sum with SEBI and IPFT.
         verification: calculator_combined
-    # SEBI turnover fee: ₹10 per crore of traded value on both sides. The 2013-04-01 start date
-    # has no citation in this repo (ticket P0-16).
+    # SEBI turnover fee on non-debt securities, both sides. Nothing before 2009-07-01 is sourced.
+    # Not modelled: a temporary reduction reported for June 2020 to March 2021 (no official source
+    # read); ignoring it overstates cost, the safe direction.
+    # Sources: docs/research/p0-16-rate-sources-2026-12-13.md.
     sebi_fee:
-      - effective_from: 2013-04-01
+      - effective_from: 2009-07-01                # SEBI notification 2009-06-29 (NSE/MEM/12656)
+        buy_bps: 0.01                             # ₹10 per crore
+        sell_bps: 0.01
+        verification: unverified
+      - effective_from: 2014-05-23                # SEBI LAD-NRO/GN/2014-15/03/1089
+        buy_bps: 0.02                             # ₹20 per crore
+        sell_bps: 0.02
+        verification: unverified
+      - effective_from: 2017-04-01                # SEBI (Payment of Fees ...) Amendment 2017
+        buy_bps: 0.015                            # ₹15 per crore
+        sell_bps: 0.015
+        verification: unverified
+      - effective_from: 2019-04-01                # SEBI/LAD-NRO/GN/2019/03, 2019-03-22
         buy_bps: 0.01                             # ₹10 per crore
         sell_bps: 0.01
         verification: calculator_combined         # part of the 0.00317% proportional total
