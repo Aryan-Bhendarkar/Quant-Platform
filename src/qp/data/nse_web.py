@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 import urllib.error
@@ -46,6 +47,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, ClassVar, Final
 from urllib.parse import urlsplit
+
+from filelock import FileLock, Timeout
 
 from qp.data.third_party import Transport, UrllibTransport
 
@@ -149,6 +152,27 @@ _monotonic: Callable[[], float] = time.monotonic
 _sleep: Callable[[float], None] = time.sleep
 
 
+# The last request's wall-clock time is also kept on disk, with a lock, so that back-to-back or
+# overlapping commands share one pace and one slot (the in-process state above cannot see them).
+_wall: Callable[[], float] = time.time
+
+
+def _state_dir() -> Path:
+    folder = Path(tempfile.gettempdir()) / "qp-nse-throttle"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _wait_for_other_processes(stamp: Path) -> None:
+    try:
+        last = float(stamp.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return
+    last = min(last, _wall())  # a clock set backwards must not stall us for hours
+    while (waited := _wall() - last) < MIN_INTERVAL_SECONDS:
+        _sleep(MIN_INTERVAL_SECONDS - waited)
+
+
 def requests_made() -> int:
     return _requests_made
 
@@ -202,6 +226,14 @@ class _Turn:
                 f"another NSE request is already in flight; {self.url} was not sent. ADR 0017 "
                 "clause 2 allows one at a time: do the requests in sequence, not in threads."
             )
+        self._process_lock = FileLock(_state_dir() / "lock", timeout=0)
+        try:
+            self._process_lock.acquire()
+        except Timeout as error:
+            _guard.release()
+            raise NseConcurrencyError(
+                f"another command is making an NSE request; {self.url} was not sent"
+            ) from error
         try:
             if _requests_made >= _budget:
                 raise NseBudgetError(
@@ -213,14 +245,19 @@ class _Turn:
                 if waited >= MIN_INTERVAL_SECONDS:
                     break
                 _sleep(MIN_INTERVAL_SECONDS - waited)
+            if _last_request is None:  # first request of this process
+                _wait_for_other_processes(_state_dir() / "last_request")
             _last_request = _monotonic()
             _requests_made += 1
+            (_state_dir() / "last_request").write_text(repr(_wall()), encoding="ascii")
         except BaseException:
+            self._process_lock.release()
             _guard.release()
             raise
         return self
 
     def __exit__(self, *_: object) -> None:
+        self._process_lock.release()
         _guard.release()
 
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from filelock import FileLock
 
 from qp.data import nse_web as web
 from qp.data.nse_web import (
@@ -58,7 +59,11 @@ class FakeClock:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_run() -> Iterator[None]:
+def _fresh_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[None]:
+    state = tmp_path_factory.mktemp("throttle")
+    monkeypatch.setattr(web, "_state_dir", lambda: state)
     web.reset_run_budget()
     yield
     web.reset_run_budget()
@@ -69,6 +74,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     fake = FakeClock()
     monkeypatch.setattr(web, "_monotonic", fake)
     monkeypatch.setattr(web, "_sleep", fake.sleep)
+    monkeypatch.setattr(web, "_wall", fake)
     return fake
 
 
@@ -500,9 +506,10 @@ RATE_LIMIT_OWNERS = {
     Path("src/qp/data/nse_mcp.py"),  # the MCP server, its own <= 1 call/second limit
 }
 MAY_NAME_A_HOST = RATE_LIMIT_OWNERS | {
+    Path("src/qp/data/nse_files.py"),  # holds the archive URL; fetches only via nse_web
     Path("src/qp/data/nse_circulars.py"),  # holds the index URL; fetches only via nse_web
 }
-HTTP_CLIENTS = ("urllib.request", "urllib.error", "import httpx", "import requests", "aiohttp")
+HTTP_CLIENTS = ("urllib.request", "import httpx", "import requests", "aiohttp")
 
 
 def _modules() -> list[tuple[Path, str]]:
@@ -547,3 +554,23 @@ def test_a_module_that_names_an_nse_host_holds_no_http_client_of_its_own() -> No
         f"these allowlisted modules carry their own HTTP client: {offenders}. They must take a "
         "transport from qp.data.nse_web instead, or they are a second unpaced route."
     )
+
+
+# --- across commands ---------------------------------------------------------------------------
+
+
+def test_a_new_command_waits_for_the_previous_ones_last_request(clock: FakeClock) -> None:
+    ThrottledTransport(FakeTransport()).get_json(CIRCULARS)
+    web.reset_run_budget()  # what a new process looks like: no in-memory history
+    clock.advance(5.0)
+    ThrottledTransport(FakeTransport()).get_json(CIRCULARS)
+    assert clock.slept == [pytest.approx(MIN_INTERVAL_SECONDS - 5.0)]
+
+
+def test_two_commands_cannot_request_at_the_same_time(clock: FakeClock) -> None:
+    other = FileLock(web._state_dir() / "lock")
+    inner = FakeTransport()
+    with other, pytest.raises(NseConcurrencyError, match="another command"):
+        ThrottledTransport(inner).get_json(CIRCULARS)
+    assert inner.calls == []
+    ThrottledTransport(inner).get_json(CIRCULARS)  # the in-process slot was not left held

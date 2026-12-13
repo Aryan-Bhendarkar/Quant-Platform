@@ -15,7 +15,7 @@ from pipelines import notify
 from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_daily
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
-from qp.data import nse_circulars, nse_web, smartapi, third_party
+from qp.data import nse_circulars, nse_files, nse_web, smartapi, third_party
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
@@ -144,6 +144,28 @@ def circulars_search(
         encoding="utf-8",
     )
     typer.echo(f"{len(candidates)} candidates -> {target} ({nse_web.requests_made()} requests)")
+
+
+@data_app.command("fetch")
+def fetch_files(
+    listing: Annotated[Path, typer.Argument(exists=True, help="One NSE URL or file per line.")],
+    into: Annotated[str, typer.Option(help="Folder under QP_DATA_DIR.")] = "inbox",
+) -> None:
+    """Fetch a short list of NSE files, one at a time (ADR 0017). Safe to run again."""
+    data_dir = _data_dir()
+    entries = [
+        s for line in listing.read_text(encoding="utf-8").splitlines() if (s := line.strip())
+    ]
+    try:
+        result = nse_files.fetch_all(nse_web.nse_transport(), entries, data_dir, data_dir / into)
+    except (nse_web.NseBlockedError, nse_web.NseMovedError, ValueError, OSError) as error:
+        typer.echo(f"STOPPED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"{len(result.saved)} held, {nse_web.requests_made()} requests")
+    for url in result.not_found:
+        typer.echo(f"not found: {url}", err=True)
+    if result.left:
+        typer.echo(f"{len(result.left)} left for the next run", err=True)
 
 
 @data_app.command("import")
