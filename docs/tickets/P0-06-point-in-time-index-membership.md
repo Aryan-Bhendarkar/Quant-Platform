@@ -43,3 +43,17 @@ The backtest universe itself comes from P0-15.
 - 20 random sessions: every Nifty 50 / 100 member has an `EQ` price row that day (0 missing).
 - Leakage tests (`-m leakage`): five new; each fails when `from_date` is ignored or exits are dropped.
 - Details and gaps: `docs/research/p0-06-membership-check-2026-12-12.md`.
+
+## Check against NSE Indices press releases (2026-12-13)
+
+Releases of 2017-08-28, 2020-08-20 and 2024-08-23, comparing `universe()` on the day before and the
+day of each change (418 checks).
+
+| Index | 2017-09-29 | 2020-09-25 | 2024-09-30 |
+| --- | --- | --- | --- |
+| Nifty 50, Next 50, 100 | match | match | match |
+| Nifty 500 | 2 mismatches (RELCAPITAL not a member before; MFSL already one) | all listed changes match; 5 other swaps the same day are not in this release | 1 mismatch (IDEA stays; PRSMJOHNSN leaves instead) |
+
+The Nifty 500 differences are unexplained. A later correcting release could account for them; none
+has been checked. The real-data box stays unticked because this compares changes, not full lists.
+The same releases list Nifty 200 changes, which is a source for the history P0-08 needs.

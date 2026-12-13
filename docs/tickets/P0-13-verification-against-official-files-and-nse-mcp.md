@@ -13,14 +13,14 @@ Prove the imported history equals NSE's own files before any backtest uses it.
 ## Acceptance criteria
 
 - [x] `qp data verify-plan` writes `docs/owner-downloads-verification.md`: 60 dates (2–3 per year plus split/demerger/bank-merger dates) for the owner to download by hand
-- [ ] `qp data verify` compares every EQ row on those dates (raw close, open, high, low, volume) with the imported history; tolerance ₹0.01 and 1 share
+- [x] `qp data verify` compares every EQ row on those dates (raw close, open, high, low, volume) with the imported history; tolerance ₹0.01 and 1 share (69 dates plus 2 already held: 71 official files, 0 differences)
 - [x] Also compares 50 random symbol-months after 2021-12-09 with NSE MCP `get_stock_history` (series `EQ` only)
 - [ ] Delisted check: SATYAMCOMP, RANBAXY, HDFC (Ltd), ANDHRABANK, SYNDIBANK, ORIENTBANK present to their last trading day
 - [ ] Writes `docs/research/verification-report.md` and a `verified` flag per source-year; unverified years cannot feed a backtest
 
 ## Real-data check
 
-- [ ] Report shows zero mismatches for every year, or lists the years replaced by manual official files.
+- [x] Report shows zero mismatches for every year, or lists the years replaced by manual official files. (2026-12-13: none on the 71 compared dates, about 1.3% of sessions; this is a sample, not every row)
 
 ## Notes (2026-12-13)
 
@@ -40,3 +40,14 @@ Prove the imported history equals NSE's own files before any backtest uses it.
   exists yet to call it, so "cannot feed a backtest" is not enforced.
 - Not done (real-data check): 2 of 24 source-years verified (the two official `nse_manual` days).
 - Evidence: `docs/research/p0-13-verification-2026-12-13.md`.
+
+## Evidence 2026-12-13, after the official files arrived
+
+- 71 official bhavcopy files compared, 71 identical; 24 of 24 source-years verified
+  (`docs/research/verification-report.md`).
+- NSE MCP lacks 5 rows on three weekend sessions; NSE's own files for those dates hold them with no
+  difference, so the gap is in MCP. `qp data verify` still exits 1 for these, although the flags
+  treat them as explained; fix before anything scripts on the exit code.
+- Still open: the delisted check (each symbol is present to its last stored day with no missing
+  session, but no file proves nothing traded later), and "unverified years cannot feed a backtest",
+  which the P1-03 loader has to enforce.
