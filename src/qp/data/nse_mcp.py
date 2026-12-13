@@ -90,6 +90,11 @@ class NseMcp:
         self._last_call: float | None = None
         self._next_id = 0
 
+    @property
+    def requests(self) -> int:
+        """Requests sent so far, retries included."""
+        return self._next_id
+
     def call(
         self,
         tool: str,

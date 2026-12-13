@@ -1,10 +1,11 @@
 """Command-line entry point (`qp`). More commands are added by ticket P1-10."""
 
+import json
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import polars as pl
 import typer
@@ -15,11 +16,11 @@ from pipelines import notify
 from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_daily
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
-from qp.data import smartapi, third_party
+from qp.data import smartapi, third_party, verify
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
-from qp.data.store import ConflictError, import_file
+from qp.data.store import ConflictError, import_file, scan_prices
 from qp.data.update import MissingDataError, update_day
 
 app = typer.Typer(help="Quant platform command-line tool.", no_args_is_help=True)
@@ -78,6 +79,94 @@ def history_import() -> None:
     if found := third_party.problems(report):
         for line in found:
             typer.echo(f"FAILED: {line}", err=True)
+        raise typer.Exit(1)
+
+
+@data_app.command("verify-plan")
+def verify_plan(
+    out: Annotated[Path, typer.Option(help="Where to write the owner's download list.")] = Path(
+        "docs/owner-downloads-verification.md"
+    ),
+    seed: Annotated[int, typer.Option(help="Random seed: same data and seed, same list.")] = (
+        verify.SEED
+    ),
+) -> None:
+    """List the official bhavcopy files the owner downloads by hand to verify the history."""
+    data_dir = _data_dir()
+    prices = scan_prices(data_dir)
+    plan = verify.build_plan(
+        prices,
+        verify.load_actions(data_dir),
+        seed=seed,
+        periods=verify.must_include_periods(),
+    )
+    now = datetime.now(UTC)
+    verify.write_plan(plan, out, seed=seed, today=now.date())
+    record = data_dir / "checks" / verify.VERIFICATION_DIR / "plan.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    body = {"seed": seed, "generated_at": now.isoformat(), "dates": [str(p.day) for p in plan]}
+    record.write_text(json.dumps(body, indent=1), encoding="utf-8")
+    typer.echo(f"{len(plan)} dates written to {out}")
+
+
+@data_app.command("verify")
+def verify_data(
+    report: Annotated[Path, typer.Option(help="Where to write the report.")] = Path(
+        "docs/research/verification-report.md"
+    ),
+    no_mcp: Annotated[bool, typer.Option("--no-mcp", help="Skip the NSE MCP comparison.")] = False,
+    months: Annotated[int, typer.Option(help="Symbol-months to compare with NSE MCP.")] = (
+        verify.MCP_MONTHS
+    ),
+    seed: Annotated[int, typer.Option(help="Seed for the MCP sample.")] = verify.SEED,
+) -> None:
+    """Compare stored rows with official bhavcopy files and NSE MCP; write the report and the
+    verified flag of every source-year. Exits 1 if any compared row differs."""
+    data_dir = _data_dir()
+    now = datetime.now(UTC)
+    prices = scan_prices(data_dir)
+    file_results = verify.verify_files(prices, verify.official_files(data_dir))
+    mcp_results: list[dict[str, Any]] = []
+    requests = 0
+    if not no_mcp:
+        latest = prices.select(pl.col("date").max()).collect().item()
+        previous = (latest.year, latest.month - 1) if latest.month > 1 else (latest.year - 1, 12)
+        sample = verify.sample_symbol_months(
+            prices, seed=seed, count=months, last_full_month=previous
+        )
+        mcp = NseMcp(data_dir / "cache" / "nse_mcp")
+        mcp_results = verify.verify_mcp(prices, mcp, sample)
+        requests = mcp.requests
+    flags = verify.verified_flags(prices, file_results, mcp_results)
+    planned: list[date] = []
+    plan_file = data_dir / "checks" / verify.VERIFICATION_DIR / "plan.json"
+    if plan_file.exists():
+        have = {r["date"] for r in file_results if r["date"] is not None}
+        planned = [
+            d
+            for d in (date.fromisoformat(t) for t in json.loads(plan_file.read_text())["dates"])
+            if d not in have
+        ]
+    verify.write_flags(data_dir, flags, now)
+    verify.write_report(
+        report,
+        now=now,
+        flags=flags,
+        file_results=file_results,
+        mcp_results=mcp_results,
+        delisted=verify.delisted_check(prices),
+        planned_missing=planned,
+        mcp_requests=requests,
+    )
+    differing = sum(1 for r in file_results if r["date"] is not None and not r["clean"])
+    differing += sum(1 for r in mcp_results if r["error"] is None and not r["clean"])
+    verified = sum(1 for f in flags.values() if f["verified"])
+    typer.echo(
+        f"{len(file_results)} official files, {len(mcp_results)} MCP symbol-months "
+        f"({requests} requests), {differing} differing; {verified} of {len(flags)} source-years "
+        f"verified; report: {report}"
+    )
+    if differing:
         raise typer.Exit(1)
 
 
