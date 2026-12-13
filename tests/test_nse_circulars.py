@@ -525,3 +525,17 @@ def test_a_link_on_another_host_is_still_a_refusal() -> None:
     """A null link is NSE's own data quality; a link somewhere else is a shape change."""
     with pytest.raises(CircularsError, match="not an NSE URL"):
         nc._row(entry("13", "20080115", link="https://files.example.net/CMTR13.pdf"))
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        "Transaction charges levied on Hang Seng BeES",
+        "Waiver of transaction charges for Gold ETF securities on account of Dhanteras",
+        "Levy of Transaction Charges for Exchange Traded Funds based on Money Market instruments",
+    ],
+)
+def test_an_etf_charge_is_kept(subject: str) -> None:
+    """CLAUDE.md rule 9 allows approved ETFs, so an ETF charge is one we may have to price."""
+    circular = nc._row(entry("1", "20110401", subject=subject))
+    assert cost_candidates([circular]) == [circular]

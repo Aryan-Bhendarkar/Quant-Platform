@@ -13,7 +13,7 @@ there (P0-16's acceptance criteria).
   up to 6,788 rows), but one read can omit a circular, so once is not enough.
 - Kept: subjects naming a charge, levy, duty or fee, from any desk. Dropped: subjects
   naming a segment we do not trade (F&O, futures, options, currency, commodity, EGR,
-  WDM/debt, SLB, mutual fund, SME, gold-ETF and festival waivers), and desks that only
+  WDM/debt, SLB, mutual fund, SME), and desks that only
   ever serve such a segment (wdtr, faop, cd, com, nmf).
 - **Not** filtered by an allowlist of departments: that would have dropped
   NSE/faac/6665, the most relevant circular in the archive. The department filter is a
@@ -38,8 +38,8 @@ Seen in a half-window but not in the whole one: ['NSE/CML/72481']. **So this lis
 | 2007 | 1689 | 7 |
 | 2008 | 1832 | 6 |
 | 2009 | 1974 | 8 |
-| 2010 | 2870 | 6 |
-| 2011 | 3032 | 1 |
+| 2010 | 2870 | 8 |
+| 2011 | 3032 | 4 |
 | 2012 | 2737 | 4 |
 | 2013 | 2987 | 4 |
 | 2014 | 3082 | 5 |
@@ -56,7 +56,7 @@ Seen in a half-window but not in the whole one: ['NSE/CML/72481']. **So this lis
 | 2025 | 6109 | 2 |
 | 2026 | 5822 | 3 |
 
-## Candidates (126)
+## Candidates (131)
 
 | Circular | Date | Dept | Subject | PDF |
 | --- | --- | --- | --- | --- |
@@ -98,10 +98,15 @@ Seen in a half-window but not in the whole one: ['NSE/CML/72481']. **So this lis
 | NSE/faac/13286 | 2009-10-20 | faac | SEBI Circular on Revision of transaction charges by the stock exchanges | [faac13286.htm](https://nsearchives.nseindia.in/content/circulars/faac13286.htm) |
 | NSE/cmtr/14017 | 2010-01-29 | cmtr | STT computation for Institutional trades | [cmtr14017.pdf](https://nsearchives.nseindia.in/content/circulars/cmtr14017.pdf) |
 | NSE/faac/14195 | 2010-02-26 | faac | Revision in the transaction charges levied on Exchange Traded Funds based on Money Market instruments and Gold | [faac14195.pdf](https://nsearchives.nseindia.in/content/circulars/faac14195.pdf) |
+| NSE/faac/14341 | 2010-03-17 | faac | Transaction Charges for Hang Seng Benchmark Exchange Traded Scheme (Hang Seng BeES) | [faac14341.pdf](https://nsearchives.nseindia.in/content/circulars/faac14341.pdf) |
 | NSE/F&AS/14891 | 2010-05-31 | faac | Waiver of Transaction charges in certain cases | [FAAC14891.pdf](https://nsearchives.nseindia.in/content/circulars/FAAC14891.pdf) |
 | NSE/memb/14913 | 2010-06-03 | memb | Revision in charges for Co-location services offered by the Exchange at its premises | [memb14913.pdf](https://nsearchives.nseindia.in/content/circulars/memb14913.pdf) |
+| NSE/F&AS/15128 | 2010-07-01 | faac | Transaction Charges for Hang Seng Benchmark Exchange Traded Scheme (Hang Seng BeES) | [FAAC15128.pdf](https://nsearchives.nseindia.in/content/circulars/FAAC15128.pdf) |
 | NSE/faac/15181 | 2010-07-09 | faac | Transaction Charges and Contribution to Investor Protection Fund payable in respect of retail trading in Central Government Securities in the Capital Market Segment. | [faac15181.pdf](https://nsearchives.nseindia.in/content/circulars/faac15181.pdf) |
 | NSE/memb/16208 | 2010-11-03 | memb | Payment of SEBI Turnover Fees | [memb16208.pdf](https://nsearchives.nseindia.in/content/circulars/memb16208.pdf) |
+| NSE/cmtr/17406 | 2011-04-01 | cmtr | Transaction charges levied on Hang Seng BeES | [cmtr17406.pdf](https://nsearchives.nseindia.in/content/circulars/cmtr17406.pdf) |
+| NSE/cmtr/17678 | 2011-05-03 | cmtr | Waiver of transaction charges for Gold ETF securities on account of Akshaya Tritiya on May 06, 2011 | [cmtr17678.pdf](https://nsearchives.nseindia.in/content/circulars/cmtr17678.pdf) |
+| NSE/CMTR/19207 | 2011-10-21 | cmtr | Waiver of transaction charges for Gold ETF securities on account of Dhanteras on October 24, 2011 | [CMTR19207.pdf](https://nsearchives.nseindia.in/content/circulars/CMTR19207.pdf) |
 | NSE/MEM/19518 | 2011-12-07 | mem | Regarding Payment of stamp duty | [MEM19518.pdf](https://nsearchives.nseindia.in/content/circulars/MEM19518.pdf) |
 | NSE/MEM/19877 | 2012-01-25 | mem | Online Application for Turnover Certificate and SMS Alerts for Outstanding SEBI Turnover Fees | [MEM19877.pdf](https://nsearchives.nseindia.in/content/circulars/MEM19877.pdf) |
 | NSE/FATAX/20990 | 2012-06-12 | fatax | Changes in relation to Securities Transaction Tax | [FATAX20990.pdf](https://nsearchives.nseindia.in/content/circulars/FATAX20990.pdf) |

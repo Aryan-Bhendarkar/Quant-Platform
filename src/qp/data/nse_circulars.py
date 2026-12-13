@@ -76,8 +76,7 @@ NON_CASH_SUBJECT: Final = re.compile(
     r"|\bwdm\b|wholesale\s+debt|debt\s+(?:segment|market)|corporate\s+bond|\bslb\b"
     r"|securities\s+lending|mutual\s+fund|\bmfss\b|\bsme\b|offer\s+for\s+sale"
     r"|negotiated\s+trade|tri[-\s]?party\s+repo|annual\s+subscription"
-    r"|hang\s+seng|\bbees\b|gold\s+etf|global\s+indices|india\s+vix|\bnvix\b"
-    r"|akshaya\s+tritiya|dhanteras|muhurat",
+    r"|global\s+indices|india\s+vix|\bnvix\b",
     re.IGNORECASE,
 )
 
@@ -356,7 +355,7 @@ def candidate_report(
         "  up to 6,788 rows), but one read can omit a circular, so once is not enough.",
         "- Kept: subjects naming a charge, levy, duty or fee, from any desk. Dropped: subjects",
         "  naming a segment we do not trade (F&O, futures, options, currency, commodity, EGR,",
-        "  WDM/debt, SLB, mutual fund, SME, gold-ETF and festival waivers), and desks that only",
+        "  WDM/debt, SLB, mutual fund, SME), and desks that only",
         "  ever serve such a segment (wdtr, faop, cd, com, nmf).",
         "- **Not** filtered by an allowlist of departments: that would have dropped",
         "  NSE/faac/6665, the most relevant circular in the archive. The department filter is a",

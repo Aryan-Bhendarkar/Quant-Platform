@@ -1,7 +1,7 @@
 # Searching NSE's circular archive for cost rates (2026-12-13)
 
 How the candidate list in `p0-16-circular-candidates-2026-12-13.md` was produced, what the index
-turned out to be like, and what it still cannot tell us. 82 NSE requests in all, paced at 4 a
+turned out to be like, and what it still cannot tell us. About 115 NSE requests in all, including calibration and re-runs, paced at 4 a
 minute under ADR 0017.
 
 ## The headline for P0-16
@@ -27,7 +27,7 @@ blocked one. **No rate has been read yet** — these are subject lines.
 
 - `qp data circulars search --from-year 2005`, one year per window, each year read twice and
   unioned, windows overlapping by 3 days.
-- 126 candidates out of **76,924 circulars** across 22 years.
+- 131 candidates out of **76,924 circulars** across 22 years.
 - Filter: keep any subject naming a charge, levy, duty or fee; drop subjects naming a segment we
   do not trade, and drop desks that only serve such segments. Both filters are **denylists**, so
   anything unrecognised is kept for a human to read.
@@ -106,7 +106,7 @@ not impossible. For a table that prices every backtest, that limitation belongs 
   so a "with effect from" can name a boundary that never happened.
 - **Segment and unit are unrecorded.** The charge is quoted per crore of turnover and differs by
   segment and historically by slab. A rate without its unit is a guess with a reference attached.
-- 46 of the original 172 were dropped as non-cash. That filter is a denylist and will need
+- 41 of the original 172 were dropped as non-cash. That filter is a denylist and will need
   revisiting if a dropped circular turns out to have covered the cash market too.
 
 ## Next, in order
