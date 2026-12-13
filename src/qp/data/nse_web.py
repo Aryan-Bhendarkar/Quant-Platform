@@ -36,7 +36,6 @@ import hashlib
 import json
 import os
 import re
-import tempfile
 import threading
 import time
 import urllib.error
@@ -158,8 +157,9 @@ _wall: Callable[[], float] = time.time
 
 
 def _state_dir() -> Path:
-    folder = Path(tempfile.gettempdir()) / "qp-nse-throttle"
-    folder.mkdir(parents=True, exist_ok=True)
+    # per user, not the shared temp folder, where another account could plant the files
+    folder = Path.home() / ".qp" / "nse-throttle"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     return folder
 
 
@@ -249,7 +249,9 @@ class _Turn:
                 _wait_for_other_processes(_state_dir() / "last_request")
             _last_request = _monotonic()
             _requests_made += 1
-            (_state_dir() / "last_request").write_text(repr(_wall()), encoding="ascii")
+            partial = _state_dir() / f"last_request.{os.getpid()}"
+            partial.write_text(repr(_wall()), encoding="ascii")
+            os.replace(partial, _state_dir() / "last_request")
         except BaseException:
             self._process_lock.release()
             _guard.release()

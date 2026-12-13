@@ -3,57 +3,37 @@
 Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "Status" and
 "Last session" sections at the end of every session (`/continue` does this).
 
-## Status (2026-12-12)
+## Status (2026-12-13)
 
-- PRs #1–#9 all merged (latest: #8, P0-12). Open and waiting on the owner: **#10** (P0-07, docs
-  only), **#11** (P0-06), **#12** (P0-10), and the ADR 0017 / tzdata PR from this session.
-- Done: P0-01, P0-02, P0-03, P0-04, P0-09, P0-12, P0-14. In review: P0-06, P0-07, P0-10.
-- **ADR 0017 (2026-12-12): low-rate automated access to NSE's websites is now allowed** — 4
-  requests a minute through `qp.data.nse_web.nse_transport()`. See "Rules for autonomous
-  sessions". This unblocks P0-16's evidence-gathering and most of `docs/owner-downloads.md`.
-- **The cost model prices nothing before 2023-07-01.** Ticket **P0-16** backfills the dated table
-  from circulars; **P1-03 is blocked on it** and must not be worked around. Since ADR 0017 a
-  session can find and download those circulars itself (NSE's `/api/circulars` is a dated JSON
-  index — `docs/research/nse-web-access-probe-2026-12-12.md`); only the `config/costs.yaml` edit
-  still needs owner mode.
-- `prices_daily` now holds 2005-01-03 to 2026-12-10 (8.74 M rows, 252 MB) with a `source`
-  column: `nse_manual` (official files), `nsedata4me` (2005-2009), `tejhq` (2010 on). Two
-  official days match exactly; TejHQ and NSEDATA4ME agree on every shared row
-  (`docs/research/p0-12-history-import-2026-12-11.md`). Not yet verified for research: P0-13.
-- Data verified against NSE: NIFTYBEES 2026-12-01 to 12-07 equal NSE's MCP server exactly;
-  NSE's corporate-action files explain SmartAPI's adjusted 2005 prices but miss some 2005 events
-  (`docs/research/p0-04-verification-2026-12-09.md`).
-- Daily run: `market_data` (stored day, else inbox bhavcopy, else SmartAPI with the anchor check)
-  and `nse_check` (previous session's closes vs NSE MCP). SmartAPI evening candles for
-  2026-12-09/10 equal the official rows exactly.
-- History decision: **ADR 0014** (verified third-party copies of NSE bhavcopy; survivor-only data
-  can never pass a gate). Cost and tax decision: **ADR 0015**. NSE MCP servers are configured for
-  Claude Code in `.mcp.json` (approve them on first use).
+- Phase 0 data work is combined on `integration/phase0` (one PR, replaces #10-#16).
+- **Price history is verified:** 71 official bhavcopy files match the stored rows exactly; all 24
+  source-years carry a `verified` flag (a sample of about 1.3% of sessions).
+- **Index membership:** Nifty 50, Next 50 and 100 match NSE Indices releases on three rebalances.
+  Nifty 500 has three unexplained differences and unlisted swaps (P0-06 ticket).
+- **Cost rates found:** exchange fee, IPFT and STT are sourced back to 2005
+  (`docs/proposals/2026-12-13-backfill-exchange-fee-ipft-stt.md`). Not applied yet, and stamp duty,
+  service tax, SEBI fee and brokerage still stop the model before 2020.
+- **Security master:** built; 17.67% of 2005-01-03 traded value is still `unknown` (mergers).
+- `prices_daily`: 2005-01-03 to 2026-12-10, 8.74 M rows.
+- NSE website access: ADR 0017, at most 4 requests a minute through `qp.data.nse_web`.
 
 ## Next tickets, in order
 
-1. **P0-16** backfill the cost table from NSE circulars. Now the highest-value ticket: it is the
-   only thing standing between us and P1-03's walk-forward, and ADR 0017 made its evidence
-   fetchable. Do the search, download and candidate list in any session; the `config/costs.yaml`
-   blocks need owner mode.
-2. **P0-10** inbox importer and `qp data todo` — in review (PR #12).
-3. **P0-11** security master (depends on P0-10).
-4. **P0-13** verification. The ~60 bhavcopy files stay owner downloads (ADR 0017 clause 7 plus
-   ADR 0014 keeping price history off NSE): generate the list, then stop and ask.
-5. **P0-15** liquidity universe and SURVIVOR_ONLY stamp; then P0-05, P0-08. P0-06 is in review
-   (PR #11) at reduced scope — **Nifty 200 is not in the marketcalls dataset**, which P0-08 needs.
-7. P1 tickets in index order; **P1-11** (risk-flag data) before P1-08.
-8. Check after the first evening runs: compare SmartAPI rows stored on the evening of their
-   session with NSE MCP (closes final at 18:00 IST? ADR 0013), and read `checks/nse_mcp/`.
+1. **P0-16**, apply the rate proposal in owner mode, then decide the four unsourced components.
+2. **P0-11**, close the `unknown` share with sourced merger rows, and give securities an id that
+   does not change when history is extended (needed before anything stores one).
+- **P0-17** automated news and Claude research (ADR 0018); start early, every missed day is lost.
+3. **P0-15** liquidity universe (dependencies are now met).
+4. **P0-05** corporate actions and adjusted prices.
+5. **P0-08** Nifty 200 Momentum 30. NSE Indices releases list Nifty 200 changes; that is the
+   missing membership source.
+6. P1 in index order; P1-11 before P1-08.
 
 ## Owner-only tasks (Claude cannot do these)
 
-- Manual downloads in `docs/owner-downloads.md` **section C only** (the ~60 verification bhavcopy
-  files). Sections A and B became fetchable by code under ADR 0017.
+- Owner-mode tickets: start with `$env:QP_OWNER_MODE=1; claude` and review every line.
 - The two emails in `docs/owner-downloads.md` section D.
-- Owner-mode tickets (`protected: owner-mode`): start Claude Code with
-  `$env:QP_OWNER_MODE=1; claude` and review every line.
-- Secrets in `.env`, git identity, pushing to GitHub, merging PRs.
+- Secrets in `.env`, git identity, merging PRs.
 
 ## Rules for autonomous sessions
 
@@ -75,39 +55,19 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Blocked (waiting for the owner)
 
-- Review and merge PRs **#10** (P0-07 docs), **#11** (P0-06), **#12** (P0-10), and the ADR 0017 /
-  tzdata PR from 2026-12-12. Known gaps are listed in each PR body; none is a blocker.
-- Decide **ADR 0016** (news and filings source: hand-dropped files via P0-10's inbox, licensed
-  vendor as fallback) — status `proposed` on PR #10.
-- Decide the **news holdout question** (`docs/proposals/2026-12-12-news-data-and-holdout.md`).
-  `holdout.start` is 2025-01-01 and collection starts now, so **every news row we will ever
-  collect is inside the holdout** and rule 5 forbids research from loading it. Option 3 (a fixed
-  cut date chosen now, before anyone looks at the data) is the most defensible. Needs owner mode:
-  `config/validation.yaml`.
-- **P0-16 now needs owner mode, not owner downloads.** The cost model raises `CostsError` for any
-  date before **2023-07-01** (earliest `exchange_fee` block), so all three `must_include_periods`
-  in `config/validation.yaml` and the §15 gate's 12-year minimum are unpriceable against ~22 years
-  of prices. **P1-03's walk-forward is blocked.** Since ADR 0017 a session can search NSE's
-  circular index and download the circulars itself, so the evidence half needs nobody; only the
-  `config/costs.yaml` blocks need `QP_OWNER_MODE=1`. Broker blogs are still not citable evidence
-  for a rate that prices real money, and no session may guess a historical rate to unblock itself.
-  First item: the 2023-07-01 boundary is itself unsourced — the rate is right for the era but no
-  circular is cited for the date, and sourced coverage really starts 2024-10-01.
-- P0-03 is merged and nothing blocks it. Still worth doing when convenient: a real Angel One
-  contract note would settle whether the ₹5 brokerage minimum really applies to sell legs (their
-  calculator floors the buy leg only; we encode the published policy, both legs) and whether DP is
-  ₹20 flat or ₹20 plus a separate CDSL component. Adding one as a sixth fixture row needs no code
-  change.
+- Merge the `integration/phase0` PR.
+- **Owner mode:** apply the P0-16 rate proposal. Then choose whether to use upper-bound
+  assumptions for stamp duty, service tax, SEBI fee and pre-2019 brokerage. Until then 2008 cannot
+  be priced and P1-03 cannot pass its gate.
+- Optional: a real Angel One contract note (sixth cost fixture).
 - Proposal `docs/proposals/2026-12-11-holdout-capped-price-loader.md` (protected zone).
-- Optional: protect `checks/nse_mcp/accepted.json` in the protect hook.
-- Optional: delete `A:\qp-data\inbox\third_party\` (first manual copy; the pinned copy is in
-  `raw/third_party/`) and `A:\qp-data\backup\prices_daily-before-P0-12` — P0-12 is merged, so both
-  are now just disk.
-- Decide: TejHQ updates daily from the official bhavcopy. Using it as the primary daily source
-  (SmartAPI as fallback) would end the SmartAPI rate-limit failures; needs an ADR.
-- Optional: India VIX before 2010-07-19, if NSE offers it.
+- Optional: India VIX before 2010-07-19; TejHQ as primary daily source (needs an ADR).
 
 ## Last session
+
+- 2026-12-13: combined P0-06, 07, 10, 11, 13, 16 and ADR 0017. Downloaded 69 verification files,
+  3 index releases and 56 circulars at 4 a minute with no refusals. Decisions: ADR 0016 accepted;
+  news is collected, not researched, so the price holdout stays clean.
 
 - 2026-12-12 (Claude Code): **ADR 0017 — NSE web access reopened, at 4 requests a minute.** The
   owner changed the standing rule: automated NSE downloads are allowed at a polite rate. Before

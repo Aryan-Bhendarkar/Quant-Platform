@@ -1,5 +1,6 @@
 """Command-line entry point (`qp`). More commands are added by ticket P1-10."""
 
+import json
 import logging
 import os
 from datetime import UTC, date, datetime, timedelta
@@ -15,11 +16,21 @@ from pipelines import notify
 from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_daily
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
-from qp.data import nse_circulars, nse_files, nse_web, smartapi, third_party
+from qp.data import inbox as inbox_import
+from qp.data import (
+    nse_circulars,
+    nse_files,
+    nse_web,
+    security_master,
+    smartapi,
+    third_party,
+    universe_membership,
+    verify,
+)
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
-from qp.data.store import ConflictError, import_file
+from qp.data.store import ConflictError, import_file, scan_prices
 from qp.data.update import MissingDataError, update_day
 
 app = typer.Typer(help="Quant platform command-line tool.", no_args_is_help=True)
@@ -33,6 +44,8 @@ circulars_app = typer.Typer(
     help="NSE circular archive (ADR 0017, 4 requests a minute).", no_args_is_help=True
 )
 data_app.add_typer(circulars_app, name="circulars")
+universe_app = typer.Typer(help="Point-in-time index membership (P0-06).", no_args_is_help=True)
+data_app.add_typer(universe_app, name="universe")
 
 
 def _data_dir() -> Path:
@@ -168,6 +181,126 @@ def fetch_files(
         typer.echo(f"{len(result.left)} left for the next run", err=True)
 
 
+@universe_app.command("download")
+def universe_download() -> None:
+    """Download the marketcalls index-membership data files from GitHub, pinned and hashed, into
+    raw/third_party/. Data only: the project's code is not run."""
+    transport = third_party.UrllibTransport()
+    try:
+        folder = universe_membership.download_membership(
+            _data_dir(), transport, now=datetime.now(UTC)
+        )
+    except (universe_membership.UniverseError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"{universe_membership.SOURCE}: {folder}")
+
+
+@universe_app.command("build")
+def universe_build() -> None:
+    """Build reference/universe_membership.parquet from the latest download, checked against the
+    dataset's own month-end lists. Refuses the whole build on any disagreement."""
+    try:
+        summary = universe_membership.build_membership(_data_dir(), now=datetime.now(UTC))
+    except (universe_membership.UniverseError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"revision {summary['revision']}")
+    for index, entry in summary["indices"].items():
+        typer.echo(
+            f"{index}: {entry['covered_from']} to {entry['covered_through']}, "
+            f"{entry['month_end_lists_checked']} month-end lists matched"
+        )
+
+
+@data_app.command("verify-plan")
+def verify_plan(
+    out: Annotated[Path, typer.Option(help="Where to write the owner's download list.")] = Path(
+        "docs/owner-downloads-verification.md"
+    ),
+    seed: Annotated[int, typer.Option(help="Random seed: same data and seed, same list.")] = (
+        verify.SEED
+    ),
+) -> None:
+    """List the official bhavcopy files the owner downloads by hand to verify the history."""
+    data_dir = _data_dir()
+    prices = scan_prices(data_dir)
+    plan = verify.build_plan(
+        prices,
+        verify.load_actions(data_dir),
+        seed=seed,
+        periods=verify.must_include_periods(),
+    )
+    now = datetime.now(UTC)
+    verify.write_plan(plan, out, seed=seed, today=now.date())
+    record = data_dir / "checks" / verify.VERIFICATION_DIR / "plan.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    body = {"seed": seed, "generated_at": now.isoformat(), "dates": [str(p.day) for p in plan]}
+    record.write_text(json.dumps(body, indent=1), encoding="utf-8")
+    typer.echo(f"{len(plan)} dates written to {out}")
+
+
+@data_app.command("verify")
+def verify_data(
+    report: Annotated[Path, typer.Option(help="Where to write the report.")] = Path(
+        "docs/research/verification-report.md"
+    ),
+    no_mcp: Annotated[bool, typer.Option("--no-mcp", help="Skip the NSE MCP comparison.")] = False,
+    months: Annotated[int, typer.Option(help="Symbol-months to compare with NSE MCP.")] = (
+        verify.MCP_MONTHS
+    ),
+    seed: Annotated[int, typer.Option(help="Seed for the MCP sample.")] = verify.SEED,
+) -> None:
+    """Compare stored rows with official bhavcopy files and NSE MCP; write the report and the
+    verified flag of every source-year. Exits 1 if any compared row differs."""
+    data_dir = _data_dir()
+    now = datetime.now(UTC)
+    prices = scan_prices(data_dir)
+    file_results = verify.verify_files(prices, verify.official_files(data_dir))
+    mcp_results: list[dict[str, Any]] = []
+    requests = 0
+    if not no_mcp:
+        latest = prices.select(pl.col("date").max()).collect().item()
+        previous = (latest.year, latest.month - 1) if latest.month > 1 else (latest.year - 1, 12)
+        sample = verify.sample_symbol_months(
+            prices, seed=seed, count=months, last_full_month=previous
+        )
+        mcp = NseMcp(data_dir / "cache" / "nse_mcp")
+        mcp_results = verify.verify_mcp(prices, mcp, sample)
+        requests = mcp.requests
+    flags = verify.verified_flags(prices, file_results, mcp_results)
+    planned: list[date] = []
+    plan_file = data_dir / "checks" / verify.VERIFICATION_DIR / "plan.json"
+    if plan_file.exists():
+        have = {r["date"] for r in file_results if r["date"] is not None}
+        planned = [
+            d
+            for d in (date.fromisoformat(t) for t in json.loads(plan_file.read_text())["dates"])
+            if d not in have
+        ]
+    verify.write_flags(data_dir, flags, now)
+    verify.write_report(
+        report,
+        now=now,
+        flags=flags,
+        file_results=file_results,
+        mcp_results=mcp_results,
+        delisted=verify.delisted_check(prices),
+        planned_missing=planned,
+        mcp_requests=requests,
+    )
+    differing = sum(1 for r in file_results if r["date"] is not None and not r["clean"])
+    differing += sum(1 for r in mcp_results if r["error"] is None and not r["clean"])
+    verified = sum(1 for f in flags.values() if f["verified"])
+    typer.echo(
+        f"{len(file_results)} official files, {len(mcp_results)} MCP symbol-months "
+        f"({requests} requests), {differing} differing; {verified} of {len(flags)} source-years "
+        f"verified; report: {report}"
+    )
+    if differing:
+        raise typer.Exit(1)
+
+
 @data_app.command("import")
 def import_data(
     path: Annotated[
@@ -210,6 +343,112 @@ def update_data(
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     typer.echo(f"{day:%Y-%m-%d}: {added} rows added" if added else f"{day:%Y-%m-%d}: unchanged")
+
+
+@data_app.command("inbox")
+def inbox_data(
+    settle: Annotated[
+        float, typer.Option(help="Leave files saved less than this many seconds ago.")
+    ] = 10.0,
+) -> None:
+    """File every reference file in QP_DATA_DIR/inbox/ under raw/, unchanged, and log its SHA-256.
+    Broken or unknown files move to inbox/rejected/ with a reason; nothing is deleted."""
+    data_dir = _data_dir()
+    try:
+        with FileLock(data_dir / "inbox.lock", timeout=0):
+            outcomes = inbox_import.process_inbox(
+                data_dir,
+                bhavcopy_lock=lambda: FileLock(data_dir / LOCK_NAME, timeout=0),
+                settle_seconds=settle,
+            )
+    except Timeout as error:
+        typer.echo("FAILED: another `qp data inbox` is running", err=True)
+        raise typer.Exit(1) from error
+    if not outcomes:
+        typer.echo(f"the inbox is empty ({data_dir / inbox_import.INBOX})")
+        return
+    for outcome in outcomes:
+        typer.echo(f"{outcome.status:<9} {outcome.name}: {outcome.detail}")
+    count = {s: sum(o.status == s for o in outcomes) for s in ("filed", "duplicate", "rejected")}
+    typer.echo(
+        f"{count['filed']} filed, {count['duplicate']} duplicate, {count['rejected']} rejected"
+    )
+    if count["rejected"]:
+        typer.echo(
+            f"see the .reason.txt files in {data_dir / inbox_import.INBOX / 'rejected'}", err=True
+        )
+        raise typer.Exit(1)
+
+
+@data_app.command("security-master")
+def security_master_data() -> None:
+    """Rebuild the security master (permanent ids across renames and delistings) from the filed
+    reference files and the price store, and print the first-day classification."""
+    data_dir = _data_dir()
+    try:
+        inputs = security_master.load_inputs(data_dir)
+        master = security_master.build(inputs)
+        report = security_master.first_day_report(master, inputs, data_dir)
+        folder = security_master.write_master(master, data_dir, inputs.listing_date)
+    except (security_master.SecurityMasterError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    report.write_csv(folder / "first_day_report.csv")
+    for key, value in sorted(master.stats.items()):
+        typer.echo(f"{key}: {value}")
+    first = str(inputs.runs["first_date"].min())
+    typer.echo(f"tickers on {first} missing from today's scrip master: {report.height}")
+    by_class = report.group_by("class").agg(pl.len().alias("n"), pl.col("share").sum())
+    for row in by_class.iter_rows(named=True):
+        typer.echo(
+            f"  {row['class']}: {row['n']} tickers, {row['share']:.2%} of that day's traded value"
+        )
+    typer.echo(f"wrote {folder}")
+
+
+def _plain(text: str) -> str:
+    """ASCII only: the Windows console (cp1252) cannot print the arrows the doc uses."""
+    return text.replace("\u2192", "->").replace("\u2013", "-").encode("ascii", "replace").decode()
+
+
+@data_app.command("todo")
+def todo_data(
+    file: Annotated[
+        Path | None, typer.Option("--file", help="The owner-downloads list (default: the repo's).")
+    ] = None,
+    show_all: Annotated[
+        bool, typer.Option("--all", help="Also list what is already up to date.")
+    ] = False,
+) -> None:
+    """Print the manual downloads still outstanding, with the exact NSE / niftyindices page."""
+    data_dir = _data_dir()
+    source = file or Path(__file__).resolve().parents[2] / "docs" / "owner-downloads.md"
+    try:
+        items = inbox_import.parse_todo(source.read_text(encoding="utf-8"))
+    except (OSError, inbox_import.InboxError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    verification = source.with_name("owner-downloads-verification.md").is_file()
+    rows = inbox_import.read_manifest(data_dir)
+    statuses = inbox_import.outstanding(items, rows, datetime.now(IST).date(), verification)
+    shown = [s for s in statuses if show_all or s.reason]
+    section = ""
+    for status in shown:
+        if status.item.section != section:
+            section = status.item.section
+            typer.echo(_plain(f"\n{section}"))
+        typer.echo(_plain(f"  [{'TODO' if status.reason else 'ok  '}] {status.item.label}"))
+        if status.reason:
+            typer.echo(_plain(f"         why:   {status.reason}"))
+        if status.reason or show_all:
+            typer.echo(_plain(f"         where: {status.item.where}"))
+    waiting = sum(bool(s.reason) for s in statuses)
+    typer.echo(f"\n{waiting} outstanding. Save the files into {data_dir / inbox_import.INBOX},")
+    typer.echo("then run: qp data inbox")
+    if manual := inbox_import.manual_items(items):
+        typer.echo("\nNot checkable by file (yours to track):")
+        for item in manual:
+            typer.echo(_plain(f"  - {item.label}"))
 
 
 @data_app.command("broker")

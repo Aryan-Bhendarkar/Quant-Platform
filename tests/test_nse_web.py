@@ -8,6 +8,7 @@ sleep, so there is no public way to do it and these tests reach past the public 
 import csv as csv_module
 import hashlib
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
@@ -509,6 +510,8 @@ MAY_NAME_A_HOST = RATE_LIMIT_OWNERS | {
     Path("src/qp/data/nse_files.py"),  # holds the archive URL; fetches only via nse_web
     Path("src/qp/data/nse_circulars.py"),  # holds the index URL; fetches only via nse_web
 }
+# A URL, or a string that starts with a host name. Prose such as "open nseindia.com" is not a route.
+NSE_ROUTE = re.compile(r"""(https?://|["'])[\w.-]*(nseindia|niftyindices)\.(com|in)\b""")
 HTTP_CLIENTS = ("urllib.request", "import httpx", "import requests", "aiohttp")
 
 
@@ -531,7 +534,7 @@ def test_no_unexpected_module_names_an_nse_host() -> None:
     offenders = [
         str(path)
         for path, text in _modules()
-        if path not in MAY_NAME_A_HOST and ("nseindia" in text or "niftyindices" in text)
+        if path not in MAY_NAME_A_HOST and NSE_ROUTE.search(text)
     ]
     assert offenders == [], (
         f"these modules name an NSE host directly: {offenders}. Every NSE website request goes "
@@ -574,3 +577,18 @@ def test_two_commands_cannot_request_at_the_same_time(clock: FakeClock) -> None:
         ThrottledTransport(inner).get_json(CIRCULARS)
     assert inner.calls == []
     ThrottledTransport(inner).get_json(CIRCULARS)  # the in-process slot was not left held
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['URL = "https://www.nseindia.com/api/x"', "host = 'nsearchives.nseindia.in'"],
+)
+def test_the_route_tripwire_catches_urls_and_host_strings(text: str) -> None:
+    assert NSE_ROUTE.search(text)
+
+
+@pytest.mark.parametrize(
+    "text", ["Open nseindia.com, then All Reports", 'NIFTYINDICES = "niftyindices_manual"']
+)
+def test_the_route_tripwire_ignores_prose(text: str) -> None:
+    assert not NSE_ROUTE.search(text)

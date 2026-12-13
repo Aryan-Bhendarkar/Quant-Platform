@@ -121,3 +121,13 @@ not impossible. For a table that prices every backtest, that limitation belongs 
 5. Owner mode writes the blocks into `config/costs.yaml`, marked machine-readably as unverified.
 
 Step 1 is the gate. Nothing after it should start until it is done.
+
+## Approval (2026-12-13, under the owner's delegation)
+
+The owner asked the supervising session to decide. 56 of the 131 candidates are approved for
+download: those whose subject sets or changes a transaction charge, STT, SEBI turnover fee,
+investor-protection contribution or stamp duty rate. Dropped: file formats, reports, statements,
+refunds of excess tax, co-location, penalties, waivers and clarifications. The other 75 stay in the
+candidate list and can be added if a rate cannot be explained without them.
+
+No block goes into the cost table until each PDF has been read and checked for supersession.
