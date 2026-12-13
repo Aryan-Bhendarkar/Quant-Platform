@@ -76,7 +76,23 @@ RAW_SUBDIR: Final = "nse"
 # A cached file name is often NSE's own `circFilename`: remote, untrusted, and used as a
 # path. Allowlist its shape rather than hunting for separators (a check for "/" alone
 # misses "..\\x.pdf" and "C:x.pdf" on Windows, where the cache lives).
-SAFE_FILE_NAME: Final = re.compile(r"(?!\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Must also END in an alphanumeric, underscore or dash: Windows silently strips a trailing
+# dot or space, so "manifest_nse.csv." would resolve to the manifest and slip past the
+# reserved-name check below.
+SAFE_FILE_NAME: Final = re.compile(
+    r"(?!\.{1,2}$)[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?"
+)
+# Windows resolves these to devices whatever the extension, so "NUL.pdf" is not a file.
+WINDOWS_DEVICES: Final = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{n}" for n in range(1, 10)),
+        *(f"lpt{n}" for n in range(1, 10)),
+    }
+)
 MANIFEST_NAME: Final = "manifest_nse.csv"
 MANIFEST_COLUMNS: Final = ["path", "url", "bytes", "sha256", "retrieved_at"]
 
@@ -351,6 +367,8 @@ def _cache_target(folder: Path, name: str, url: str) -> Path:
     # A remote name must not be able to take over a file the cache keeps for itself: the audit
     # manifest, or an in-flight ".part". Windows compares names case-insensitively, so so do we.
     lowered = name.lower()
+    if lowered.split(".", 1)[0] in WINDOWS_DEVICES:
+        raise ValueError(f"refusing {name!r} for {url!r}: Windows resolves that to a device")
     if lowered == MANIFEST_NAME.lower() or lowered.endswith(".part"):
         raise ValueError(
             f"refusing {name!r} for {url!r}: the cache keeps that name for its own use"

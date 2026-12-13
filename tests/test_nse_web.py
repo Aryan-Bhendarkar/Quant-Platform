@@ -464,6 +464,11 @@ def test_a_url_with_no_file_name_needs_one_given(clock: FakeClock, tmp_path: Pat
         "manifest_nse.csv",  # would overwrite the cache's own audit log
         "MANIFEST_NSE.CSV",  # Windows compares names case-insensitively
         "CMTR71775.pdf.part",  # would collide with an in-flight download
+        "manifest_nse.csv.",  # Windows strips the trailing dot, so this IS the manifest
+        "CMTR71775.pdf ",  # and a trailing space
+        "NUL.pdf",  # Windows resolves this to a device, not a file
+        "con",
+        "COM1.pdf",
     ],
 )
 def test_a_given_name_cannot_escape_the_cache_folder(
