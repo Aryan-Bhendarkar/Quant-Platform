@@ -35,8 +35,8 @@ def scan_prices(data_dir: Path) -> pl.LazyFrame:
     """Every stored year, lazily: filter by date before collecting (history is millions of rows).
 
     For ingestion and data checks only. The store holds sessions on and after the locked
-    holdout's start; research must load prices through a holdout-capped loader (see
-    docs/proposals/2026-12-11-holdout-capped-price-loader.md), never through this function."""
+    holdout's start; research loads prices through `qp.validation.holdout.research_prices`,
+    never through this function."""
     files = sorted((data_dir / "prices_daily").glob("year=*/prices.parquet"))
     if not files:
         return pl.LazyFrame(schema=SCHEMA)
