@@ -716,3 +716,44 @@ def test_real_files_link_the_pinned_renames() -> None:
         live.select(pl.col("security_id").n_unique()).item()
         == master.securities.height - master.stats["delisted_without_prices"]
     )
+
+
+def test_post_cutoff_rename_into_a_priced_ticker_is_not_linked() -> None:
+    master = sm.build(
+        inputs(
+            [
+                ("OLDZ", date(2005, 1, 3), date(2024, 12, 31)),
+                ("NEWZ", date(2010, 1, 4), date(2024, 12, 31)),
+            ],
+            renames=[("OLDZ", "NEWZ", date(2025, 6, 2), "nse_symbolchange")],
+        )
+    )
+    assert master.component["OLDZ"] != master.component["NEWZ"]
+
+
+def test_a_stale_delisting_on_an_early_member_does_not_end_the_chain() -> None:
+    master = sm.build(
+        inputs(
+            [
+                ("AOLD", date(2005, 1, 3), date(2010, 1, 1)),
+                ("ANEW", date(2010, 1, 4), date(2024, 12, 31)),
+            ],
+            renames=[("AOLD", "ANEW", date(2010, 1, 4), "nse_symbolchange")],
+            delisted=[("AOLD", None, date(2010, 2, 1), "Compulsory Delisting")],
+        )
+    )
+    assert master.component["AOLD"] == master.component["ANEW"]
+    assert security(master, "ANEW")["status"] != "delisted"
+
+
+def test_report_counts_a_relisted_ticker_as_missing_not_current() -> None:
+    master = sm.build(
+        inputs(
+            [("ARI", date(2005, 1, 3), date(2012, 1, 1))],
+            listings=[("ARI", "Ari Ltd", date(2026, 4, 20), None)],
+        )
+    )
+    assert "ARI" not in master.current_symbols
+    day = pl.DataFrame({"symbol": ["ARI"], "turnover": [100.0]})
+    report = sm.classify_first_day(master, day, set(master.current_symbols))
+    assert report["class"].to_list() == ["unknown"]

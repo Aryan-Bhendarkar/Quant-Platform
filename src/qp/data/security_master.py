@@ -525,6 +525,7 @@ class Master:
     unresolved: pl.DataFrame
     stats: dict[str, int]
     component: dict[str, str]  # symbol -> security_id (the whole chain, any date)
+    current_symbols: frozenset[str] = frozenset()  # tickers marked listed today by the build
 
 
 def security_id_for(symbol: str, first: date) -> str:
@@ -580,6 +581,9 @@ def build(inp: Inputs) -> Master:
         assert node.last is not None
         node.open_end = node.last >= data_end - CURRENT_WINDOW
 
+    gapped = {
+        str(sym) for sym in inp.gaps.filter(pl.col("gap_days") > GAP_DAYS)["symbol"].to_list()
+    }
     for row in inp.gaps.filter(pl.col("gap_days") > GAP_DAYS).iter_rows(named=True):
         if (
             row["symbol"] in nodes
@@ -683,6 +687,9 @@ def build(inp: Inputs) -> Master:
             continue
         ordered = sorted(symbols, key=lambda s: (nodes[s].first, s))
         for a, b in itertools.pairwise(ordered):
+            if a in gapped or b in gapped:  # a reused ticker could bridge two companies
+                flag("isin_link_skipped_long_gap", f"{a}/{b}", f"ISIN {isin}")
+                continue
             if nodes[a].overlaps(nodes[b]) > SAME_ISIN_OVERLAP:
                 flag(
                     "same_isin_trading_together",
@@ -789,6 +796,7 @@ def build(inp: Inputs) -> Master:
         unresolved=pl.DataFrame(unresolved, schema=UNRESOLVED),
         stats=dict(stats),
         component=component,
+        current_symbols=frozenset(s for s, n in nodes.items() if n.current),
     )
 
 
@@ -826,6 +834,8 @@ def _check_edge(
     if old_node.last is None:
         return False, "old ticker has no price rows"
     if when >= cutoff:
+        if new_node is not None and new_node.last is not None:
+            return False, "after the cutoff: new ticker already has price rows, cannot be checked"
         # after the holdout start: the prices are not read, so only the old ticker can be checked
         if old_node.last >= cutoff - CURRENT_WINDOW or old_node.current:
             return True, "after the cutoff: old ticker was still trading, new ticker not checked"
@@ -918,8 +928,8 @@ def _security(
     if terminal.current:
         status = "active"
         evidence.append("scrip_master")
-    elif any(m in delisting for m in members):
-        row = max((delisting[m] for m in members if m in delisting), key=lambda r: r["delisted_on"])
+    elif terminal.symbol in delisting:
+        row = delisting[terminal.symbol]  # only the chain's last ticker can end the company
         status, delisted_on = "delisted", row["delisted_on"]
         status_from = row["delisted_on"]
         evidence.append(f"delisted_list:{row['kind']}")
@@ -1187,7 +1197,7 @@ def load_inputs(data_dir: Path, cutoff: date | None = None) -> Inputs:
     holdout) into one `Inputs`."""
     from qp.data.store import scan_prices  # noqa: PLC0415
 
-    cutoff = cutoff or holdout_start()
+    cutoff = min(cutoff or holdout_start(), holdout_start())  # never past the holdout
     reference = data_dir / "raw" / "reference"
     equity_l, listing_date = _latest(reference / "EQUITY_L", "EQUITY_L.csv")
     etf, _ = _latest(reference / "eq_etfseclist", "eq_etfseclist.csv")
@@ -1251,4 +1261,4 @@ def first_day_report(master: Master, inp: Inputs, data_dir: Path) -> pl.DataFram
 
     first_day = inp.runs["first_date"].min()
     day = scan_prices(data_dir).filter(pl.col("date") == first_day).collect()
-    return classify_first_day(master, day, set(inp.listings["symbol"]))
+    return classify_first_day(master, day, set(master.current_symbols))

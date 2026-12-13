@@ -148,3 +148,16 @@ turned at least one test red, and the file was restored (35 tests green).
 Removing only `resolve`'s `valid_from` test, or only the name-selection `valid_from` test, changes
 nothing: each is guarded twice (by the `as_of` filter as well). That is deliberate redundancy,
 not an untested filter; the pairs above show both layers are covered.
+
+## Quant review (fixed, numbers above unchanged after the fixes)
+
+Fixed: a post-cutoff rename into an already-priced ticker is no longer linked; an ISIN link is
+skipped through a ticker with a gap over 365 days (3 skipped); a delisting row applies only to the
+chain's last ticker; the report treats a relisted ticker as missing, not current; `cutoff` can no
+longer exceed the holdout start.
+
+Open, not fixed: `security_id` hashes the first ticker and its first price day, so extending
+prices backwards would change the ids of the 2005 cohort (needs an id registry); today's scrip-master
+name and latest ISIN are shown for days before any recorded change; `ended_unexplained` becomes
+visible the day after the last print although a halted stock can resume; the 45-day rename window
+is wide where no ISIN backs the row; null turnover counts as 0 in the report.
