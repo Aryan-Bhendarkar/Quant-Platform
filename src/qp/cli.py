@@ -2,9 +2,9 @@
 
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import polars as pl
 import typer
@@ -16,7 +16,14 @@ from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_dai
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
 from qp.data import inbox as inbox_import
-from qp.data import security_master, smartapi, third_party
+from qp.data import (
+    nse_circulars,
+    nse_files,
+    nse_web,
+    security_master,
+    smartapi,
+    third_party,
+)
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
@@ -30,6 +37,10 @@ data_app = typer.Typer(help="Market data.", no_args_is_help=True)
 app.add_typer(data_app, name="data")
 history_app = typer.Typer(help="Third-party bhavcopy history (ADR 0014).", no_args_is_help=True)
 data_app.add_typer(history_app, name="history")
+circulars_app = typer.Typer(
+    help="NSE circular archive (ADR 0017, 4 requests a minute).", no_args_is_help=True
+)
+data_app.add_typer(circulars_app, name="circulars")
 
 
 def _data_dir() -> Path:
@@ -80,6 +91,89 @@ def history_import() -> None:
         for line in found:
             typer.echo(f"FAILED: {line}", err=True)
         raise typer.Exit(1)
+
+
+@circulars_app.command("search")
+def circulars_search(
+    from_year: Annotated[int, typer.Option(help="First year to search.")] = 2005,
+    to_year: Annotated[int, typer.Option(help="Last year to search.")] = 0,
+    out: Annotated[Path | None, typer.Option(help="Where to write the candidate list.")] = None,
+    audit: Annotated[bool, typer.Option(help="Spend 3 requests checking a window.")] = True,
+) -> None:
+    """Find cost-rate circulars (P0-16) and write the candidate list for the owner to approve.
+
+    One request per year, paced at 4 a minute. Stops cleanly when the run's budget is spent
+    (ADR 0017 allows 60): re-run with a later `--from-year` to continue.
+    """
+    today = datetime.now(IST).date()
+    last = to_year or today.year
+    transport = nse_web.nse_transport()
+    report: dict[str, Any] | None = None
+    candidates: list[nse_circulars.Circular] = []
+    per_year: dict[int, tuple[int, int]] = {}
+    try:
+        if audit:
+            report = nse_circulars.audit_window(transport, date(last, 1, 1), today)
+            if report["truncated"]:
+                # a large gap means the response was cut, and nothing it returned can be trusted
+                typer.echo(f"FAILED: the window looks truncated: {report}", err=True)
+                raise typer.Exit(1)
+            if report["discrepancy"]:
+                typer.echo(
+                    f"note: {report['discrepancy']} circular(s) differ between a whole window "
+                    "and its halves, so one read can omit one: "
+                    f"{report['missing_from_whole'] + report['only_in_whole']}. Reading each year "
+                    f"{nse_circulars.DEFAULT_PASSES}x and unioning, and the candidate list cannot "
+                    "be certified complete from this endpoint alone."
+                )
+        for year in range(from_year, last + 1):
+            if nse_web.requests_left() < nse_circulars.DEFAULT_PASSES + 1:
+                typer.echo(f"stopped before {year}: this run's NSE budget is spent", err=True)
+                break
+            rows = nse_circulars.search(
+                transport, date(year, 1, 1), min(date(year, 12, 31), today), window_days=366
+            )
+            hits = nse_circulars.cost_candidates(rows)
+            per_year[year] = (len(rows), len(hits))
+            candidates.extend(hits)
+            typer.echo(f"{year}: {len(rows)} circulars, {len(hits)} candidates")
+    except (
+        nse_circulars.CircularsError,
+        nse_web.NseBlockedError,
+        nse_web.NseMovedError,
+        nse_web.NseBudgetError,
+    ) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    target = out or Path("docs/research") / f"p0-16-circular-candidates-{today.isoformat()}.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        nse_circulars.candidate_report(candidates, per_year=per_year, audit=report, today=today),
+        encoding="utf-8",
+    )
+    typer.echo(f"{len(candidates)} candidates -> {target} ({nse_web.requests_made()} requests)")
+
+
+@data_app.command("fetch")
+def fetch_files(
+    listing: Annotated[Path, typer.Argument(exists=True, help="One NSE URL or file per line.")],
+    into: Annotated[str, typer.Option(help="Folder under QP_DATA_DIR.")] = "inbox",
+) -> None:
+    """Fetch a short list of NSE files, one at a time (ADR 0017). Safe to run again."""
+    data_dir = _data_dir()
+    entries = [
+        s for line in listing.read_text(encoding="utf-8").splitlines() if (s := line.strip())
+    ]
+    try:
+        result = nse_files.fetch_all(nse_web.nse_transport(), entries, data_dir, data_dir / into)
+    except (nse_web.NseBlockedError, nse_web.NseMovedError, ValueError, OSError) as error:
+        typer.echo(f"STOPPED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"{len(result.saved)} held, {nse_web.requests_made()} requests")
+    for url in result.not_found:
+        typer.echo(f"not found: {url}", err=True)
+    if result.left:
+        typer.echo(f"{len(result.left)} left for the next run", err=True)
 
 
 @data_app.command("import")

@@ -35,6 +35,8 @@ import csv
 import hashlib
 import json
 import os
+import re
+import tempfile
 import threading
 import time
 import urllib.error
@@ -45,6 +47,8 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, ClassVar, Final
 from urllib.parse import urlsplit
+
+from filelock import FileLock, Timeout
 
 from qp.data.third_party import Transport, UrllibTransport
 
@@ -72,6 +76,26 @@ MIN_BODY_BYTES: Final = 2048
 MAGIC_BYTES: Final = {".pdf": b"%PDF", ".zip": b"PK\x03\x04", ".xlsx": b"PK\x03\x04"}
 
 RAW_SUBDIR: Final = "nse"
+# A cached file name is often NSE's own `circFilename`: remote, untrusted, and used as a
+# path. Allowlist its shape rather than hunting for separators (a check for "/" alone
+# misses "..\\x.pdf" and "C:x.pdf" on Windows, where the cache lives).
+# Must also END in an alphanumeric, underscore or dash: Windows silently strips a trailing
+# dot or space, so "manifest_nse.csv." would resolve to the manifest and slip past the
+# reserved-name check below.
+SAFE_FILE_NAME: Final = re.compile(
+    r"(?!\.{1,2}$)[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?"
+)
+# Windows resolves these to devices whatever the extension, so "NUL.pdf" is not a file.
+WINDOWS_DEVICES: Final = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{n}" for n in range(1, 10)),
+        *(f"lpt{n}" for n in range(1, 10)),
+    }
+)
 MANIFEST_NAME: Final = "manifest_nse.csv"
 MANIFEST_COLUMNS: Final = ["path", "url", "bytes", "sha256", "retrieved_at"]
 
@@ -101,6 +125,16 @@ class NseBudgetError(Exception):
     """This run has already made `MAX_REQUESTS_PER_RUN` NSE requests; nothing further was sent."""
 
 
+class NseMovedError(Exception):
+    """NSE redirected us to another NSE host: the resource moved, we are not blocked.
+
+    Still not followed — following a redirect leaves the host check behind — but the response is
+    different from a block: update the URL constant to the new location and run again, rather than
+    stopping and telling the owner. NSE began moving `www.nseindia.com` to `www.nseindia.in` with
+    HTTP 301 during December 2026, which is how this case was found.
+    """
+
+
 class NseConcurrencyError(Exception):
     """Two NSE requests overlapped. ADR 0017 clause 2 allows exactly one at a time."""
 
@@ -116,6 +150,27 @@ _budget = MAX_REQUESTS_PER_RUN
 # Test seam. Private: a public `sleep=` argument would be a one-line way to disable the limiter.
 _monotonic: Callable[[], float] = time.monotonic
 _sleep: Callable[[float], None] = time.sleep
+
+
+# The last request's wall-clock time is also kept on disk, with a lock, so that back-to-back or
+# overlapping commands share one pace and one slot (the in-process state above cannot see them).
+_wall: Callable[[], float] = time.time
+
+
+def _state_dir() -> Path:
+    folder = Path(tempfile.gettempdir()) / "qp-nse-throttle"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _wait_for_other_processes(stamp: Path) -> None:
+    try:
+        last = float(stamp.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return
+    last = min(last, _wall())  # a clock set backwards must not stall us for hours
+    while (waited := _wall() - last) < MIN_INTERVAL_SECONDS:
+        _sleep(MIN_INTERVAL_SECONDS - waited)
 
 
 def requests_made() -> int:
@@ -171,6 +226,14 @@ class _Turn:
                 f"another NSE request is already in flight; {self.url} was not sent. ADR 0017 "
                 "clause 2 allows one at a time: do the requests in sequence, not in threads."
             )
+        self._process_lock = FileLock(_state_dir() / "lock", timeout=0)
+        try:
+            self._process_lock.acquire()
+        except Timeout as error:
+            _guard.release()
+            raise NseConcurrencyError(
+                f"another command is making an NSE request; {self.url} was not sent"
+            ) from error
         try:
             if _requests_made >= _budget:
                 raise NseBudgetError(
@@ -182,14 +245,19 @@ class _Turn:
                 if waited >= MIN_INTERVAL_SECONDS:
                     break
                 _sleep(MIN_INTERVAL_SECONDS - waited)
+            if _last_request is None:  # first request of this process
+                _wait_for_other_processes(_state_dir() / "last_request")
             _last_request = _monotonic()
             _requests_made += 1
+            (_state_dir() / "last_request").write_text(repr(_wall()), encoding="ascii")
         except BaseException:
+            self._process_lock.release()
             _guard.release()
             raise
         return self
 
     def __exit__(self, *_: object) -> None:
+        self._process_lock.release()
         _guard.release()
 
 
@@ -258,9 +326,15 @@ class ThrottledTransport:
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
-    """A redirect from NSE is a stop. Following one leaves the host check behind: an NSE URL can
-    redirect to a captcha host (so a block would arrive as a 200 from somewhere else), and
-    urllib would follow an https -> http downgrade."""
+    """A redirect is never followed. Following one leaves the host check behind: an NSE URL can
+    redirect to a captcha host (so a block would arrive as a 200 from somewhere else), and urllib
+    would follow an https -> http downgrade.
+
+    Not following it still leaves two very different situations to tell apart. A redirect to
+    another NSE host over HTTPS means the resource moved and the fix is to update a URL constant
+    (`NseMovedError`). Anything else — a different site, or a downgrade to http — is treated as a
+    block (`NseBlockedError`), because that is what an interstitial or a CDN challenge looks like.
+    """
 
     def redirect_request(  # noqa: PLR0917 (urllib's signature)
         self,
@@ -271,6 +345,12 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> None:
+        if newurl.startswith("https://") and is_nse(newurl):
+            raise NseMovedError(
+                f"NSE answered {req.full_url} with HTTP {code} to {newurl}. The resource moved to "
+                "another NSE host; we are not blocked. We do not follow redirects (that would "
+                "leave the host check behind), so point the caller at the new URL and run again."
+            )
         raise _blocked(req.full_url, f"HTTP {code} redirect to {newurl}, which we do not follow")
 
 
@@ -278,7 +358,9 @@ class _NseUrllibTransport(UrllibTransport):
     """`UrllibTransport` with ADR 0017's honest identity, no redirects, and NSE hosts only."""
 
     headers: ClassVar[dict[str, str]] = {"User-Agent": USER_AGENT}
-    opener: ClassVar[urllib.request.OpenerDirector] = urllib.request.build_opener(_NoRedirects())
+    opener: ClassVar[urllib.request.OpenerDirector | None] = urllib.request.build_opener(
+        _NoRedirects()
+    )
 
     def _request(self, url: str) -> urllib.request.Request:
         if not is_nse(url):
@@ -302,6 +384,36 @@ def nse_transport() -> ThrottledTransport:
 
 
 # --- caching (ADR 0017 clause 4) ---------------------------------------------------------------
+
+
+def _cache_target(folder: Path, name: str, url: str) -> Path:
+    """Where `name` is allowed to land inside the cache.
+
+    `name` is usually NSE's own `circFilename`, i.e. a value from a remote JSON document, so it is
+    untrusted input on a path. `..\\..\\x.pdf`, `C:x.pdf` and a bare `\\` all slip past a check for
+    `/` on Windows, which is where the cache lives. An allowlisted shape is the only thing worth
+    trusting here, with a containment check behind it.
+    """
+    if not name:
+        raise ValueError(f"cannot work out a file name from {url!r}; pass name=")
+    if not SAFE_FILE_NAME.fullmatch(name):
+        raise ValueError(
+            f"refusing {name!r} as a file name for {url!r}: a cached name may only hold letters, "
+            "digits, dot, dash and underscore, and may not be '.' or '..'"
+        )
+    # A remote name must not be able to take over a file the cache keeps for itself: the audit
+    # manifest, or an in-flight ".part". Windows compares names case-insensitively, so so do we.
+    lowered = name.lower()
+    if lowered.split(".", 1)[0] in WINDOWS_DEVICES:
+        raise ValueError(f"refusing {name!r} for {url!r}: Windows resolves that to a device")
+    if lowered == MANIFEST_NAME.lower() or lowered.endswith(".part"):
+        raise ValueError(
+            f"refusing {name!r} for {url!r}: the cache keeps that name for its own use"
+        )
+    target = folder / name
+    if target.parent.resolve() != folder.resolve():  # belt and braces behind the pattern
+        raise ValueError(f"refusing {name!r}: it would land outside {folder}")
+    return target
 
 
 def manifest_path(data_dir: Path) -> Path:
@@ -346,10 +458,8 @@ def fetch(
     we already hold it (ADR 0017 clause 4). Every download appends a manifest row, so a run is
     auditable afterwards: which file, from which URL, which hash, when."""
     name = name or Path(urlsplit(url).path).name
-    if not name or "/" in name or name in {".", ".."}:
-        raise ValueError(f"cannot work out a file name from {url!r}; pass name=")
     folder = raw_dir(data_dir)
-    target = folder / name
+    target = _cache_target(folder, name, url)
     if target.is_file():
         return target
     folder.mkdir(parents=True, exist_ok=True)

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from filelock import FileLock
 
 from qp.data import nse_web as web
 from qp.data.nse_web import (
@@ -58,7 +59,11 @@ class FakeClock:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_run() -> Iterator[None]:
+def _fresh_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[None]:
+    state = tmp_path_factory.mktemp("throttle")
+    monkeypatch.setattr(web, "_state_dir", lambda: state)
     web.reset_run_budget()
     yield
     web.reset_run_budget()
@@ -69,6 +74,7 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
     fake = FakeClock()
     monkeypatch.setattr(web, "_monotonic", fake)
     monkeypatch.setattr(web, "_sleep", fake.sleep)
+    monkeypatch.setattr(web, "_wall", fake)
     return fake
 
 
@@ -450,37 +456,121 @@ def test_a_url_with_no_file_name_needs_one_given(clock: FakeClock, tmp_path: Pat
         fetch(ThrottledTransport(FakeTransport()), "https://www.nseindia.com/", tmp_path)
 
 
-def test_a_given_name_cannot_escape_the_cache_folder(clock: FakeClock, tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="pass name="):
-        fetch(ThrottledTransport(FakeTransport()), ARCHIVE, tmp_path, name="../../escape.pdf")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../../escape.pdf",
+        "..\\..\\escape.pdf",  # a check for "/" alone misses this, and the cache is on Windows
+        "..",
+        ".",
+        "sub/dir.pdf",
+        "C:escape.pdf",
+        ".hidden",
+        "x" * 200,
+        "manifest_nse.csv",  # would overwrite the cache's own audit log
+        "MANIFEST_NSE.CSV",  # Windows compares names case-insensitively
+        "CMTR71775.pdf.part",  # would collide with an in-flight download
+        "manifest_nse.csv.",  # Windows strips the trailing dot, so this IS the manifest
+        "CMTR71775.pdf ",  # and a trailing space
+        "NUL.pdf",  # Windows resolves this to a device, not a file
+        "con",
+        "COM1.pdf",
+    ],
+)
+def test_a_given_name_cannot_escape_the_cache_folder(
+    clock: FakeClock, tmp_path: Path, name: str
+) -> None:
+    """`name` is usually NSE's own `circFilename`: a value out of a remote JSON document, used as
+    a path. It gets an allowlisted shape, not a search for separators."""
+    inner = FakeTransport()
+    with pytest.raises(ValueError, match=r"refusing|file name"):
+        fetch(ThrottledTransport(inner), ARCHIVE, tmp_path, name=name)
+    assert inner.calls == [], "nothing should have been requested"
+    assert not (tmp_path / "raw").exists() or list(raw_dir(tmp_path).iterdir()) == []
+
+
+def test_an_ordinary_circular_name_is_accepted(clock: FakeClock, tmp_path: Path) -> None:
+    filed = fetch(
+        ThrottledTransport(FakeTransport()), ARCHIVE, tmp_path, name="CMTR71775.pdf", now=NOW
+    )
+    assert filed == raw_dir(tmp_path) / "CMTR71775.pdf"
+    assert filed.parent.resolve() == raw_dir(tmp_path).resolve()
 
 
 # --- clause 3: this module is the only route ---------------------------------------------------
 
-ALLOWED = {
-    Path("src/qp/data/nse_web.py"),  # the throttle itself
+# Modules allowed to name an NSE host. Everything here except the two owners of a rate limit
+# must still hold no HTTP client of its own: it names a URL, and `nse_web` does the fetching.
+RATE_LIMIT_OWNERS = {
+    Path("src/qp/data/nse_web.py"),  # the website throttle itself
     Path("src/qp/data/nse_mcp.py"),  # the MCP server, its own <= 1 call/second limit
 }
+MAY_NAME_A_HOST = RATE_LIMIT_OWNERS | {
+    Path("src/qp/data/nse_files.py"),  # holds the archive URL; fetches only via nse_web
+    Path("src/qp/data/nse_circulars.py"),  # holds the index URL; fetches only via nse_web
+}
+HTTP_CLIENTS = ("urllib.request", "import httpx", "import requests", "aiohttp")
 
 
-@pytest.mark.leakage
-def test_no_other_module_names_an_nse_host() -> None:
-    """ADR 0017 clause 3. A lint, not a guarantee: it catches an honest second route, not a
-    determined one (a split string or a host read from config would pass). If this fails, route
-    the request through `qp.data.nse_web.nse_transport()` rather than adding to ALLOWED."""
+def _modules() -> list[tuple[Path, str]]:
     root = Path(__file__).resolve().parents[1]
-    offenders = []
+    found = []
     for folder in ("src", "pipelines", "scripts", "research"):
         if not (root / folder).is_dir():
             continue
         for file in sorted((root / folder).rglob("*.py")):
-            relative = file.relative_to(root)
-            if relative in ALLOWED:
-                continue
-            text = file.read_text(encoding="utf-8")
-            if "nseindia" in text or "niftyindices" in text:
-                offenders.append(str(relative))
+            found.append((file.relative_to(root), file.read_text(encoding="utf-8")))
+    return found
+
+
+@pytest.mark.leakage
+def test_no_unexpected_module_names_an_nse_host() -> None:
+    """ADR 0017 clause 3. A tripwire, not a guarantee: a split string or a host read from
+    configuration would pass it. If this fails, route the request through
+    `qp.data.nse_web.nse_transport()` instead of adding to the allowlist."""
+    offenders = [
+        str(path)
+        for path, text in _modules()
+        if path not in MAY_NAME_A_HOST and ("nseindia" in text or "niftyindices" in text)
+    ]
     assert offenders == [], (
         f"these modules name an NSE host directly: {offenders}. Every NSE website request goes "
         "through qp.data.nse_web.nse_transport() (ADR 0017 clause 3)."
     )
+
+
+@pytest.mark.leakage
+def test_a_module_that_names_an_nse_host_holds_no_http_client_of_its_own() -> None:
+    """What makes the allowlist mean something. A module may name an NSE URL, but if it also
+    carries its own HTTP client then adding it to the allowlist opened a second, unpaced route —
+    which is exactly what clause 3 forbids. Only the two rate-limit owners may do both."""
+    offenders = []
+    for path, text in _modules():
+        if path in RATE_LIMIT_OWNERS or path not in MAY_NAME_A_HOST:
+            continue
+        if used := [client for client in HTTP_CLIENTS if client in text]:
+            offenders.append(f"{path} uses {used}")
+    assert offenders == [], (
+        f"these allowlisted modules carry their own HTTP client: {offenders}. They must take a "
+        "transport from qp.data.nse_web instead, or they are a second unpaced route."
+    )
+
+
+# --- across commands ---------------------------------------------------------------------------
+
+
+def test_a_new_command_waits_for_the_previous_ones_last_request(clock: FakeClock) -> None:
+    ThrottledTransport(FakeTransport()).get_json(CIRCULARS)
+    web.reset_run_budget()  # what a new process looks like: no in-memory history
+    clock.advance(5.0)
+    ThrottledTransport(FakeTransport()).get_json(CIRCULARS)
+    assert clock.slept == [pytest.approx(MIN_INTERVAL_SECONDS - 5.0)]
+
+
+def test_two_commands_cannot_request_at_the_same_time(clock: FakeClock) -> None:
+    other = FileLock(web._state_dir() / "lock")
+    inner = FakeTransport()
+    with other, pytest.raises(NseConcurrencyError, match="another command"):
+        ThrottledTransport(inner).get_json(CIRCULARS)
+    assert inner.calls == []
+    ThrottledTransport(inner).get_json(CIRCULARS)  # the in-process slot was not left held

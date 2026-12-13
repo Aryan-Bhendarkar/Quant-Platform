@@ -29,3 +29,6 @@ ui/.next/
 /_incoming/
 /_to_delete/
 /.playwright-mcp/
+
+# Claude Code agent worktrees (temporary, created per subagent)
+.claude/worktrees/
