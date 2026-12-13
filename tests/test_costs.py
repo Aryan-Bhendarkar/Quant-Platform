@@ -29,6 +29,7 @@ from qp.validation.costs import (
     CostsError,
     Trade,
     charges,
+    rate_verification,
     settlement_charges,
     tax,
 )
@@ -200,9 +201,9 @@ def test_stamp_duty_on_buy_only() -> None:
 
 
 def test_ipft_levy_applies_to_both_sides_at_the_sebi_rate() -> None:
-    """NSE Investor Protection Fund Trust levy: Rs 10 per crore, both sides."""
-    buy = charges("buy", 100, Decimal("10000"), SEGMENT, date(2026, 12, 12))
-    sell = charges("sell", 100, Decimal("10000"), SEGMENT, date(2026, 12, 12))
+    """NSE Investor Protection Fund Trust levy: Rs 10 per crore from 2023-04-01, both sides."""
+    buy = charges("buy", 100, Decimal("10000"), SEGMENT, date(2025, 6, 2))
+    sell = charges("sell", 100, Decimal("10000"), SEGMENT, date(2025, 6, 2))
     assert buy.ipft_fee == Decimal("1.00")  # 0.0001% of Rs 10,00,000 turnover
     assert buy.ipft_fee == sell.ipft_fee
     assert buy.ipft_fee == buy.sebi_fee  # same rate, recorded separately
@@ -356,49 +357,215 @@ def test_date_before_any_coverage_raises() -> None:
 
 
 # The dated table starts later than the price history, so the model cannot price an old trade.
-# Earliest block per component: exchange_fee 2023-07-01 (the binding one), stamp_duty 2020-07-01,
-# brokerage and dp_charge 2019-10-01, gst 2017-07-01, stt 2013-06-01, sebi_fee and ipft_fee
-# 2013-04-01. Until the table is backfilled from circulars (ticket P0-16), any backtest that
-# reaches a pre-2023-07-01 session raises rather than mispricing it. ADR 0015, Consequences.
-EARLIEST_PRICEABLE_DATE = date(2023, 7, 1)
+# Earliest block per component: stamp_duty 2020-07-01 (the binding one), brokerage and dp_charge
+# 2019-10-01, gst 2017-07-01, sebi_fee 2013-04-01, ipft_fee 2006-12-01, exchange_fee 2005-09-20,
+# stt 2005-06-01. The first four have no sourced history yet (ticket P0-16, ADR 0015).
+EARLIEST_PRICEABLE_DATE = date(2020, 7, 1)
 
 
 def test_earliest_priceable_date_is_pinned() -> None:
-    """Fails loud before the exchange-fee table starts; a backfill must move this assertion."""
+    """Fails loud before the stamp-duty table starts; a backfill must move this assertion."""
     day_before = date.fromordinal(EARLIEST_PRICEABLE_DATE.toordinal() - 1)
-    with pytest.raises(CostsError, match="exchange_fee"):
+    with pytest.raises(CostsError, match="stamp_duty"):
         charges("buy", 100, Decimal("1000"), SEGMENT, day_before)
     priced = charges("buy", 100, Decimal("1000"), SEGMENT, EARLIEST_PRICEABLE_DATE)
     assert priced.total > 0
 
 
-def _gate_period_starts() -> list[date]:
-    """The start of each `must_include_periods` window in config/validation.yaml."""
+def _gate_periods() -> list[tuple[date, date]]:
+    """Each `must_include_periods` window in config/validation.yaml, read from the file."""
     config = yaml.safe_load(
         (Path(__file__).parents[1] / "config" / "validation.yaml").read_text(encoding="utf-8")
     )
     periods: list[str] = config["data"]["must_include_periods"]
-    return [date.fromisoformat(window.split("/")[0]) for window in periods]
+    return [
+        (date.fromisoformat(window.split("/")[0]), date.fromisoformat(window.split("/")[1]))
+        for window in periods
+    ]
 
 
-def test_validation_gate_periods_are_not_yet_priceable() -> None:
-    """Every `must_include_periods` window in config/validation.yaml predates the table.
+def test_only_the_2022_gate_period_is_priceable() -> None:
+    """2008-09 and early 2020 still predate stamp duty (and 2008 brokerage). 2022 is covered.
 
-    Read from the config rather than hard-coded, so changing the gate windows cannot leave this
-    test passing while no longer describing the gate. It documents the gap that blocks P1-03's
-    walk-forward; a backfill must invert or narrow it, never delete it while a gap remains
-    (ticket P0-16).
-
-    Note the raising component varies by date and is not always the exchange fee: 2008 trips on
-    `brokerage` and 2020-03-23 on `stamp_duty`. `exchange_fee` is what binds the *earliest
-    priceable date*, not what fails at every gate date.
+    Read from the config so changing the gate windows cannot leave this test describing a gate
+    that no longer exists. Narrow it as gaps close; never delete it while one remains (P0-16).
     """
-    starts = _gate_period_starts()
-    assert starts, "config/validation.yaml lists no must_include_periods"
-    for gate_date in starts:
-        assert gate_date < EARLIEST_PRICEABLE_DATE
-        with pytest.raises(CostsError, match=r"no .* rate"):
-            charges("buy", 100, Decimal("1000"), SEGMENT, gate_date)
+    priceable = []
+    for start, end in _gate_periods():
+        if start < EARLIEST_PRICEABLE_DATE:
+            with pytest.raises(CostsError, match=r"no .* rate"):
+                charges("buy", 100, Decimal("1000"), SEGMENT, start)
+        else:
+            for day in (start, end):
+                assert charges("buy", 100, Decimal("1000"), SEGMENT, day).total > 0
+            priceable.append(start)
+    assert priceable == [date(2022, 1, 1)]
+
+
+# ---------------------------- backfilled regimes ----------------------------
+
+# Rs 10 crore of turnover, so even Rs 0.01 per crore shows up as Rs 0.10.
+BIG_QTY = 100_000
+BIG_PRICE = Decimal("1000")
+
+
+def _config_with_stubs(component: str) -> CostsConfig:
+    """The real table for `component`; flat zero stubs for every other one.
+
+    charges() needs every component, and they start on different dates. The stubs exist only so
+    one sourced table can be read on old dates; no test asserts anything about them.
+    """
+    real = CostsConfig.load()
+    blocks = real.segments[SEGMENT]
+    start = date(2000, 1, 1)
+    zero = [{"effective_from": start, "buy_bps": 0, "sell_bps": 0}]
+    stubbed = {
+        **blocks,
+        "brokerage": [
+            {
+                "effective_from": start,
+                "model": "percent_capped",
+                "percent_of_turnover": 0,
+                "cap_per_order_inr": 0,
+                "min_per_order_inr": 0,
+            }
+        ],
+        "stt": zero,
+        "stamp_duty": zero,
+        "exchange_fee": zero,
+        "sebi_fee": zero,
+        "ipft_fee": zero,
+        "gst": [{"effective_from": start, "rate": 0, "applies_to": []}],
+        component: blocks[component],
+    }
+    return replace(real, segments={SEGMENT: stubbed})
+
+
+def _line(field: str, side: str, on_date: date) -> Decimal:
+    result = charges(
+        side,  # type: ignore[arg-type]
+        BIG_QTY,
+        BIG_PRICE,
+        SEGMENT,
+        on_date,
+        config=_config_with_stubs(field),
+    )
+    value: Decimal = getattr(result, field)
+    return value
+
+
+# (component, first day of the new rate, rupees per side the day before, rupees on the day).
+# None means unpriced: there is no earlier block to fall back on.
+BOUNDARIES: list[tuple[str, date, str | None, str]] = [
+    ("exchange_fee", date(2005, 9, 20), None, "4000.00"),  # NSE/F&A/6665, stated as current
+    ("exchange_fee", date(2005, 10, 1), "4000.00", "3500.00"),  # NSE/F&A/6665
+    ("exchange_fee", date(2009, 10, 1), "3500.00", "3250.00"),  # NSE/F&A/13028
+    ("exchange_fee", date(2021, 1, 1), "3250.00", "3450.00"),  # NSE/FA/46730
+    ("exchange_fee", date(2023, 4, 1), "3450.00", "3250.00"),  # NSE/FA/56129
+    ("exchange_fee", date(2024, 4, 1), "3250.00", "3220.00"),  # NSE/FA/61137
+    ("exchange_fee", date(2024, 10, 1), "3220.00", "2970.00"),  # NSE/FA/64232
+    ("exchange_fee", date(2026, 3, 1), "2970.00", "3069.90"),  # NSE/FA/73061
+    ("ipft_fee", date(2006, 12, 1), None, "0.10"),  # NSE/F&A/8337
+    ("ipft_fee", date(2023, 4, 1), "0.10", "100.00"),  # NSE/FA/56129
+    ("ipft_fee", date(2026, 3, 1), "100.00", "0.10"),  # NSE/FA/73061
+    ("stt", date(2005, 6, 1), None, "100000.00"),  # NSE/F&A/6164
+    ("stt", date(2006, 6, 1), "100000.00", "125000.00"),  # NSE/F&A/7526
+    ("stt", date(2012, 7, 1), "125000.00", "100000.00"),  # NSE/FATAX/20990
+]
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize(
+    ("component", "day", "before", "on"),
+    BOUNDARIES,
+    ids=[f"{component}-{day}" for component, day, _, _ in BOUNDARIES],
+)
+def test_rate_changes_on_the_circular_date(
+    side: str, component: str, day: date, before: str | None, on: str
+) -> None:
+    day_before = date.fromordinal(day.toordinal() - 1)
+    if before is None:
+        with pytest.raises(CostsError, match=f"no {component} rate"):
+            _line(component, side, day_before)
+    else:
+        assert _line(component, side, day_before) == Decimal(before)
+    assert _line(component, side, day) == Decimal(on)
+
+
+@pytest.mark.parametrize("component", ["exchange_fee", "ipft_fee", "stt"])
+def test_sourced_tables_hold_only_the_circular_dates(component: str) -> None:
+    """A leftover unsourced block (ipft 2013-04-01) would silently override the sourced one."""
+    blocks = CostsConfig.load().segments[SEGMENT][component]
+    assert [block["effective_from"] for block in blocks] == [
+        day for name, day, _, _ in BOUNDARIES if name == component
+    ]
+
+
+def test_ipft_in_2015_is_one_paisa_per_crore() -> None:
+    """Regression: an unsourced 2013-04-01 block charged Rs 10 per crore here, 1000 times more."""
+    assert _line("ipft_fee", "buy", date(2015, 6, 1)) == Decimal("0.10")
+
+
+def test_every_rate_list_is_sorted_by_effective_from() -> None:
+    """_pick takes the last matching block in file order, so file order must be date order."""
+    config = CostsConfig.load()
+    lists = [*config.segments[SEGMENT].values(), config.dp_charge, config.stcg, config.ltcg]
+    for blocks in lists:
+        dates = [block["effective_from"] for block in blocks]
+        assert dates == sorted(set(dates))
+
+
+# ---------------------------- verification status ---------------------------
+
+
+def test_backfilled_blocks_are_marked_unverified() -> None:
+    config = CostsConfig.load()
+    segment = config.segments[SEGMENT]
+    for component in ("exchange_fee", "ipft_fee", "stt"):
+        for block in segment[component]:
+            expected = (
+                "calculator_combined"
+                if block["effective_from"] == date(2026, 3, 1)
+                else "unverified"
+            )
+            assert block["verification"] == expected, (component, block["effective_from"])
+
+
+def test_rate_verification_reports_the_block_in_force() -> None:
+    old = rate_verification(SEGMENT, date(2022, 6, 1))
+    assert old["exchange_fee"] == "unverified"
+    assert old["ipft_fee"] == "unverified"
+    now = rate_verification(SEGMENT, date(2026, 12, 12))
+    assert now["exchange_fee"] == "calculator_combined"
+    assert now["brokerage"] == "calculator"
+    assert set(now) == {
+        "brokerage",
+        "stt",
+        "stamp_duty",
+        "exchange_fee",
+        "sebi_fee",
+        "ipft_fee",
+        "gst",
+        "dp_charge",
+    }
+
+
+@pytest.mark.parametrize("value", [None, "verified", True])
+def test_rate_verification_rejects_a_missing_or_unknown_status(value: object) -> None:
+    """A block that states nothing must not read as verified."""
+    config = CostsConfig.load()
+    real = config.segments[SEGMENT]
+    block = {"effective_from": date(2013, 4, 1), "buy_bps": 0.01, "sell_bps": 0.01}
+    if value is not None:
+        block["verification"] = value
+    broken = replace(config, segments={SEGMENT: {**real, "sebi_fee": [block]}})
+    with pytest.raises(CostsError, match="verification"):
+        rate_verification(SEGMENT, date(2026, 12, 12), config=broken)
+
+
+def test_rate_verification_before_coverage_raises() -> None:
+    with pytest.raises(CostsError, match=r"no .* rate"):
+        rate_verification(SEGMENT, date(2010, 1, 4))
 
 
 def test_unknown_segment_raises() -> None:

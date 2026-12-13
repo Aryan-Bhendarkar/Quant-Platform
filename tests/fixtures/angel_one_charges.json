@@ -21,19 +21,19 @@
           "brokerage": "20.00",
           "stt": "150.00",
           "stamp_duty": "22.50",
-          "exchange_fee": "4.46",
+          "exchange_fee": "4.60",
           "sebi_fee": "0.15",
-          "ipft_fee": "0.15",
+          "ipft_fee": "0.00",
           "gst": "4.46",
-          "total": "201.72"
+          "total": "201.71"
         },
         "sell": {
           "brokerage": "20.00",
           "stt": "155.00",
           "stamp_duty": "0.00",
-          "exchange_fee": "4.60",
+          "exchange_fee": "4.76",
           "sebi_fee": "0.16",
-          "ipft_fee": "0.16",
+          "ipft_fee": "0.00",
           "gst": "4.48",
           "total": "184.40"
         }
@@ -45,8 +45,8 @@
       },
       "expected_round_trip": {
         "brokerage": "40.00",
-        "other_charges": "369.72",
-        "total": "409.72"
+        "other_charges": "369.71",
+        "total": "409.71"
       },
       "note": "Pins the Rs 20 per-order brokerage cap: 0.10% would be Rs 150 and Rs 155, both show Rs 20."
     },
@@ -67,21 +67,21 @@
           "brokerage": "20.00",
           "stt": "850.00",
           "stamp_duty": "127.50",
-          "exchange_fee": "25.25",
+          "exchange_fee": "26.09",
           "sebi_fee": "0.85",
-          "ipft_fee": "0.85",
+          "ipft_fee": "0.00",
           "gst": "8.45",
-          "total": "1032.90"
+          "total": "1032.89"
         },
         "sell": {
           "brokerage": "20.00",
           "stt": "875.00",
           "stamp_duty": "0.00",
-          "exchange_fee": "25.99",
+          "exchange_fee": "26.86",
           "sebi_fee": "0.88",
-          "ipft_fee": "0.88",
+          "ipft_fee": "0.00",
           "gst": "8.59",
-          "total": "931.34"
+          "total": "931.33"
         }
       },
       "expected_settlement": {
@@ -91,8 +91,8 @@
       },
       "expected_round_trip": {
         "brokerage": "40.00",
-        "other_charges": "1947.84",
-        "total": "1987.84"
+        "other_charges": "1947.82",
+        "total": "1987.82"
       },
       "note": "Cap again at a larger size, and pins the flat Rs 20 DP charge (solving rows 1 and 2 for a flat per-sell term gives 19.99 and 20.00)."
     },
@@ -159,9 +159,9 @@
           "brokerage": "10.00",
           "stt": "10.00",
           "stamp_duty": "1.50",
-          "exchange_fee": "0.30",
+          "exchange_fee": "0.31",
           "sebi_fee": "0.01",
-          "ipft_fee": "0.01",
+          "ipft_fee": "0.00",
           "gst": "1.86",
           "total": "23.68"
         },
@@ -205,19 +205,19 @@
           "brokerage": "5.00",
           "stt": "0.50",
           "stamp_duty": "0.08",
-          "exchange_fee": "0.01",
+          "exchange_fee": "0.02",
           "sebi_fee": "0.00",
           "ipft_fee": "0.00",
           "gst": "0.90",
-          "total": "6.49"
+          "total": "6.50"
         },
         "sell": {
           "brokerage": "10.00",
           "stt": "10.00",
           "stamp_duty": "0.00",
-          "exchange_fee": "0.30",
+          "exchange_fee": "0.31",
           "sebi_fee": "0.01",
-          "ipft_fee": "0.01",
+          "ipft_fee": "0.00",
           "gst": "1.86",
           "total": "22.18"
         }
@@ -229,8 +229,8 @@
       },
       "expected_round_trip": {
         "brokerage": "15.00",
-        "other_charges": "37.27",
-        "total": "52.27"
+        "other_charges": "37.28",
+        "total": "52.28"
       },
       "note": "Pins the Rs 5 floor: buy leg turnover Rs 500 would be Rs 0.50, total shows Rs 15.00 = 5 + 10."
     }

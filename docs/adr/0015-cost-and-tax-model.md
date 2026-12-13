@@ -33,13 +33,16 @@ broker-, exchange- and depository-controlled components.
 2. **Dated rate table in `config/costs.yaml`.** Every rate carries an `effective_from` date. The
    function picks the block whose `effective_from <= on_date`. Missing coverage raises
    `CostsError` (never a silent default). Coverage: brokerage `min(₹20, 0.1% × turnover)` floored
-   at ₹5 per order, from 2019-10-01; STT 0.1% both sides since 2013-06-01; stamp duty 0.015% on
-   buy from 2020-07-01; exchange fee split at 2024-10-01 (0.00325% → 0.00297%); SEBI turnover fee
-   0.0001% both sides; IPFT levy 0.0001% both sides; GST 18% since 2017-07-01; DP charge ₹20 per
-   selling ISIN per day.
-   Each block records whether it is calculator-verified or circular-only. The calculator takes no
-   date, so only the regime in force on 2026-12-12 is verified; the 2023-07-01 exchange fee and
-   every pre-2020 rate are unverified.
+   at ₹5 per order, from 2019-10-01; STT on shares from 2005-06-01; exchange transaction charge from
+   2005-09-20; IPFT contribution from 2006-12-01; stamp duty 0.015% on buy from 2020-07-01; SEBI
+   turnover fee from 2013-04-01; GST 18% from 2017-07-01; DP charge ₹20 per selling ISIN per day
+   from 2019-10-01. The exchange, IPFT and STT histories come from NSE circulars (P0-16; files and
+   SHA-256 in `docs/research/p0-16-rate-sources-2026-12-13.md`). Where the transaction charge was
+   slabbed by volume, the highest slab is used.
+   Each block of the segment table carries a `verification` field (`calculator`,
+   `calculator_combined`, `unverified`) that `rate_verification(segment, on_date)` returns, so a
+   tear sheet can say which rates it used were never observed. The calculator takes no date, so
+   every historical rate is `unverified`.
 3. **Decimal money, paisa rounding.** All math uses `decimal.Decimal`. Each returned line is
    rounded to 2 dp with `ROUND_HALF_UP`. GST is computed on the unrounded sum of its base
    components, then rounded. The returned `total` equals the sum of the rounded lines.
@@ -104,22 +107,16 @@ broker-, exchange- and depository-controlled components.
   trip** before slippage, against 0.27% on a ₹1.5 lakh position. (An earlier draft of this bullet
   said "around 0.5%"; that was wrong, and the figure matters because it feeds the rule.) Portfolio
   construction (P1-07) has to respect a minimum position size.
-- **The earliest priceable date is 2023-07-01.** `charges()` raises `CostsError` for every date
-  before it, because the `exchange_fee` table's earliest block starts there — that one component
-  is the binding constraint (the others reach further back: stamp duty 2020-07-01, brokerage and
-  the DP charge 2019-10-01, GST 2017-07-01, STT 2013-06-01, SEBI and IPFT fees 2013-04-01).
-  P0-12 gives roughly 22 years of prices against 3.4 years of cost coverage, and all three
-  `must_include_periods` in `config/validation.yaml` (2008-09, 2020, 2022) fall in the gap, so a
-  **backtest over the gate window of system spec §15 is impossible until the table is
-  backfilled**: P1-03's walk-forward will raise on its first pre-2023-07-01 trade.
-  That 2023-07-01 edge is itself an artefact of this repo, not a fact about NSE's fee history: the
-  ₹325-per-crore rate is right for the era, but **no circular is cited for the start date**, and
-  0.00325% long predates 2023. Sourced coverage effectively begins at the calculator-verified
-  2024-10-01 block, so the gap is if anything understated. It is the first item on P0-16's
-  download list. Failing loud is
-  the intended behaviour — a guessed historical rate silently misprices a backtest, which is worse
-  than a refusal — but the gap is a real blocker, tracked as ticket P0-16 and pinned by
+- **The earliest priceable date is 2020-07-01** (was 2023-07-01 before P0-16 applied the NSE
+  circulars). Stamp duty now binds; brokerage and the DP charge (2019-10-01), GST (2017-07-01) and
+  the SEBI fee (2013-04-01) also stop short of 2005, and IPFT starts 2006-12-01. Of the three
+  `must_include_periods` in `config/validation.yaml`, 2022 can be priced; 2008-09 and
+  February-June 2020 cannot, so the §15 backtest gate still cannot run over its full window.
+  Failing loud is intended: a guessed rate silently misprices a backtest. Pinned by
   `test_earliest_priceable_date_is_pinned`.
+- The golden round trips are dated 2026-12-12, so they use NSE/FA/73061's split (exchange
+  ₹306.99 + IPFT ₹0.01 per crore). The total is the same ₹307 as before; only the per-line
+  expected values changed, and the calculator observations did not.
 - If Angel One changes its rounding (e.g. starts rounding each line before summing GST), the fix
   is in one place.
 

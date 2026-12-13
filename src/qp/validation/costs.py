@@ -336,6 +336,42 @@ def _brokerage(
     raise CostsError(f"unknown brokerage model {model!r}")
 
 
+# -------------------------- rate_verification() ----------------------------
+
+
+# What stands behind a rate block. "calculator": reproduced from Angel One's calculator.
+# "calculator_combined": the calculator confirmed it only as part of a sum with other lines.
+# "unverified": a circular (or nothing) and no observation at all.
+VERIFICATION_LEVELS = ("calculator", "calculator_combined", "unverified")
+
+
+def rate_verification(
+    segment: str,
+    on_date: date,
+    config: CostsConfig | None = None,
+) -> dict[str, str]:
+    """Return what stands behind each rate in force on `on_date`, by component.
+
+    For tear sheets and gates: a result priced from a historical rate must be able to say so. A
+    block that does not state its `verification` raises rather than passing as checked.
+    """
+    cfg = config or CostsConfig.load()
+    if segment not in cfg.segments:
+        raise CostsError(f"unknown segment {segment!r}; known: {sorted(cfg.segments)}")
+    tables = {**cfg.segments[segment], "dp_charge": cfg.dp_charge}
+    status: dict[str, str] = {}
+    for component, blocks in tables.items():
+        block = _pick(list(blocks), on_date, component)
+        value = block.get("verification")
+        if value not in VERIFICATION_LEVELS:
+            raise CostsError(
+                f"{component} block effective {block.get('effective_from')} has verification "
+                f"{value!r}; expected one of {VERIFICATION_LEVELS}"
+            )
+        status[component] = value
+    return status
+
+
 # -------------------------- settlement_charges() ---------------------------
 
 
