@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import os
+import time
 import zipfile
 from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, date, datetime
@@ -130,10 +131,19 @@ SOURCE = {
 
 
 def drop(data: Path, name: str, content: bytes | None = None) -> Path:
+    """Drop a file in the inbox with its modified time pinned to `NOW`.
+
+    The importer reads the file's modified time as "when the owner downloaded it", and that date
+    becomes the folder a reference file is filed under. Left at whatever the filesystem set, the
+    expected paths below would be today's date and every assertion on them would start failing the
+    day after they were written.
+    """
     folder = data / "inbox"
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / name
     target.write_bytes(CONTENT[name] if content is None else content)
+    stamp = NOW.timestamp()
+    os.utime(target, (stamp, stamp))
     return target
 
 
@@ -573,7 +583,11 @@ def test_cli_todo_output_is_ascii_for_the_windows_console(
 
 
 def test_a_fresh_file_is_left_for_the_next_run(tmp_path: Path) -> None:
-    drop(tmp_path, "EQUITY_L.csv")
+    """A file still being written is left alone. This is the one test that needs a real, recent
+    modified time rather than `drop`'s pinned one."""
+    target = drop(tmp_path, "EQUITY_L.csv")
+    now = time.time()
+    os.utime(target, (now, now))
     [outcome] = ib.process_inbox(tmp_path, bhavcopy_lock=nullcontext, settle_seconds=60)
     assert outcome.status == "skipped"
     assert (tmp_path / "inbox" / "EQUITY_L.csv").is_file()
