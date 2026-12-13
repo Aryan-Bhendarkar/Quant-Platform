@@ -1,8 +1,22 @@
-# Owner downloads (by hand only)
+# Owner downloads
 
 Save every file into `A:\qp-data\inbox\` with its original name, then run `uv run qp data inbox`
-(once P0-10 is built; until then, just collect them there). Never automate these downloads
-(NSE Terms of Use, ADR 0014). If a page has moved, search NSE's site for the name.
+(once P0-10 is built; until then, just collect them there). If a page has moved, search NSE's
+site for the name.
+
+**Since ADR 0017 (2026-12-12) most of this list no longer needs the owner.** Code may fetch NSE
+and NSE Indices files itself at 4 requests a minute through `qp.data.nse_web.nse_transport()`.
+What is still owner-only, and why:
+
+- **Section C** (about 60 verification bhavcopy files) — allowed by the budget, but it is the one
+  place where an automated NSE download would be building price history, which ADR 0014 keeps on
+  the third-party route. Ask before changing that.
+- **Section D** — emails.
+- Anything in the hundreds or thousands of files. ADR 0017 clause 7 keeps bulk out of code.
+
+Sections A and B may be fetched by whichever ticket needs them (P0-13, P0-16), one at a time,
+cached, stopping on a 403 or 429 rather than retrying. Downloading them by hand is still fine and
+is still the fastest route when the owner is at the machine anyway.
 
 ## A. Reference files (once now, then monthly)
 

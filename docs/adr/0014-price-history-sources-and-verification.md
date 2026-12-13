@@ -3,6 +3,9 @@
 - Status: accepted
 - Date: 2026-12-09
 - Supersedes: the "History" part of ADR 0013 (SmartAPI stays for recent bars and the daily run)
+- Amended by: ADR 0017 (the Context's "NSE forbids automated downloads from its website" is now
+  "NSE's terms forbid it; the owner permits our own low-rate requests". The decision stands: at
+  ~5,450 files, bhavcopy history is bulk, which ADR 0017 clause 7 keeps on the third-party route)
 - Evidence: `docs/research/price-history-source-problem.md`, `docs/research/nse-mcp-evaluation.md`
 
 ## Context

@@ -16,7 +16,7 @@ Daily end-of-day data for NSE cash equities and ETFs, 2005-01-01 to today, with:
 | R2 | **Every stock that traded**, including ones since delisted, merged or renamed | Rule 2: no survivorship bias. Backtests on today's survivors overstate returns. |
 | R3 | **Stable identity across renames** (ISIN, or a symbol-change history) | A 2005 symbol must link to its later symbol, or its history splits in two. |
 | R4 | Open, high, low, close, volume (turnover and trades are a bonus) | Momentum, volatility, ATR disaster stops, liquidity filters, costs. |
-| R5 | **Permitted** to fetch and keep for personal use | NSE's Terms of Use forbid automated collection from its website. |
+| R5 | **Permitted** to fetch and keep for personal use | NSE's Terms of Use forbid automated collection from its website. ADR 0017 (2026-12-12) permits our own low-rate requests for small files; ~5,450 bhavcopy files is bulk either way, so this requirement is unchanged for price history. |
 | R6 | Low cost and low effort | Owner's constraint: free, and not 5,000 manual downloads. |
 | R7 | Provenance we can record | Each row needs its source and retrieval time (`add-data-source` skill). |
 
@@ -33,6 +33,11 @@ and 2022, and the locked holdout starts on 2025-01-01.
 - NSE Terms of Use: "systematic or automated data collection (including scraping, data mining,
   data extraction and data harvesting)" is prohibited. Driving a browser with a script is still
   automated collection. Manual download is allowed, but about 5,000 files for 2005 to 2026.
+- **Updated 2026-12-12 (ADR 0017):** the owner now permits our own low-rate automated requests to
+  NSE (≤ 4 a minute, cached, stop on a refusal). That does **not** change the conclusion here:
+  ~5,450 bhavcopy files is bulk collection by any reading, so price history still comes from the
+  third-party route in ADR 0014. What it changes is the small stuff — reference files and the
+  circular archive — which no longer needs a human.
 
 ### 2.2 Angel One SmartAPI: works for recent days, not for history
 - Login + daily candles work on host `apiconnect-v2.angelone.in`. The documented host

@@ -2,6 +2,9 @@
 
 - Status: accepted
 - Date: 2026-12-09
+- Amended by: ADR 0017 (the Context's "code must not download bhavcopy files" rested on an
+  absolute ban on automated NSE requests; low-rate requests are now allowed, but ADR 0017
+  clause 7 keeps **bulk** price history off NSE, so this ADR's decision is unchanged)
 
 ## Context
 ADR 0012 fixed the `prices_daily` schema but not where files come from. NSE's Terms of Use forbid
@@ -79,7 +82,9 @@ sends a hard-coded public IP. That conflicts with CLAUDE.md rule 7.
 - If Angel One changes the API, only `qp.data.smartapi` changes.
 
 ## Alternatives considered
-- Scraping NSE, including by driving a browser: forbidden by its terms.
+- Scraping NSE, including by driving a browser: forbidden by its terms. (ADR 0017 later allowed
+  low-rate automated requests for small files; browser automation of NSE is still forbidden, and
+  bulk price history is still out, so this line stands for the purpose it was written for.)
 - SmartAPI for history: adjusted for later splits and bonuses, and missing delisted stocks.
 - A licensed vendor: cleanest, but costs money; can replace either source later.
 - The official SDK: logs secrets.

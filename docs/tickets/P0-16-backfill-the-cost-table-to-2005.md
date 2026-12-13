@@ -4,7 +4,7 @@
 - Status: todo
 - Depends on: P0-03
 - protected: owner-mode
-- Spec: docs/architecture/system-spec.md §6, §15; ADR 0015; config/validation.yaml
+- Spec: docs/architecture/system-spec.md §6, §15; ADR 0015; ADR 0017; config/validation.yaml
 
 ## Goal
 
@@ -45,15 +45,33 @@ rate silently misprices a backtest and is strictly worse than a refusal. Partial
 valid outcome: moving the earliest priceable date from 2023-07-01 to 2013 is worth having even if
 2005-2012 stays unpriceable.
 
-## Why the owner has to supply the sources
+## Where the sources come from (changed by ADR 0017, 2026-12-12)
 
-CLAUDE.md and `docs/HANDOFF.md` forbid automated downloads from nseindia.com and
-niftyindices.com, by script or browser agent. NSE's circular archive is the primary source for the
-transaction-charge history, so Claude cannot fetch it. Secondary sources (broker blogs, comparison
-sites) are **not** acceptable evidence here: they are undated, frequently wrong about old slabs,
-and cannot be cited as a circular.
+This ticket used to be blocked on owner downloads, because the project forbade any automated
+request to nseindia.com. **ADR 0017 lifted that**: a session may now fetch NSE's circular archive
+itself at 4 requests a minute through `qp.data.nse_web.nse_transport()`.
 
-So the work splits: the owner downloads the circulars, Claude reads them and writes the blocks.
+Verified on 2026-12-12 (`docs/research/nse-web-access-probe-2026-12-12.md`):
+
+- `GET https://www.nseindia.com/api/circulars` returns JSON, takes `fromDate`/`toDate`, and each
+  row carries `cirDate`, `circDepartment`, `sub` (the subject line) and `circFilelink` (a direct
+  archive URL). So the right circulars can be **found** by reading subject lines over a date
+  range, not guessed by number.
+- `GET https://nsearchives.nseindia.com/content/circulars/<name>.pdf` serves the PDF directly,
+  HTTP 200, no cookie handshake, honest `User-Agent` accepted.
+
+Budget for the whole search: roughly 88 quarterly index calls from 2005 plus the matching PDFs.
+Split it across runs — ADR 0017 caps one run at 60 NSE requests. **A 403 or 429 is a stop:** write
+it under "Blocked" and fall back to owner downloads for the rest; do not retry or change headers.
+
+Secondary sources (broker blogs, comparison sites) remain **not** acceptable evidence: they are
+undated, frequently wrong about old slabs, and cannot be cited as a circular.
+
+The owner is still needed twice: to **approve the candidate list** before any block is written
+(automating the download removed the check that used to come from a human fetching each PDF), and
+for the `config/costs.yaml` edit itself, which is protected (`protected: owner-mode`). So the work
+splits: any session can do the search, the download and the evidence note; the owner approves which
+circulars count; owner mode writes the blocks.
 
 ## Acceptance criteria
 
@@ -63,11 +81,46 @@ So the work splits: the owner downloads the circulars, Claude reads them and wri
       invented boundary. Sourced coverage really begins at the 2024-10-01 block. The one circular
       that fixes this probably pushes coverage back several years at once, so it is the cheapest
       win in this ticket.
-- [ ] Generate the download list first: for each component, the exact circulars needed to cover
-      2005-01-01 to the current earliest block. Write it into `docs/owner-downloads.md` as a new
-      section, then stop and ask the owner.
-- [ ] For each circular the owner supplies, add a dated block to `config/costs.yaml` with the
-      circular number and date in a comment, marked `UNVERIFIED`.
+- [ ] Search the circular index over 2005-01-01 to today in quarterly windows, keep rows whose
+      subject names transaction charges (and the capital-market or membership departments), and
+      write the candidate list — circular number, date, subject, link — into
+      `docs/research/` before downloading anything.
+- [ ] **Prove the index windows were complete.** The endpoint caps a response (178 rows for an
+      unparameterised call) and echoes `fromDate` / `toDate`. For every window, assert the echoed
+      range is the one asked for and that the row count is below the cap; if a window might have
+      been truncated, split it and retry. A silently short window drops a boundary, the earlier
+      block gets extended across it, and the result is a wrong rate with a correct-looking
+      citation — the worst failure available here. Treat an unexpected response shape as a refusal
+      (ADR 0017), not something to parse around.
+- [ ] Download only the matching PDFs through `nse_transport()` / `qp.data.nse_web.fetch()`, which
+      caches under `QP_DATA_DIR/raw/nse/` and appends a manifest row per file.
+- [ ] Read the **effective date out of the PDF body**, not `cirDate`: a circular is usually dated
+      weeks before the rate changes. A block whose `effective_from` came from the index row is a
+      bug.
+- [ ] **Check for supersession before writing a block.** NSE routinely defers or revises a charge
+      before its stated start date, so one PDF's "with effect from" can be a boundary that never
+      happened. For each candidate, scan forward to the next transaction-charge circular and
+      confirm nothing withdrew, deferred or replaced it. Record what you checked.
+- [ ] **Capture enough to re-check the citation without re-downloading:** per block, the circular
+      number and date, the **segment** (capital market, not F&O) and the **unit** the rate is
+      quoted in (per crore of turnover, and any slab), the verbatim sentence with its page number,
+      and the PDF's SHA-256 from the manifest. A rate without its unit and segment is a guess
+      with a reference attached.
+- [ ] **Make `UNVERIFIED` machine-readable**, not only a YAML comment: a backfilled block carries
+      a field the code can read, so a tear sheet can say which part of a backtest was priced from
+      an unverified historical rate, and a future gate can refuse to lean on one. Today it is a
+      comment, so nothing downstream can tell.
+- [ ] **The owner signs off the candidate list before any block is written.** Under the old rule
+      the owner physically fetched each PDF, which was the check on *which* circular got used;
+      automating the download removes that check, so it is replaced explicitly rather than
+      dropped. Write the list, stop, ask.
+- [ ] For each approved circular, add a dated block to `config/costs.yaml` with the citation above,
+      marked `UNVERIFIED`.
+- [ ] **A block is a stop that survives the next scheduled run.** If an NSE request is refused,
+      persist the refusal in `state.duckdb` so NSE steps short-circuit until the owner clears it.
+      Without this, Task Scheduler re-fires `qp run daily`, the pending session is re-processed,
+      and we re-send a request to a host that just returned 403 — an automated retry loop, which
+      ADR 0017 clause 6 forbids.
 - [ ] `EARLIEST_PRICEABLE_DATE` in `tests/test_costs.py` is updated to whatever the backfill
       achieves, and `test_earliest_priceable_date_is_pinned` still passes.
 - [ ] `test_validation_gate_periods_are_not_yet_priceable` is inverted (gate periods now price) or

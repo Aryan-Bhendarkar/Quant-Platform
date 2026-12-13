@@ -13,6 +13,11 @@ dependencies = [
     "typer>=0.12",
     "python-dotenv>=1.0",
     "filelock>=3.13",
+    # Windows ships no IANA time-zone database, and the owner's machine is native Windows
+    # (ADR 0008). Polars needs one for `convert_time_zone` in qp.data.bhavcopy. Declared for
+    # every platform on purpose: pinning it to win32 would let Linux CI pass against a different
+    # tz source than the machine that trades.
+    "tzdata>=2024.1",
 ]
 
 [dependency-groups]

@@ -85,20 +85,29 @@ class UrllibTransport:
     """Plain HTTPS GETs. Sends no credentials and no personal details."""
 
     headers: ClassVar[dict[str, str]] = {"User-Agent": "qp-data/1.0"}
+    # Subclasses may set an opener to change how requests are made, e.g. to refuse redirects
+    # (`qp.data.nse_web`). None means plain `urlopen`.
+    opener: ClassVar[urllib.request.OpenerDirector | None] = None
 
     def _request(self, url: str) -> urllib.request.Request:
         if not url.startswith("https://"):
             raise ThirdPartyError(f"refusing a non-HTTPS URL: {url}")
         return urllib.request.Request(url, headers=self.headers)  # noqa: S310 (https only)
 
+    def _open(self, url: str) -> Any:
+        request = self._request(url)
+        if self.opener is not None:
+            return self.opener.open(request, timeout=TIMEOUT_SECONDS)
+        return urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS)  # noqa: S310 (https only)
+
     def get_json(self, url: str) -> Any:
-        with urllib.request.urlopen(self._request(url), timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
+        with self._open(url) as response:
             return json.load(response)
 
     def download(self, url: str, destination: Path) -> tuple[str, int]:
         digest, size = hashlib.sha256(), 0
         with (
-            urllib.request.urlopen(self._request(url), timeout=TIMEOUT_SECONDS) as response,  # noqa: S310
+            self._open(url) as response,
             destination.open("wb") as out,
         ):
             while chunk := response.read(1 << 20):

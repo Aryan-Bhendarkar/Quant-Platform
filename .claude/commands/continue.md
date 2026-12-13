@@ -23,5 +23,8 @@ You are resuming the quant platform build while the owner is away.
 7. Before stopping, update `docs/HANDOFF.md`: "Status", "Next tickets, in order", "Blocked", and a
    dated "Last session" entry (tickets done, tests run with results, anything surprising). Commit it.
 
-Never automate downloads from nseindia.com or niftyindices.com. Never run third-party dataset
+NSE and NSE Indices websites: automated downloads are allowed, but only through
+`qp.data.nse_web.nse_transport()` and only inside ADR 0017's budget — at most 4 requests a
+minute, one at a time, 60 per run, cached, one honest User-Agent, and a 403 or 429 is a stop you
+report rather than retry. Bulk backfills are still owner downloads. Never run third-party dataset
 code. Never weaken a gate to make something pass.
