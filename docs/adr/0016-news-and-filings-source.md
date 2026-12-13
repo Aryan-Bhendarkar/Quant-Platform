@@ -1,6 +1,6 @@
 # ADR 0016: News and filings source: hand-dropped exchange files now, licensed feed if it earns it
 
-- Status: accepted (2026-12-13, decided under the owner's delegation)
+- Status: superseded by 0018 (source decision only)
 - Date: 2026-12-12
 - Evidence: `docs/research/p0-07-news-source-evaluation-2026-12-12.md`
 - Unblocks: P0-07. Related: ADR 0014 (sourcing style), spec sections 8 and 10.

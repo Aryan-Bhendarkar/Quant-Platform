@@ -22,6 +22,7 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 1. **P0-16**, apply the rate proposal in owner mode, then decide the four unsourced components.
 2. **P0-11**, close the `unknown` share with sourced merger rows, and give securities an id that
    does not change when history is extended (needed before anything stores one).
+- **P0-17** automated news and Claude research (ADR 0018); start early, every missed day is lost.
 3. **P0-15** liquidity universe (dependencies are now met).
 4. **P0-05** corporate actions and adjusted prices.
 5. **P0-08** Nifty 200 Momentum 30. NSE Indices releases list Nifty 200 changes; that is the
