@@ -27,6 +27,9 @@ Orders flow through one path; for now only to the paper adapter.
 - [ ] Implementation shortfall (decision close vs fill price) recorded for every order
 - [ ] End-of-day reconciliation of ledger vs adapter positions
 
+- [ ] Fills pass the instrument type to `charges()` (`etf_instrument()` for ETFs), and any report
+      built on an assumed rate says so (ADR 0019).
+
 ## Real-data check
 
 - [ ] A simulated month of rebalances reconciles to the rupee.

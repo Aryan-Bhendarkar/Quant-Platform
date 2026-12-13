@@ -1,7 +1,8 @@
 # Proposal: STT depends on what is traded
 
 - Date: 2026-12-13
-- Status: **waiting for the owner. Not implemented.**
+- Status: applied 2026-12-13 (ADR 0019). One change from the text below: a non-equity fund is
+  charged nil STT, marked `assumed`, instead of raising.
 - Touches: `src/qp/validation/costs.py`, `config/costs.yaml` (protected)
 
 ## Problem

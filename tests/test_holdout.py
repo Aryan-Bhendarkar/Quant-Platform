@@ -21,6 +21,7 @@ ROOT = Path(__file__).parents[1]
 UNCAPPED = ("src/qp/data/", "src/qp/cli.py", "src/qp/validation/holdout.py")
 # The only names checked code may import from the data layer or the holdout module.
 ALLOWED = {
+    "qp.cli": set[str](),  # imports the uncapped loader, so nothing may be taken from it
     "qp.validation.holdout": {"research_prices", "holdout_start", "HoldoutError"},
     "qp.data.universe_membership": {"universe", "UniverseError"},
 }
@@ -79,8 +80,11 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
             found += [
                 a.name
                 for a in node.names
-                # `import qp...` of a package or guarded module exposes every loader under it
-                if _guarded(a.name) or a.name in ("qp", "importlib", "qp.validation")
+                # without `as`, `import qp.x` binds `qp` and so reaches every loaded loader
+                if _guarded(a.name)
+                or a.name == "importlib"
+                or a.name in ("qp", "qp.validation")
+                or (a.name.startswith("qp.") and a.asname is None)
             ]
         elif isinstance(node, ast.ImportFrom):
             module = _absolute(node, path)
@@ -126,6 +130,10 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "__import__('qp.data.store')",
         "pl.scan_parquet(folder / 'prices_daily')",
         "universe(day, allow_holdout=True)",
+        "from qp.cli import scan_prices",
+        "from qp import cli",
+        "import qp.cli as cli",
+        "import qp.validation.costs",
     ],
 )
 def test_the_bypass_check_catches(source: str) -> None:
@@ -140,6 +148,7 @@ def test_the_bypass_check_catches(source: str) -> None:
         "from qp.data.universe_membership import universe",
         "from ..validation.holdout import holdout_start",
         "from qp.validation.costs import charges",
+        "import qp.validation.costs as costs",
         "from .base import Strategy",
     ],
 )

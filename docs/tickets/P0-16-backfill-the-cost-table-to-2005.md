@@ -1,7 +1,7 @@
 # P0-16: Backfill the dated cost table toward 2005
 
 - Phase: 0
-- Status: in progress (exchange fee, IPFT and STT applied 2026-12-13; four components open)
+- Status: in review (rates applied 2026-12-13; open items are listed under Progress)
 - Depends on: P0-03
 - protected: owner-mode
 - Spec: docs/architecture/system-spec.md §6, §15; ADR 0015; ADR 0017; config/validation.yaml
@@ -133,11 +133,20 @@ circulars count; owner mode writes the blocks.
       follow-up ADR records what could not be sourced and why.
 - [x] `scripts\windows\check.ps1` passes.
 
-Progress 2026-12-13: exchange fee from 2005-09-20, IPFT from 2006-12-01, STT from 2005-06-01.
-Earliest priceable date 2020-07-01. Still unsourced: stamp duty before 2020-07-01, service tax
-before 2017-07-01, SEBI fee before 2009-07-01, brokerage before 2019-10-01, IPFT before
-2006-12-01. Proposed values wait for the owner:
-`docs/proposals/2026-12-13-assumed-rates-for-unsourced-components.md`.
+Progress 2026-12-13: exchange fee from 2005-09-20, IPFT from 2006-12-01, STT from 2005-06-01,
+stamp duty (Karnataka) from 2005-01-01. What has no source is marked `assumed` under ADR 0019.
+Earliest priceable date 2005-09-20.
+
+ADR 0019 (owner delegated the choice, 2026-12-13) supersedes "The hard rule" above: a gap may be
+filled by a value marked `assumed`.
+
+Open:
+- proof that the circular index windows were complete;
+- keeping an NSE refusal across scheduled runs;
+- hand reconciliation of one trade per gate window (2022 is done in PR #18);
+- a contract-note check;
+- capital-gains tax before 2008-04-01 (short-term) and 2018-04-01 (long-term), now needed by
+  backtests of those years.
 
 ## Real-data check
 

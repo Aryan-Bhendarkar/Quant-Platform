@@ -6,7 +6,9 @@
 # Each segment block carries `verification`, read by rate_verification():
 #   calculator           Angel One's brokerage calculator showed the figure on its own
 #   calculator_combined  that calculator confirmed it only as part of a sum with other lines
-#   unverified           a circular, or nothing: no observation at all
+#   unverified           a circular or statute, with no observation at all
+#   assumed              no source for that date: a chosen value (ADR 0019). charges() lists
+#                        these lines in `assumed`, and every result using one must say so.
 # Evidence: docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md (calculator) and
 # docs/research/p0-16-rate-sources-2026-12-13.md (circulars, with SHA-256). The calculator has no
 # date input, so it says nothing about any historical rate or about any block's start date:
@@ -26,14 +28,21 @@ segments:
     # The floor is applied to BOTH legs, per Angel One's published pricing text. Their calculator
     # floors the buy leg only; that is treated as a calculator bug (research note, caution 1).
     brokerage:
+      # ADR 0019: what brokers charged before this is not sourced, so today's schedule is carried
+      # back. It asks whether a strategy survives the owner's costs, and is NOT an upper bound.
+      - effective_from: 2005-01-01
+        model: percent_capped
+        percent_of_turnover: 0.10
+        cap_per_order_inr: 20.00
+        min_per_order_inr: 5.00
+        verification: assumed
       - effective_from: 2019-10-01
         model: percent_capped
         percent_of_turnover: 0.10                 # 0.10% of turnover
         cap_per_order_inr: 20.00
         min_per_order_inr: 5.00
         verification: calculator
-    # STT on delivery-settled equity shares, both sides. Shares only: equity-fund units have been
-    # charged differently since 2013-06-01 (NSE/FATAX/23500) and are NOT modelled here.
+    # STT on delivery-settled equity shares, both sides. Fund units use `fund_unit_stt` below.
     # Unchanged for shares since 2012-07-01 per NSE/FATAX/23500, 56235 and 73524.
     stt:
       - effective_from: 2005-06-01                # NSE/F&A/6164, 2005-05-20 (Finance Act 2005)
@@ -48,9 +57,28 @@ segments:
         buy_bps: 10.0                             # 0.1%
         sell_bps: 10.0
         verification: calculator_combined
-    # Stamp duty: uniform central duty since the Indian Stamp Act amendment (2020-07-01).
-    # Delivery equity: ₹1500 per crore = 0.015% on buy only.
+    # Stamp duty. Until 2020-07-01 it was a state levy on the broker's note, both sides; the
+    # owner's state, Karnataka, is used: Article 37(b), Re 1 per ten thousand "or part thereof",
+    # 30 paise from 2017-04-01. `per_part_of_inr` rounds turnover up to the next whole part, per
+    # order (at or above per-note rounding). The Rs 50 cap of 2010 is ignored (overstates).
+    # Source: docs/research/p0-16-rate-sources.
+    # From 2020-07-01: uniform central duty, ₹1500 per crore = 0.015% on buy only.
     stamp_duty:
+      - effective_from: 2005-01-01                # Karnataka Stamp Act 1957, Art. 37(b)
+        buy_bps: 1.0
+        sell_bps: 1.0
+        per_part_of_inr: 10000
+        verification: unverified
+      - effective_from: 2010-04-01                # Karnataka Act 8 of 2010
+        buy_bps: 1.0
+        sell_bps: 1.0
+        per_part_of_inr: 10000
+        verification: unverified
+      - effective_from: 2017-04-01                # Karnataka Act 17 of 2017
+        buy_bps: 0.3
+        sell_bps: 0.3
+        per_part_of_inr: 10000
+        verification: unverified
       - effective_from: 2020-07-01
         buy_bps: 1.5
         sell_bps: 0.0
@@ -95,13 +123,18 @@ segments:
         sell_bps: 0.30699
         # The split is from the circular. The calculator showed only the sum with SEBI and IPFT.
         verification: calculator_combined
-    # SEBI turnover fee on non-debt securities, both sides. Nothing before 2009-07-01 is sourced.
+    # SEBI turnover fee on non-debt securities, both sides. Nothing before 2009-07-01 is sourced;
+    # before it the 0.01% broker fee of Schedule III is assumed, the highest rate seen.
     # Not modelled: a temporary reduction reported for June 2020 to March 2021 (no official source
     # read); ignoring it overstates cost, the safe direction.
     # Conflict: SEBI's consolidated regulations quote a 2015-09-28 table with Rs 10, against the
     # Rs 20 of the 2014 Gazette and the 2017 cut "from Rs 20". Rs 20 is kept, the higher cost.
     # Sources: docs/research/p0-16-rate-sources-2026-12-13.md.
     sebi_fee:
+      - effective_from: 2005-01-01                # ADR 0019
+        buy_bps: 1.0                              # 0.01%
+        sell_bps: 1.0
+        verification: assumed
       - effective_from: 2009-07-01                # SEBI notification 2009-06-29 (NSE/MEM/12656)
         buy_bps: 0.01                             # ₹10 per crore
         sell_bps: 0.01
@@ -122,6 +155,10 @@ segments:
     # transaction charge so the breakdown can match a contract note. No rate before 2006-12-01 is
     # sourced: F&A/8337 calls its rate a revision and does not state what it replaced.
     ipft_fee:
+      - effective_from: 2005-01-01                # ADR 0019: the highest rate seen
+        buy_bps: 0.01                             # Rs 10 per crore
+        sell_bps: 0.01
+        verification: assumed
       - effective_from: 2006-12-01                # NSE/F&A/8337, 2007-01-05
         buy_bps: 0.00001                          # Rs 0.01 per crore
         sell_bps: 0.00001
@@ -138,6 +175,11 @@ segments:
     # The DP charge is also in the GST base; see the `depository` section below.
     # VERIFIED 2026-12-12: leaving DP out of the base lands an observed round trip ₹3.60 low.
     gst:
+      # ADR 0019: service tax before GST ran from 10.2% to 15%; 18% is assumed, an upper bound.
+      - effective_from: 2005-01-01
+        rate: 0.18
+        applies_to: [brokerage, exchange_fee, sebi_fee, ipft_fee]
+        verification: assumed
       - effective_from: 2017-07-01
         rate: 0.18
         applies_to: [brokerage, exchange_fee, sebi_fee, ipft_fee]
@@ -149,12 +191,49 @@ segments:
 # and ₹20.00, and the GST base includes it.
 depository:
   dp_charge:
+    - effective_from: 2005-01-01                  # ADR 0019: carried back like brokerage
+      per_sell_isin_inr: 20.00
+      gst_applies: true
+      verification: assumed
     - effective_from: 2019-10-01
       per_sell_isin_inr: 20.00
       gst_applies: true
       verification: calculator_combined
 
-# Capital-gains tax on equity on which STT has been paid (which is every trade above).
+# STT on fund units, by instrument type. Replaces `stt` above for anything that is not a share.
+fund_unit_stt:
+  # Equity-oriented funds paid the share rate until NSE/FATAX/23500 separated them.
+  equity_fund_unit:
+    - effective_from: 2005-06-01                  # NSE/F&A/6164
+      buy_bps: 10.0
+      sell_bps: 10.0
+      verification: unverified
+    - effective_from: 2006-06-01                  # NSE/F&A/7526
+      buy_bps: 12.5
+      sell_bps: 12.5
+      verification: unverified
+    - effective_from: 2012-07-01                  # NSE/FATAX/20990
+      buy_bps: 10.0
+      sell_bps: 10.0
+      verification: unverified
+    - effective_from: 2013-06-01                  # NSE/FATAX/23500: nil on buy, 0.001% on sale
+      buy_bps: 0.0
+      sell_bps: 0.1
+      verification: unverified
+  # Liquid, debt and gold funds. No STT: the STT Rules 2004 list only shares and equity-oriented
+  # fund units, and a government summary says so, but the Act's own text has not been read.
+  other_fund_unit:
+    - effective_from: 2005-01-01                  # ADR 0019
+      buy_bps: 0.0
+      sell_bps: 0.0
+      verification: assumed
+
+# Every ETF in risk_limits.yaml's allowed_etfs needs a type here.
+etf_instruments:
+  NIFTYBEES: equity_fund_unit
+  LIQUIDBEES: other_fund_unit
+
+# Capital-gains tax on equity on which STT has been paid (shares and equity-fund units).
 # Finance Act 2024 raised both rates and the LTCG exemption, effective for transfers from 2024-07-23.
 tax:
   stcg_percent:                                   # holding <= 12 months

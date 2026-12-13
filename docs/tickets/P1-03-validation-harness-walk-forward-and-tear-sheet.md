@@ -10,15 +10,12 @@
 
 One command decides whether a strategy may move on.
 
-## Prerequisite: the cost table must reach back over the gate window
+## Prerequisite: what the cost table covers
 
-`qp.validation.costs.charges()` raises `CostsError` for any date before **2023-07-01** (the
-earliest `exchange_fee` block; ADR 0015 Consequences). The walk-forward in this ticket runs over
-`config/validation.yaml`'s `min_history_years: 12` and its three `must_include_periods`
-(2008-09, 2020, 2022), every one of which is in that gap, so the harness will raise on its first
-pre-2023 trade. **Do not work around it** by skipping those sessions, defaulting a rate or
-catching the error — that would hand back a tear sheet computed on partial costs. Finish ticket
-**P0-16** (backfill the dated table from circulars) first, or stop and tell the owner.
+`qp.validation.costs.charges()` prices from **2005-09-20** (P0-16, ADR 0019); some periods use
+assumed rates. `tax()` starts at 2008-04-01 (short-term) and 2018-04-01 (long-term), so sourced
+tax blocks are needed before an after-tax run covers the 2008 window. Tax on a non-equity fund
+(LIQUIDBEES) is not modelled.
 
 ## Acceptance criteria
 
@@ -34,6 +31,10 @@ catching the error — that would hand back a tear sheet computed on partial cos
 - [ ] Parameter perturbation ±20% run automatically
 - [ ] Tear sheet (HTML + JSON) with every backtest-gate rule marked pass/fail
 - [ ] Exit code 0 only if every gate passes
+
+- [ ] The tear sheet names every assumed rate a result used (`Charges.assumed`, ADR 0019).
+- [ ] A gate that passes on data before 2019-10-01 is re-run at 0.50% brokerage a side, and both
+      results are shown.
 
 ## Real-data check
 

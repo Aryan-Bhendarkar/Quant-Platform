@@ -1,7 +1,8 @@
 # Proposal: assumed rates where no source was found (P0-16)
 
 - Date: 2026-12-13
-- Status: **waiting for the owner. Nothing here is in the cost table.**
+- Status: applied 2026-12-13 as ADR 0019, which records what changed: the owner lives in
+  Karnataka (statute found, so stamp duty is sourced) and the SEBI ceiling used is 0.01%.
 - If approved: a new ADR records it, blocks carry `verification: assumed`, `rate_verification()`
   reports it, and every result priced with one must say so (acceptance criterion on P1-03/P1-09).
 

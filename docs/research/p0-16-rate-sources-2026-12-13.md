@@ -73,3 +73,33 @@ table keeps Rs 20 for 2015-09-28 to 2017-03-31, the higher cost.
 
 The earlier table's Rs 10 from 2013-04-01 had no citation and disagrees with these sources
 from 2014-05-23 to 2019-03-31. No result used it: nothing before 2020-07-01 could be priced.
+
+## Karnataka stamp duty (checked 2026-12-13)
+
+`QP_DATA_DIR/raw/stamp/karnataka-stamp-act-1957-prs.pdf`, from
+<https://prsindia.org/files/bills_acts/acts_states/karnataka/1957/1957KR34.pdf>, SHA-256
+`e63d47604548612615c9d795b07a9509a137776f1d31ffd8a312f739891eb21a`. PRS calls it unverified
+against the Gazette.
+
+- Article 37(b), older text (p.68): a broker's note of a share purchase or sale, "One rupee for
+  every rupees ten thousand or part thereof". The substitution that inserted it is not dated in
+  the file; none of the appended 2001 to 2009 amending Acts changes Article 37.
+- Karnataka Act 8 of 2010, in force 2010-04-01: substitutes Article 37; same rate for shares,
+  "subject to a maximum of fifty rupees". The cap is not applied.
+- Act 15 of 2012 adds currencies to clause (a) only.
+- The PRS file names Acts 3 and 16 of 2015 but shows no change from them to Article 37.
+- Karnataka Act 17 of 2017, in force 2017-04-01: clause (b) becomes "Thirty paise for every ten
+  thousand or part thereof on the value of such security". Read at
+  <https://indiankanoon.org/doc/164989830/> (non-official, last updated 2019-12-31), saved as
+  `raw/stamp/karnataka-stamp-act-indiankanoon.html`, SHA-256
+  `a72e0e6673ae9957ac3692c37636957cce1151d0d227cbf64f2ad6a4a43e70da`. Not checked against the
+  Gazette, and nothing read covers January to June 2020.
+
+## STT on fund units
+
+F&A/6164, F&A/7526 and FATAX/20990 give one rate for "an equity share in a company or a unit of
+equity oriented fund". FATAX/23500 separates them from 2013-06-01: unit purchase NIL, sale
+0.001%. For non-equity funds, the STT Rules 2004 transaction codes name only shares and
+equity-fund units (<https://indiankanoon.org/doc/35003869/>), and
+<https://ies.gov.in/arthapedia/concept/securities-transaction-tax-stt> states STT does not
+apply to them. The Act's text (sections 97 and 98) was not reachable.
