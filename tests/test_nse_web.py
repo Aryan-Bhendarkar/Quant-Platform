@@ -461,6 +461,9 @@ def test_a_url_with_no_file_name_needs_one_given(clock: FakeClock, tmp_path: Pat
         "C:escape.pdf",
         ".hidden",
         "x" * 200,
+        "manifest_nse.csv",  # would overwrite the cache's own audit log
+        "MANIFEST_NSE.CSV",  # Windows compares names case-insensitively
+        "CMTR71775.pdf.part",  # would collide with an in-flight download
     ],
 )
 def test_a_given_name_cannot_escape_the_cache_folder(

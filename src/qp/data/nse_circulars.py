@@ -71,12 +71,29 @@ COST_SUBJECT: Final = re.compile(
 # desks over 20 years; `faac` and `fatax` issue most of the older ones. The subject line says which
 # segment a charge applies to, and that is what actually matters.
 NON_CASH_SUBJECT: Final = re.compile(
-    r"futures\s+and\s+options|\bf\s*&\s*o\b|\bfno\b|derivative|\boptions?\s+contract"
-    r"|currency|commodit|electronic\s+gold|\begr\b|interest\s+rate\s+future"
-    r"|\bwdm\b|wholesale\s+debt|debt\s+segment|corporate\s+bond|\bslb\b"
+    r"futures\s+and\s+options|\bf\s*&\s*o\b|\bfno\b|derivative|\boptions?\b|\bfutures?\b"
+    r"|currency|commodit|electronic\s+gold|\begr\b|interest\s+rate"
+    r"|\bwdm\b|wholesale\s+debt|debt\s+(?:segment|market)|corporate\s+bond|\bslb\b"
     r"|securities\s+lending|mutual\s+fund|\bmfss\b|\bsme\b|offer\s+for\s+sale"
-    r"|negotiated\s+trade|tri[-\s]?party\s+repo",
+    r"|negotiated\s+trade|tri[-\s]?party\s+repo|annual\s+subscription"
+    r"|hang\s+seng|\bbees\b|gold\s+etf|global\s+indices|india\s+vix|\bnvix\b"
+    r"|akshaya\s+tritiya|dhanteras|muhurat",
     re.IGNORECASE,
+)
+
+# Desks that only ever set charges for something we do not trade. A denylist, not an allowlist:
+# an unrecognised department is kept, so a circular can never be dropped for coming from a desk
+# we have not seen before. (An allowlist would have dropped NSE/faac/6665 - see above.)
+NON_CASH_DEPARTMENTS: Final = frozenset(
+    {
+        "wdtr",  # wholesale debt market trading
+        "faop",  # futures and options
+        "cd",  # currency derivatives
+        "cdtr",
+        "com",  # commodities
+        "comtr",
+        "nmf",  # mutual fund service system
+    }
 )
 
 
@@ -99,15 +116,24 @@ class Circular:
     url: str
 
     @property
+    def identity(self) -> str:
+        """What makes two rows the same circular. The display number, not the URL: NSE sometimes
+        returns the same circular with a `null` link, and the same number never pointed at two
+        different files in any sample taken."""
+        return self.display_no or f"{self.department}/{self.number}"
+
+    @property
     def matches_cost(self) -> bool:
         """The subject announces a charge change."""
         return bool(COST_SUBJECT.search(self.subject))
 
     @property
     def is_cash_equity(self) -> bool:
-        """The subject does not name a segment we do not trade. A subject that names no segment at
-        all counts as in scope: the PDF has to be read to find out, and reading one PDF too many is
-        cheaper than missing a rate boundary."""
+        """The subject does not name a segment we do not trade, and the desk is not one that only
+        serves such a segment. A subject naming no segment at all counts as in scope: the PDF has
+        to be read to find out, and reading one PDF too many is cheaper than missing a boundary."""
+        if self.department in NON_CASH_DEPARTMENTS:
+            return False
         return not NON_CASH_SUBJECT.search(self.subject)
 
     def as_row(self) -> dict[str, str]:
@@ -127,9 +153,21 @@ def _day(value: object, fmt: str, what: str) -> date:
         raise CircularsError(f"{what}: {value!r} is not a date in {fmt}") from error
 
 
+NULL_LINK = re.compile(r"null\d*\.null$|/null$", re.IGNORECASE)
+
+
 def _row(entry: dict[str, Any]) -> Circular:
+    """One index row. A row whose link NSE filled in with the string "null" keeps its identity
+    but loses its link: the circular exists, the PDF just cannot be addressed from this row.
+
+    Measured 2026-12-13: circulars 75950 and 77812 each came back twice in the same search, once
+    as NMF75950.zip / CML77812.pdf and once as null75950.null / null77812.null. Keying on the URL
+    would count one circular as two and then try to download a URL that cannot resolve."""
     url = str(entry.get("circFilelink") or "")
-    if not url.startswith("https://") or not is_nse(url):
+    file_name = str(entry.get("circFilename") or "")
+    if NULL_LINK.search(url) or file_name.lower() in {"", "null"}:
+        url, file_name = "", ""
+    elif not url.startswith("https://") or not is_nse(url):
         raise CircularsError(f"circular {entry.get('circNumber')!r}: link is not an NSE URL: {url}")
     return Circular(
         number=str(entry.get("circNumber") or ""),
@@ -138,7 +176,7 @@ def _row(entry: dict[str, Any]) -> Circular:
         department=str(entry.get("fileDept") or "").lower(),
         category=str(entry.get("circCategory") or ""),
         subject=str(entry.get("sub") or ""),
-        file_name=str(entry.get("circFilename") or ""),
+        file_name=file_name,
         url=url,
     )
 
@@ -177,12 +215,29 @@ def index(transport: Any, start: date, end: date) -> list[Circular]:
     return rows
 
 
-def _windows(start: date, end: date, days: int) -> Iterator[tuple[date, date]]:
+OVERLAP_DAYS: Final = 3
+DEFAULT_PASSES: Final = 2
+# How many circulars may differ between a whole window and its two halves before the read
+# is treated as truncated rather than merely flaky. Measured 2026-12-13: exactly one
+# circular (NSE/CML/72481) came and went between reads of the same range, in both
+# directions on different attempts, out of ~5,821. A handful of flapping rows is a reason
+# to read twice and union; a large gap means the response was cut and nothing it returned
+# can be trusted.
+AUDIT_TOLERANCE: Final = 5
+
+
+def _windows(
+    start: date, end: date, days: int, overlap: int = OVERLAP_DAYS
+) -> Iterator[tuple[date, date]]:
+    """Consecutive windows that overlap by `overlap` days, so a circular sitting at a boundary
+    cannot fall between two reads. Duplicates are removed by the caller."""
     at = start
     while at <= end:
         stop = min(at + timedelta(days=days - 1), end)
         yield at, stop
-        at = stop + timedelta(days=1)
+        if stop >= end:
+            return
+        at = max(start, stop + timedelta(days=1) - timedelta(days=overlap))
 
 
 def search(
@@ -191,32 +246,47 @@ def search(
     end: date,
     *,
     window_days: int = DEFAULT_WINDOW_DAYS,
+    passes: int = DEFAULT_PASSES,
 ) -> list[Circular]:
-    """Every circular between `start` and `end`, walked in windows.
+    """Every circular between `start` and `end`, read in overlapping windows and unioned.
 
-    A window that comes back at `WINDOW_ROW_LIMIT` rows or more is split in half and re-read,
-    because the response carries no total and a truncated window would silently drop a rate
-    boundary. A single day still at the limit raises: better to stop than to return a list that
-    quietly misses a circular.
+    Deduplicated on the PDF URL, which is the circular's real identity. The index emits exact
+    duplicate rows — measured 2026-12-13, 2026 Q1 returned 1,644 rows for 1,441 distinct
+    circulars, and every repeated display number pointed at the same URL, so nothing is lost.
+
+    `passes` reads the whole range more than once and unions the results, because **one read can
+    silently omit a circular**: NSE/CML/72481 (late January 2026) came back in a full-year read
+    and not in the half-year read that covered January. There is no way to detect that from a
+    single response, so the only defence is to look twice. Windows also overlap by
+    `OVERLAP_DAYS`, so a circular at a boundary cannot fall between two reads.
+
+    A window at or above `WINDOW_ROW_LIMIT` rows is split and re-read in case NSE ever starts
+    capping a response; a single day still at the limit raises rather than returning a list that
+    might be short.
     """
+    if passes < 1:
+        raise CircularsError(f"passes={passes}: the range has to be read at least once")
     found: dict[str, Circular] = {}
-    pending = list(_windows(start, end, window_days))
-    while pending:
-        window_start, window_end = pending.pop(0)
-        rows = index(transport, window_start, window_end)
-        if len(rows) >= WINDOW_ROW_LIMIT:
-            if window_start == window_end:
-                raise CircularsError(
-                    f"{window_start} alone returns {len(rows)} rows, at or above the "
-                    f"{WINDOW_ROW_LIMIT}-row limit, so it may be truncated and cannot be split "
-                    "further. Stopping rather than returning a possibly incomplete list."
-                )
-            middle = window_start + (window_end - window_start) // 2
-            pending.insert(0, (window_start, middle))
-            pending.insert(1, (middle + timedelta(days=1), window_end))
-            continue
-        for row in rows:
-            found.setdefault(row.display_no or f"{row.department}{row.number}", row)
+    for _ in range(passes):
+        pending = list(_windows(start, end, window_days))
+        while pending:
+            window_start, window_end = pending.pop(0)
+            rows = index(transport, window_start, window_end)
+            if len(rows) >= WINDOW_ROW_LIMIT:
+                if window_start == window_end:
+                    raise CircularsError(
+                        f"{window_start} alone returns {len(rows)} rows, at or above the "
+                        f"{WINDOW_ROW_LIMIT}-row limit, so it may be truncated and cannot be "
+                        "split further. Stopping rather than returning a possibly short list."
+                    )
+                middle = window_start + (window_end - window_start) // 2
+                pending.insert(0, (window_start, middle))
+                pending.insert(1, (middle + timedelta(days=1), window_end))
+                continue
+            for row in rows:
+                seen = found.get(row.identity)
+                if seen is None or (not seen.url and row.url):
+                    found[row.identity] = row  # prefer the variant that has a usable link
     return sorted(found.values(), key=lambda c: (c.day, c.display_no))
 
 
@@ -235,17 +305,25 @@ def audit_window(transport: Any, start: date, end: date) -> dict[str, Any]:
     whole window missed, every result from a window that size is suspect.
     """
     middle = start + (end - start) // 2
-    whole = {c.display_no for c in index(transport, start, end)}
-    first = {c.display_no for c in index(transport, start, middle)}
-    second = {c.display_no for c in index(transport, middle + timedelta(days=1), end)}
-    halves = first | second
+    whole_rows = index(transport, start, end)
+    first = index(transport, start, middle)
+    second = index(transport, middle + timedelta(days=1), end)
+    whole = {c.identity for c in whole_rows}
+    halves = {c.identity for c in first} | {c.identity for c in second}
+    missing = sorted(halves - whole)
+    extra = sorted(whole - halves)
     return {
         "window": f"{start}..{end}",
-        "rows_whole": len(whole),
-        "rows_in_halves": len(halves),
-        "missing_from_whole": sorted(halves - whole),
-        "only_in_whole": sorted(whole - halves),
-        "agrees": halves == whole,
+        # raw rows and distinct circulars are different numbers: the index emits exact duplicates
+        "raw_rows_whole": len(whole_rows),
+        "circulars_whole": len(whole),
+        "raw_rows_in_halves": len(first) + len(second),
+        "circulars_in_halves": len(halves),
+        "missing_from_whole": missing,
+        "only_in_whole": extra,
+        "discrepancy": len(missing) + len(extra),
+        "agrees": not missing and not extra,
+        "truncated": len(missing) > AUDIT_TOLERANCE,
     }
 
 
@@ -273,24 +351,48 @@ def candidate_report(
         "## What was searched",
         "",
         f"- Years: {searched[0]}-{searched[-1]}" if searched else "- Years: none",
-        "- One request per year; the index returns a whole year in one response (no row cap",
-        "  observed up to 6,788 rows).",
-        "- Kept: subjects naming a charge, levy, duty or fee. Dropped: subjects naming a segment",
-        "  we do not trade (F&O, currency, commodity, EGR, WDM/debt, SLB, mutual fund, SME).",
-        "  Not filtered by department — that would have dropped NSE/faac/6665.",
+        f"- Each year read {DEFAULT_PASSES}x and unioned, in windows overlapping by",
+        f"  {OVERLAP_DAYS} days. The index returns a whole year in one response (no row cap seen",
+        "  up to 6,788 rows), but one read can omit a circular, so once is not enough.",
+        "- Kept: subjects naming a charge, levy, duty or fee, from any desk. Dropped: subjects",
+        "  naming a segment we do not trade (F&O, futures, options, currency, commodity, EGR,",
+        "  WDM/debt, SLB, mutual fund, SME, gold-ETF and festival waivers), and desks that only",
+        "  ever serve such a segment (wdtr, faop, cd, com, nmf).",
+        "- **Not** filtered by an allowlist of departments: that would have dropped",
+        "  NSE/faac/6665, the most relevant circular in the archive. The department filter is a",
+        "  denylist, so an unrecognised desk is kept.",
         "",
     ]
     if audit is not None:
-        verdict = "agree" if audit.get("agrees") else "**DISAGREE — results are suspect**"
+        if audit.get("truncated"):
+            verdict = "**the window was TRUNCATED — nothing it returned can be trusted**"
+        elif audit.get("discrepancy"):
+            verdict = (
+                "they differ by "
+                f"{audit['discrepancy']}, which is why each year is read more than once"
+            )
+        else:
+            verdict = "they agree"
         lines += [
             "## Completeness audit",
             "",
-            f"Window {audit.get('window')} read whole ({audit.get('rows_whole')} rows) and as two",
-            f"halves ({audit.get('rows_in_halves')} rows): the two {verdict}.",
+            f"Window {audit.get('window')} read whole ({audit.get('circulars_whole')} distinct "
+            f"circulars from {audit.get('raw_rows_whole')} rows) and as two halves "
+            f"({audit.get('circulars_in_halves')} from {audit.get('raw_rows_in_halves')}): "
+            f"{verdict}.",
+            "",
+            "Distinct circulars and raw rows are different numbers on purpose: the index emits",
+            "exact duplicate rows, and sometimes the same circular twice with the file name",
+            '"null" in one of them.',
             "",
         ]
         if missing := audit.get("missing_from_whole"):
-            lines += [f"Missing from the whole window: {missing}", ""]
+            lines += [
+                f"Seen in a half-window but not in the whole one: {missing}. **So this list "
+                "cannot be certified complete from this endpoint alone** — reading twice makes a "
+                "miss unlikely, not impossible.",
+                "",
+            ]
     lines += ["## Rows per year", "", "| Year | Circulars | Candidates |", "| --- | --- | --- |"]
     lines += [f"| {y} | {per_year[y][0]} | {per_year[y][1]} |" for y in searched]
     lines += [

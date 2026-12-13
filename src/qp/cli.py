@@ -106,14 +106,25 @@ def circulars_search(
     try:
         if audit:
             report = nse_circulars.audit_window(transport, date(last, 1, 1), today)
-            if not report.get("agrees"):
-                typer.echo(f"FAILED: the completeness audit disagrees: {report}", err=True)
+            if report["truncated"]:
+                # a large gap means the response was cut, and nothing it returned can be trusted
+                typer.echo(f"FAILED: the window looks truncated: {report}", err=True)
                 raise typer.Exit(1)
+            if report["discrepancy"]:
+                typer.echo(
+                    f"note: {report['discrepancy']} circular(s) differ between a whole window "
+                    "and its halves, so one read can omit one: "
+                    f"{report['missing_from_whole'] + report['only_in_whole']}. Reading each year "
+                    f"{nse_circulars.DEFAULT_PASSES}x and unioning, and the candidate list cannot "
+                    "be certified complete from this endpoint alone."
+                )
         for year in range(from_year, last + 1):
-            if nse_web.requests_left() < 2:  # noqa: PLR2004 (leave room to finish cleanly)
+            if nse_web.requests_left() < nse_circulars.DEFAULT_PASSES + 1:
                 typer.echo(f"stopped before {year}: this run's NSE budget is spent", err=True)
                 break
-            rows = nse_circulars.index(transport, date(year, 1, 1), min(date(year, 12, 31), today))
+            rows = nse_circulars.search(
+                transport, date(year, 1, 1), min(date(year, 12, 31), today), window_days=366
+            )
             hits = nse_circulars.cost_candidates(rows)
             per_year[year] = (len(rows), len(hits))
             candidates.extend(hits)

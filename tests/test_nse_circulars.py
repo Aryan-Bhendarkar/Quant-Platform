@@ -160,7 +160,7 @@ def test_a_window_at_the_row_limit_is_split() -> None:
         ("16-02-2008", "31-03-2008"): [entry("a2", "20080301")],
     }
     fake = FakeIndex(rows)
-    found = search(fake, D(2008, 1, 1), D(2008, 3, 31), window_days=91)
+    found = search(fake, D(2008, 1, 1), D(2008, 3, 31), window_days=91, passes=1)
     assert [c.number for c in found] == ["a1", "a2"]
     assert len(fake.asked) == 3, "the full window, then both halves"
 
@@ -169,20 +169,61 @@ def test_a_single_day_still_at_the_limit_stops_the_search() -> None:
     full = [entry(str(n), "20080115") for n in range(WINDOW_ROW_LIMIT)]
     fake = FakeIndex({("15-01-2008", "15-01-2008"): full})
     with pytest.raises(CircularsError, match="cannot be split"):
-        search(fake, D(2008, 1, 15), D(2008, 1, 15), window_days=1)
+        search(fake, D(2008, 1, 15), D(2008, 1, 15), window_days=1, passes=1)
 
 
 def test_the_whole_range_is_covered_by_the_windows() -> None:
     fake = FakeIndex({})
-    search(fake, D(2008, 1, 1), D(2008, 12, 31), window_days=92)
+    search(fake, D(2008, 1, 1), D(2008, 12, 31), window_days=92, passes=1)
     asked = fake.asked
     assert asked[0][0] == "01-01-2008"
     assert asked[-1][1] == "31-12-2008"
-    # no gaps and no overlaps between consecutive windows
+    # consecutive windows must overlap, never leave a gap: a circular at a boundary came back in
+    # one read and not in another, so a seam is a place a rate boundary can hide
     for before, after in pairwise(asked):
         end = datetime.strptime(before[1], "%d-%m-%Y").date()  # noqa: DTZ007
         start = datetime.strptime(after[0], "%d-%m-%Y").date()  # noqa: DTZ007
-        assert start == end + timedelta(days=1), (before, after)
+        assert start <= end, f"gap between {before} and {after}"
+        assert end - start < timedelta(days=nc.OVERLAP_DAYS + 1)
+
+
+def test_the_range_is_read_more_than_once_by_default() -> None:
+    """One read can silently omit a circular (NSE/CML/72481, late January 2026, came back in a
+    full-year read and not in the half-year read covering January). Nothing in a single response
+    reveals that, so the range is read twice and the results unioned."""
+    fake = FakeIndex({})
+    search(fake, D(2008, 1, 1), D(2008, 3, 31), window_days=366)
+    assert len(fake.asked) == 2, "read twice by default"
+
+
+def test_a_circular_only_one_pass_sees_is_still_found() -> None:
+    class Flaky:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def get_json(self, url: str) -> Any:
+            self.n += 1
+            rows = [entry("1", "20080115")]
+            if self.n > 1:  # the second read sees one the first did not
+                rows.append(entry("2", "20080220"))
+            return {"fromDate": "01-01-2008", "toDate": "31-03-2008", "data": rows}
+
+    found = search(Flaky(), D(2008, 1, 1), D(2008, 3, 31), window_days=366)
+    assert [c.number for c in found] == ["1", "2"]
+
+
+def test_exact_duplicate_rows_collapse_to_one_circular() -> None:
+    """The index emits exact duplicates: 2026 Q1 returned 1,644 rows for 1,441 circulars, every
+    repeated display number pointing at the same URL."""
+    same = entry("1", "20080115")
+    rows = {("01-01-2008", "31-03-2008"): [same, dict(same), dict(same)]}
+    found = search(FakeIndex(rows), D(2008, 1, 1), D(2008, 3, 31), window_days=366, passes=1)
+    assert len(found) == 1
+
+
+def test_at_least_one_pass_is_required() -> None:
+    with pytest.raises(CircularsError, match="at least once"):
+        search(FakeIndex({}), D(2008, 1, 1), D(2008, 3, 31), passes=0)
 
 
 def test_the_same_circular_in_two_windows_is_counted_once() -> None:
@@ -324,8 +365,25 @@ def test_the_completeness_audit_notices_a_truncated_window() -> None:
     report = audit_window(FakeIndex(rows), D(2008, 1, 1), D(2008, 12, 31))
     assert report["agrees"] is False
     assert report["missing_from_whole"] == ["NSE/CMTR/2"]
-    assert report["rows_whole"] == 1
-    assert report["rows_in_halves"] == 2
+    assert report["circulars_whole"] == 1
+    assert report["circulars_in_halves"] == 2
+    assert report["discrepancy"] == 1
+    assert report["truncated"] is False, "one flapping row is flaky, not truncated"
+
+
+def test_a_large_gap_is_truncation_not_flakiness() -> None:
+    """One circular coming and going between reads of the same range was measured and is
+    tolerated by reading twice. A whole chunk missing means the response was cut, and then
+    nothing it returned can be trusted."""
+    many = [entry(str(100 + n), "20081101") for n in range(nc.AUDIT_TOLERANCE + 1)]
+    rows = {
+        ("01-01-2008", "31-12-2008"): [entry("1", "20080115")],
+        ("01-01-2008", "01-07-2008"): [entry("1", "20080115")],
+        ("02-07-2008", "31-12-2008"): many,
+    }
+    report = audit_window(FakeIndex(rows), D(2008, 1, 1), D(2008, 12, 31))
+    assert report["truncated"] is True
+    assert report["discrepancy"] == nc.AUDIT_TOLERANCE + 1
 
 
 def test_the_completeness_audit_passes_a_complete_window() -> None:
@@ -367,20 +425,103 @@ def test_the_report_says_nothing_has_been_read_yet() -> None:
     assert "What the owner has to decide" in text
 
 
-def test_the_report_shouts_when_the_audit_disagreed() -> None:
-    audit = {
+def _audit(**over: Any) -> dict[str, Any]:
+    base = {
         "window": "2026-01-01..2026-12-13",
-        "rows_whole": 10,
-        "rows_in_halves": 11,
+        "circulars_whole": 10,
+        "circulars_in_halves": 11,
+        "raw_rows_whole": 12,
+        "raw_rows_in_halves": 13,
         "missing_from_whole": ["NSE/CMTR/9"],
+        "only_in_whole": [],
+        "discrepancy": 1,
         "agrees": False,
+        "truncated": False,
     }
-    text = nc.candidate_report([], per_year={2026: (10, 0)}, audit=audit, today=D(2026, 12, 13))
-    assert "DISAGREE" in text
+    return base | over
+
+
+def test_the_report_names_a_circular_a_single_read_missed() -> None:
+    """One read omitting a circular is the limitation a reader has to carry away, so the report
+    names it and says the list cannot be certified complete."""
+    text = nc.candidate_report([], per_year={2026: (10, 0)}, audit=_audit(), today=D(2026, 12, 13))
     assert "NSE/CMTR/9" in text
+    assert "cannot be certified complete" in text
+    assert "read more than once" in text
+    assert "TRUNCATED" not in text, "one flapping circular is not truncation"
+
+
+def test_the_report_shouts_when_the_window_was_truncated() -> None:
+    text = nc.candidate_report(
+        [],
+        per_year={2026: (10, 0)},
+        audit=_audit(truncated=True, discrepancy=9),
+        today=D(2026, 12, 13),
+    )
+    assert "TRUNCATED" in text
+    assert "nothing it returned can be trusted" in text
+
+
+def test_the_report_says_so_when_the_audit_agreed() -> None:
+    text = nc.candidate_report(
+        [],
+        per_year={2026: (10, 0)},
+        audit=_audit(missing_from_whole=[], discrepancy=0, agrees=True),
+        today=D(2026, 12, 13),
+    )
+    assert "they agree" in text
+    assert "cannot be certified complete" not in text
 
 
 def test_a_circular_without_a_link_is_not_downloaded(tmp_path: Path) -> None:
     circular = Circular("1", "NSE/CMTR/1", D(2008, 1, 15), "cmtr", "Trading", "x", "x.pdf", "")
     with pytest.raises(CircularsError, match="no file link"):
         nc.download(FakeIndex(), circular, tmp_path)
+
+
+# --- NSE's own null links ----------------------------------------------------------------------
+
+
+def test_a_null_link_keeps_the_circular_but_drops_the_link() -> None:
+    """Measured: circulars 75950 and 77812 each came back once with a real file name and once as
+    null75950.null. The circular exists either way; only the link is unusable."""
+    row = nc._row(
+        {
+            "cirDate": "20260825",
+            "circDisplayNo": "NSE/NMF/75950",
+            "circFilelink": f"{ARCHIVE}/null75950.null",
+            "circFilename": "null",
+            "circNumber": "75950",
+            "fileDept": "nmf",
+            "sub": "Revision in transaction charges",
+        }
+    )
+    assert row.url == ""
+    assert row.file_name == ""
+    assert row.identity == "NSE/NMF/75950"
+
+
+def test_the_same_circular_with_and_without_a_link_is_one_circular() -> None:
+    """Keying on the URL would count it twice and then try to download a URL that cannot
+    resolve."""
+    good = entry("75950", "20260825", dept="nmf")
+    broken = good | {"circFilelink": f"{ARCHIVE}/null75950.null", "circFilename": "null"}
+    rows = {("01-01-2026", "31-12-2026"): [broken, good]}
+    found = search(FakeIndex(rows), D(2026, 1, 1), D(2026, 12, 31), window_days=366, passes=1)
+    assert len(found) == 1
+    assert found[0].url.endswith("NMF75950.pdf"), "the usable link wins whichever order they come"
+
+
+def test_the_usable_link_wins_in_either_order() -> None:
+    good = entry("75950", "20260825", dept="nmf")
+    broken = good | {"circFilelink": f"{ARCHIVE}/null75950.null", "circFilename": "null"}
+    for order in ([good, broken], [broken, good]):
+        rows = {("01-01-2026", "31-12-2026"): list(order)}
+        [found] = search(FakeIndex(rows), D(2026, 1, 1), D(2026, 12, 31), window_days=366, passes=1)
+        assert found.url.endswith("NMF75950.pdf")
+
+
+def test_a_link_on_another_host_is_still_a_refusal() -> None:
+    """A null link is NSE's own data quality; a link somewhere else is a shape change."""
+    with pytest.raises(CircularsError, match="not an NSE URL"):
+        nc._row(entry("13", "20080115", link="https://files.example.net/CMTR13.pdf"))

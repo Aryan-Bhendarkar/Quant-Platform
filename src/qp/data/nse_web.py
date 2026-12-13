@@ -348,6 +348,13 @@ def _cache_target(folder: Path, name: str, url: str) -> Path:
             f"refusing {name!r} as a file name for {url!r}: a cached name may only hold letters, "
             "digits, dot, dash and underscore, and may not be '.' or '..'"
         )
+    # A remote name must not be able to take over a file the cache keeps for itself: the audit
+    # manifest, or an in-flight ".part". Windows compares names case-insensitively, so so do we.
+    lowered = name.lower()
+    if lowered == MANIFEST_NAME.lower() or lowered.endswith(".part"):
+        raise ValueError(
+            f"refusing {name!r} for {url!r}: the cache keeps that name for its own use"
+        )
     target = folder / name
     if target.parent.resolve() != folder.resolve():  # belt and braces behind the pattern
         raise ValueError(f"refusing {name!r}: it would land outside {folder}")
