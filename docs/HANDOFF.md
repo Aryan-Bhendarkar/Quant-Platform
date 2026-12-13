@@ -3,7 +3,14 @@
 Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "Status" and
 "Last session" sections at the end of every session (`/continue` does this).
 
-## Status (2026-12-12)
+## Status (2026-12-13)
+
+- **P0-11 built, in review** (`ticket/P0-11-security-master`, stacked on the P0-10 PR; merge after it):
+  `qp data security-master`, tables in `A:\qp-data\reference\security_master\`. 4,110 securities,
+  600 rename chains, 457 delisted. **Real-data check fails:** 17.67% of 2005-01-03 traded value is
+  `unknown` (mergers are in no downloaded file); top 41 tickers by value would close it, each
+  needing a sourced row in `src/qp/data/security_events.csv`. Evidence:
+  `docs/research/p0-11-security-master-2026-12-13.md`.
 
 - **P0-10 built, in review** (`ticket/P0-10-inbox-importer`): `qp data inbox` and `qp data todo`.
   The owner's real drop into `A:\qp-data\inbox\` is still untested (inbox was empty).
@@ -32,7 +39,7 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 1. ~~**P0-10** inbox importer and `qp data todo`~~ built, in review. The 222 files
    already in `A:\qp-data\raw\` are filed; the importer must accept that layout.
 2. **P0-12** in review (history imported).
-3. **P0-11** security master.
+3. ~~**P0-11** security master~~ built, in review (unknown-share check open, see Status).
 4. **P0-13** verification. Needs the owner's ~60 downloads: generate the list, then stop and ask.
 5. **P0-15** liquidity universe and SURVIVOR_ONLY stamp; then P0-05, P0-06 (reduced), P0-08.
 6. ~~**P0-03** cost model~~ — merged (PR #9). Next in that line is **P0-16** (backfill the cost
@@ -84,6 +91,11 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 - Optional: India VIX before 2010-07-19, if NSE offers it.
 
 ## Last session
+
+- 2026-12-13 (Claude Code, P0-11): built `src/qp/data/security_master.py` and the CLI command.
+  Links only with evidence (same ISIN, symbol-change row the prices support, third-party ISIN
+  history); everything else stays unlinked and counted. Point-in-time views hide later ends,
+  statuses and names; leakage tests were broken on purpose and fail as they should.
 
 - 2026-12-12 (Claude Code, P0-10): built `src/qp/data/inbox.py`, `qp data inbox`, `qp data todo`,
   tagged `docs/owner-downloads.md`. Accepts the hand-filed layout (verified on all 222 files).
