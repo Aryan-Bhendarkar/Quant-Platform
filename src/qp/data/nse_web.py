@@ -1,65 +1,142 @@
 """The only permitted route to NSE and NSE Indices websites (ADR 0017).
 
 ADR 0017 allows automated requests to NSE's own sites at a polite rate: at most
-`MAX_REQUESTS_PER_MINUTE` requests, one at a time, never concurrently, with every file cached so
-it is never fetched twice. This module is where that rate lives. No other module may call
-`urllib`, `httpx` or a browser tool against an NSE host, and `tests/test_nse_web.py` checks that.
+`MAX_REQUESTS_PER_MINUTE` requests, one at a time, never concurrently, at most
+`MAX_REQUESTS_PER_RUN` in one command run, with every file cached so it is never fetched twice.
+This module is where that rate lives. No other module may call `urllib`, `httpx` or a browser
+tool against an NSE host, and `tests/test_nse_web.py` checks that.
 
-`ThrottledTransport` wraps any `qp.data.third_party.Transport` and:
+Use it through `nse_transport()` and `fetch()`:
 
-- sleeps until at least `min_interval_seconds` has passed since the previous NSE request;
-- counts requests and refuses to exceed `max_requests` in one run, so a loop with a bad exit
-  condition stops instead of hammering;
-- turns a refusal (HTTP 401, 403, 429, or a redirect to a captcha) into `NseBlockedError`, which
-  callers must not catch and retry: a block is a stop, and the session reports it to the owner;
-- leaves non-NSE hosts alone, so the same wrapper can sit in front of a transport that also talks
-  to GitHub or Hugging Face without slowing those down.
+    transport = nse_transport()                       # paced, budgeted, honest User-Agent
+    index = transport.get_json(CIRCULAR_INDEX)        # waits its turn
+    path = fetch(transport, url, data_dir)            # cached; no request if we hold the file
 
-The clock and sleep are injected so tests never wait.
+Three things are deliberate, because each was a way the limit could have been defeated:
+
+- **The pacing state is process-wide, not per object.** ADR 0017's budget is per *command run*.
+  A per-instance counter would have let two loops in two functions hit NSE at full speed while
+  each believed it was inside the budget, and `nse_transport()` returns a cached singleton for
+  the same reason.
+- **The clock and sleep are module-private.** They are a test seam, not constructor arguments:
+  a public `sleep=` would have let any caller disable the limiter in one line while still
+  "going through nse_web".
+- **A refusal is a stop, including an HTTP 200 refusal.** NSE serves its interstitial and
+  "resource not found" pages as HTML with status 200, so a body that is too small, or that does
+  not start with the magic bytes its extension promises, or JSON that does not parse, raises
+  `NseBlockedError` as well. Redirects are refused outright rather than followed, because a
+  followed redirect leaves the host check behind.
+
+`NseBlockedError` must not be caught and retried. A block is not transient: stop the run, write
+it under "Blocked" in `docs/HANDOFF.md`, and let the owner fetch the file by hand.
 """
 
+import csv
+import hashlib
+import json
+import os
+import threading
 import time
 import urllib.error
+import urllib.request
 from collections.abc import Callable
+from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, ClassVar, Final
 from urllib.parse import urlsplit
 
 from qp.data.third_party import Transport, UrllibTransport
 
-# ADR 0017 clause 2. A change to these needs a new ADR, not an argument in a function.
+# ADR 0017 clause 2. A change to these needs a new ADR, not an argument at a call site.
 MAX_REQUESTS_PER_MINUTE: Final = 4
 MIN_INTERVAL_SECONDS: Final = 60.0 / MAX_REQUESTS_PER_MINUTE
 MAX_REQUESTS_PER_RUN: Final = 60
 
-# ADR 0017 clause 1. Note the two TLDs: the circular index is served from nseindia.com but its
-# file links point at nsearchives.nseindia.in.
+# ADR 0017 clause 1. Both TLDs are real: the circular index is served from www.nseindia.com and
+# its PDFs from nsearchives.nseindia.com, while the index's own `circFilelink` values point at
+# nsearchives.nseindia.in. Anything outside this set is refused by `_NseUrllibTransport`, so an
+# NSE host we have not listed fails loudly instead of being fetched unpaced.
 NSE_DOMAINS: Final = frozenset({"nseindia.com", "nseindia.in", "niftyindices.com"})
 
 # NSE's official MCP server is a different service under the same domain, with its own documented
-# limit of <= 1 call per second (ADR 0017 leaves it unchanged, `qp.data.nse_mcp` implements it).
+# limit of <= 1 call per second (ADR 0017 leaves it unchanged; `qp.data.nse_mcp` implements it).
 # Pacing it at 4 requests a minute would break it, so it is not an ADR 0017 host.
-NOT_WEBSITE_HOSTS: Final = frozenset({"mcp.nseindia.in"})
-
-# ADR 0017 clause 5: one stable, honest identity. Never a browser's.
-USER_AGENT: Final = "qp-data/1.0 (personal research; low rate)"
+MCP_HOST: Final = "mcp.nseindia.in"
 
 # ADR 0017 clause 6.
 BLOCKED_STATUSES: Final = frozenset({401, 403, 429, 451})
+# NSE's block and "resource not found" pages are small HTML documents served with status 200.
+# The smallest real file seen so far is a 176 KB circular PDF.
+MIN_BODY_BYTES: Final = 2048
+MAGIC_BYTES: Final = {".pdf": b"%PDF", ".zip": b"PK\x03\x04", ".xlsx": b"PK\x03\x04"}
 
 RAW_SUBDIR: Final = "nse"
+MANIFEST_NAME: Final = "manifest_nse.csv"
+MANIFEST_COLUMNS: Final = ["path", "url", "bytes", "sha256", "retrieved_at"]
+
+
+def _user_agent() -> str:
+    """ADR 0017 clause 5: one stable, honest identity, carrying our real version."""
+    try:
+        installed = version("qp")
+    except PackageNotFoundError:  # pragma: no cover - running from a source tree
+        installed = "0"
+    return f"qp-data/{installed} (personal research; low rate)"
+
+
+USER_AGENT: Final = _user_agent()
 
 
 class NseBlockedError(Exception):
     """NSE refused the request. Do not retry, back off or change headers: stop and tell the owner.
 
-    Raised for HTTP 401, 403, 429 and 451. Callers may let it propagate or add context, but must
-    not treat it as transient (ADR 0017 clause 6).
+    Raised for HTTP 401, 403, 429 and 451, for a redirect, and for a status-200 body that is not
+    what was asked for (ADR 0017 clause 6). Callers may add context, but must never treat it as
+    transient.
     """
 
 
 class NseBudgetError(Exception):
-    """This run has already made `max_requests` NSE requests; nothing further was sent."""
+    """This run has already made `MAX_REQUESTS_PER_RUN` NSE requests; nothing further was sent."""
+
+
+class NseConcurrencyError(Exception):
+    """Two NSE requests overlapped. ADR 0017 clause 2 allows exactly one at a time."""
+
+
+# --- process-wide pacing state -----------------------------------------------------------------
+# Module level on purpose: the budget in ADR 0017 is per command run, not per object.
+
+_guard = threading.Lock()
+_last_request: float | None = None
+_requests_made = 0
+_budget = MAX_REQUESTS_PER_RUN
+
+# Test seam. Private: a public `sleep=` argument would be a one-line way to disable the limiter.
+_monotonic: Callable[[], float] = time.monotonic
+_sleep: Callable[[float], None] = time.sleep
+
+
+def requests_made() -> int:
+    return _requests_made
+
+
+def requests_left() -> int:
+    return _budget - _requests_made
+
+
+def reset_run_budget(limit: int = MAX_REQUESTS_PER_RUN) -> None:
+    """Start a new command run's budget. `limit` may only be lowered, never raised past the ADR."""
+    global _last_request, _requests_made, _budget  # noqa: PLW0603 (per-run, process-wide)
+    if not 1 <= limit <= MAX_REQUESTS_PER_RUN:
+        raise ValueError(
+            f"limit={limit} is outside 1..{MAX_REQUESTS_PER_RUN} NSE requests per run "
+            "(ADR 0017 clause 2); raising it needs a new ADR"
+        )
+    _last_request = None
+    _requests_made = 0
+    _budget = limit
 
 
 def is_nse(url: str) -> bool:
@@ -67,7 +144,7 @@ def is_nse(url: str) -> bool:
     server, which has its own limit. Matches on the host only, so a lookalike such as
     `nseindia.com.example.net` does not match."""
     host = (urlsplit(url).hostname or "").lower().rstrip(".")
-    if host in NOT_WEBSITE_HOSTS:
+    if host == MCP_HOST or host.endswith(f".{MCP_HOST}"):
         return False
     return any(host == domain or host.endswith(f".{domain}") for domain in NSE_DOMAINS)
 
@@ -77,98 +154,215 @@ def raw_dir(data_dir: Path) -> Path:
     return data_dir / "raw" / RAW_SUBDIR
 
 
+# --- the throttle ------------------------------------------------------------------------------
+
+
+class _Turn:
+    """Holds the single NSE slot for the length of one request: paces it, counts it against the
+    run budget, and raises rather than queueing if another request is already in flight."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def __enter__(self) -> "_Turn":
+        global _last_request, _requests_made  # noqa: PLW0603 (per-run, process-wide)
+        if not _guard.acquire(blocking=False):
+            raise NseConcurrencyError(
+                f"another NSE request is already in flight; {self.url} was not sent. ADR 0017 "
+                "clause 2 allows one at a time: do the requests in sequence, not in threads."
+            )
+        try:
+            if _requests_made >= _budget:
+                raise NseBudgetError(
+                    f"{_budget} NSE requests already made in this run; stopping before "
+                    f"{self.url} (ADR 0017 clause 2). Split the work across runs."
+                )
+            while _last_request is not None:
+                waited = _monotonic() - _last_request
+                if waited >= MIN_INTERVAL_SECONDS:
+                    break
+                _sleep(MIN_INTERVAL_SECONDS - waited)
+            _last_request = _monotonic()
+            _requests_made += 1
+        except BaseException:
+            _guard.release()
+            raise
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        _guard.release()
+
+
+def _blocked(url: str, why: str) -> NseBlockedError:
+    return NseBlockedError(
+        f"NSE refused {url}: {why}. Stop: do not retry, back off or change headers (ADR 0017 "
+        "clause 6). Write it under 'Blocked' in docs/HANDOFF.md and let the owner fetch the file "
+        "by hand."
+    )
+
+
+def _check_body(url: str, destination: Path, size: int) -> None:
+    """A status-200 block page is still a block. NSE serves its interstitial and not-found pages
+    as small HTML documents with status 200, so size and magic bytes decide, not the status."""
+    if size < MIN_BODY_BYTES:
+        raise _blocked(url, f"the body is {size} bytes, below {MIN_BODY_BYTES} (a block page?)")
+    expected = MAGIC_BYTES.get(Path(urlsplit(url).path).suffix.lower())
+    if expected is None:
+        return
+    with destination.open("rb") as handle:
+        start = handle.read(len(expected))
+    if start != expected:
+        raise _blocked(url, f"the body does not begin with {expected!r} (HTML instead of a file?)")
+
+
 class ThrottledTransport:
-    """A `Transport` that paces NSE requests. Not thread-safe by design: ADR 0017 requires one
-    request at a time, and a lock here would quietly make concurrent use look permitted."""
+    """A `Transport` that paces NSE requests against process-wide state.
 
-    def __init__(
-        self,
-        inner: Transport,
-        *,
-        min_interval_seconds: float = MIN_INTERVAL_SECONDS,
-        max_requests: int = MAX_REQUESTS_PER_RUN,
-        clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        if min_interval_seconds < MIN_INTERVAL_SECONDS:
-            raise ValueError(
-                f"min_interval_seconds={min_interval_seconds} is faster than ADR 0017's "
-                f"{MIN_INTERVAL_SECONDS} s ({MAX_REQUESTS_PER_MINUTE} requests/minute); "
-                "changing the budget needs a new ADR"
-            )
-        if max_requests > MAX_REQUESTS_PER_RUN:
-            raise ValueError(
-                f"max_requests={max_requests} is above ADR 0017's {MAX_REQUESTS_PER_RUN} "
-                "NSE requests per run"
-            )
+    Non-NSE hosts pass straight through, unpaced and uncounted, so the same wrapper can sit in
+    front of a transport that also talks to GitHub or Hugging Face. Use `nse_transport()` rather
+    than building one: its inner transport refuses any URL that is not an NSE host, which is what
+    keeps an unlisted NSE domain or a bare IP from being fetched unpaced.
+    """
+
+    def __init__(self, inner: Transport) -> None:
         self._inner = inner
-        self._min_interval = min_interval_seconds
-        self._max_requests = max_requests
-        self._clock = clock
-        self._sleep = sleep
-        self._last: float | None = None
-        self.requests_made = 0
-
-    @property
-    def requests_left(self) -> int:
-        return self._max_requests - self.requests_made
-
-    def _before(self, url: str) -> None:
-        if not is_nse(url):
-            return
-        if self.requests_made >= self._max_requests:
-            raise NseBudgetError(
-                f"{self._max_requests} NSE requests already made in this run; stopping before "
-                f"{url} (ADR 0017 clause 2). Split the work across runs."
-            )
-        now = self._clock()
-        if self._last is not None:
-            waited = now - self._last
-            if waited < self._min_interval:
-                self._sleep(self._min_interval - waited)
-        self._last = self._clock()
-        self.requests_made += 1
-
-    def _blocked(self, url: str, error: urllib.error.HTTPError) -> NseBlockedError:
-        return NseBlockedError(
-            f"NSE refused {url} with HTTP {error.code} {error.reason}. Stop: do not retry, "
-            "back off or change headers (ADR 0017 clause 6). Report it under 'Blocked' in "
-            "docs/HANDOFF.md and let the owner download the file by hand."
-        )
 
     def get_json(self, url: str) -> Any:
-        self._before(url)
-        try:
+        if not is_nse(url):
             return self._inner.get_json(url)
-        except urllib.error.HTTPError as error:
-            if is_nse(url) and error.code in BLOCKED_STATUSES:
-                raise self._blocked(url, error) from error
-            raise
+        with _Turn(url):
+            try:
+                return self._inner.get_json(url)
+            except urllib.error.HTTPError as error:
+                if error.code in BLOCKED_STATUSES:
+                    raise _blocked(url, f"HTTP {error.code} {error.reason}") from error
+                raise
+            except json.JSONDecodeError as error:
+                raise _blocked(url, "the body is not JSON (a block page?)") from error
 
     def download(self, url: str, destination: Path) -> tuple[str, int]:
-        self._before(url)
-        try:
+        if not is_nse(url):
             return self._inner.download(url, destination)
-        except urllib.error.HTTPError as error:
-            if is_nse(url) and error.code in BLOCKED_STATUSES:
-                raise self._blocked(url, error) from error
-            raise
+        with _Turn(url):
+            try:
+                digest, size = self._inner.download(url, destination)
+            except urllib.error.HTTPError as error:
+                if error.code in BLOCKED_STATUSES:
+                    raise _blocked(url, f"HTTP {error.code} {error.reason}") from error
+                raise
+            _check_body(url, destination, size)
+            return digest, size
+
+
+# --- the transport -----------------------------------------------------------------------------
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect from NSE is a stop. Following one leaves the host check behind: an NSE URL can
+    redirect to a captcha host (so a block would arrive as a 200 from somewhere else), and
+    urllib would follow an https -> http downgrade."""
+
+    def redirect_request(  # noqa: PLR0917 (urllib's signature)
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise _blocked(req.full_url, f"HTTP {code} redirect to {newurl}, which we do not follow")
 
 
 class _NseUrllibTransport(UrllibTransport):
-    """`UrllibTransport` with ADR 0017's honest identity. Never a browser's User-Agent."""
+    """`UrllibTransport` with ADR 0017's honest identity, no redirects, and NSE hosts only."""
 
     headers: ClassVar[dict[str, str]] = {"User-Agent": USER_AGENT}
+    opener: ClassVar[urllib.request.OpenerDirector] = urllib.request.build_opener(_NoRedirects())
+
+    def _request(self, url: str) -> urllib.request.Request:
+        if not is_nse(url):
+            raise NseBlockedError(
+                f"{url} is not an NSE website host. This transport only talks to "
+                f"{sorted(NSE_DOMAINS)}; use a plain UrllibTransport for anything else."
+            )
+        return super()._request(url)
 
 
-def nse_transport(
+_shared: ThrottledTransport | None = None
+
+
+def nse_transport() -> ThrottledTransport:
+    """The one transport every NSE caller uses. A singleton, so the pacing and the run budget
+    cannot be reset by building another one."""
+    global _shared  # noqa: PLW0603 (one transport per process, on purpose)
+    if _shared is None:
+        _shared = ThrottledTransport(_NseUrllibTransport())
+    return _shared
+
+
+# --- caching (ADR 0017 clause 4) ---------------------------------------------------------------
+
+
+def manifest_path(data_dir: Path) -> Path:
+    return raw_dir(data_dir) / MANIFEST_NAME
+
+
+def cached(data_dir: Path, name: str) -> Path | None:
+    """The cached file, if we already hold it. No request is made to find out."""
+    target = raw_dir(data_dir) / name
+    return target if target.is_file() else None
+
+
+def _record(  # noqa: PLR0917 (a manifest row; keyword-only at the one call site)
+    data_dir: Path, name: str, url: str, digest: str, size: int, when: datetime
+) -> None:
+    file = manifest_path(data_dir)
+    fresh = not file.exists()
+    with file.open("a", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=MANIFEST_COLUMNS)
+        if fresh:
+            writer.writeheader()
+        writer.writerow(
+            {
+                "path": name,
+                "url": url,
+                "bytes": size,
+                "sha256": digest,
+                "retrieved_at": when.astimezone(UTC).isoformat(),
+            }
+        )
+
+
+def fetch(
+    transport: Transport,
+    url: str,
+    data_dir: Path,
     *,
-    max_requests: int = MAX_REQUESTS_PER_RUN,
-    min_interval_seconds: float = MIN_INTERVAL_SECONDS,
-) -> ThrottledTransport:
-    """The transport every NSE caller should use. Callers never build their own."""
-    return ThrottledTransport(
-        _NseUrllibTransport(),
-        min_interval_seconds=min_interval_seconds,
-        max_requests=max_requests,
-    )
+    name: str | None = None,
+    now: datetime | None = None,
+) -> Path:
+    """Download `url` into the NSE cache and return the file, or return it without a request if
+    we already hold it (ADR 0017 clause 4). Every download appends a manifest row, so a run is
+    auditable afterwards: which file, from which URL, which hash, when."""
+    name = name or Path(urlsplit(url).path).name
+    if not name or "/" in name or name in {".", ".."}:
+        raise ValueError(f"cannot work out a file name from {url!r}; pass name=")
+    folder = raw_dir(data_dir)
+    target = folder / name
+    if target.is_file():
+        return target
+    folder.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".part")
+    try:
+        digest, size = transport.download(url, partial)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    on_disk = hashlib.sha256(partial.read_bytes()).hexdigest()
+    if on_disk != digest:
+        partial.unlink(missing_ok=True)
+        raise NseBlockedError(f"{url}: the file on disk does not match the hash of what we read")
+    os.replace(partial, target)
+    _record(data_dir, name, url, digest, size, now or datetime.now(UTC))
+    return target

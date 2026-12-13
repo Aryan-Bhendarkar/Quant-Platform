@@ -89,8 +89,11 @@ Easier:
 - The P0-13 reference files (delisted list, symbol and name changes, `EQUITY_L.csv`, corporate
   actions by year, trading holidays, `REG_IND`) become refreshable by the daily run instead of
   going stale between owner sessions.
-- Verification plans (`qp data verify-plan`, about 60 dated bhavcopy files) become a job rather
-  than an hour of clicking — still well inside clause 7 at 60 files.
+Explicitly **not** easier, to settle a question this ADR could otherwise be read as reopening:
+P0-13's ~60 dated verification bhavcopy files stay owner downloads. The request count is inside
+clause 2, but those files are the one category that would put NSE-sourced rows into
+`prices_daily`, and ADR 0014 keeps price history on the third-party route. `docs/owner-downloads.md`
+and `docs/HANDOFF.md` say the same.
 
 Harder, and what to watch:
 
@@ -107,6 +110,19 @@ Harder, and what to watch:
 - Headers that work today may stop working. If NSE begins refusing an honest `User-Agent`, clause 5
   makes that a refusal: the affected downloads go back to being owner downloads, and we do not
   dress the client up as Chrome to get in.
+- **A block must not be retried by the scheduler.** `NseBlockedError` stops the run it happens in,
+  but `qp run daily` is started by Task Scheduler and re-processes pending sessions, so an NSE
+  step wired into the daily run would re-send a refused request on the next firing — an automated
+  retry loop against a host that just said no, which clause 6 forbids. Nothing in the daily run
+  makes NSE website requests today, so this is prospective. The first ticket that adds one must
+  also persist an "NSE refused us" flag that short-circuits NSE steps until the owner clears it;
+  that is an acceptance criterion on P0-16.
+- Clause 3 is enforced by a test that greps `src/`, `pipelines/`, `scripts/` and `research/` for
+  NSE host names. It catches an honest second route, not a determined one: a split string, an
+  f-string or a host read from configuration would pass. It is a tripwire, not a guarantee.
+- Clause 4's cache is keyed on the file name under `raw/nse/`, not on the URL. Two different URLs
+  ending in the same file name would collide; callers that fetch from more than one archive path
+  must pass an explicit `name`.
 
 ## Alternatives considered
 

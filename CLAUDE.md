@@ -66,6 +66,14 @@ under 1 second.
   `user.email`). Never invent or change an author name or email. If none is set, stop and ask.
 - **Don't guess APIs.** For SmartAPI, OpenAlgo, vectorbt, Polars, DuckDB, MLflow and FastAPI, check
   the installed version's docs or source before writing calls.
+- **NSE websites: polite automation only (ADR 0017).** Automated requests to nseindia.com and
+  niftyindices.com are allowed at **at most 4 a minute, one at a time, 60 per run**, and only
+  through `qp.data.nse_web.nse_transport()` — never direct `urllib`, `httpx` or a browser tool.
+  Cache every file; never re-fetch one we hold. One honest `User-Agent`: no browser
+  impersonation, no rotating agents, proxies or IPs. **A 403, 429 or captcha is a stop** — report
+  it, never retry around it. Bulk backfills (hundreds of files, e.g. historical bhavcopy) stay
+  owner downloads, and price history comes from the ADR 0014 third-party route. A ban would take
+  out the owner's home IP, so when in doubt, fetch less.
 
 ## Stack (see ADRs 0001, 0010)
 

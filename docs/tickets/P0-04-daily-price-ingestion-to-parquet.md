@@ -32,8 +32,9 @@
 - Done: parser for both bhavcopy layouts, `qp data import`, schema and rules in ADR 0012.
 - Two real files imported (2005-01-03: 816 rows; 2026-12-07: 3763 rows); a second import changed
   nothing.
-- Sources decided in ADR 0013: owner-downloaded bhavcopy for history (NSE's terms forbid
-  automated collection), SmartAPI daily candles in a separate `prices_broker` store.
+- Sources decided in ADR 0013: owner-downloaded bhavcopy for history, SmartAPI daily candles in a
+  separate `prices_broker` store. (ADR 0017 now allows low-rate automated NSE requests for small
+  files, but bulk bhavcopy history stays off NSE — ADR 0014's third-party route.)
 - Done: `qp data update --date` imports from `QP_DATA_DIR/inbox/`; the `market_data` daily step
   uses it and fails, naming the file to download, when it is missing. Real run: 2026-12-07
   "unchanged" (exit 0), 2026-12-08 "no bhavcopy" (exit 1).
