@@ -23,6 +23,7 @@ from qp.data import (
     security_master,
     smartapi,
     third_party,
+    universe_membership,
 )
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
@@ -41,6 +42,8 @@ circulars_app = typer.Typer(
     help="NSE circular archive (ADR 0017, 4 requests a minute).", no_args_is_help=True
 )
 data_app.add_typer(circulars_app, name="circulars")
+universe_app = typer.Typer(help="Point-in-time index membership (P0-06).", no_args_is_help=True)
+data_app.add_typer(universe_app, name="universe")
 
 
 def _data_dir() -> Path:
@@ -174,6 +177,38 @@ def fetch_files(
         typer.echo(f"not found: {url}", err=True)
     if result.left:
         typer.echo(f"{len(result.left)} left for the next run", err=True)
+
+
+@universe_app.command("download")
+def universe_download() -> None:
+    """Download the marketcalls index-membership data files from GitHub, pinned and hashed, into
+    raw/third_party/. Data only: the project's code is not run."""
+    transport = third_party.UrllibTransport()
+    try:
+        folder = universe_membership.download_membership(
+            _data_dir(), transport, now=datetime.now(UTC)
+        )
+    except (universe_membership.UniverseError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"{universe_membership.SOURCE}: {folder}")
+
+
+@universe_app.command("build")
+def universe_build() -> None:
+    """Build reference/universe_membership.parquet from the latest download, checked against the
+    dataset's own month-end lists. Refuses the whole build on any disagreement."""
+    try:
+        summary = universe_membership.build_membership(_data_dir(), now=datetime.now(UTC))
+    except (universe_membership.UniverseError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"revision {summary['revision']}")
+    for index, entry in summary["indices"].items():
+        typer.echo(
+            f"{index}: {entry['covered_from']} to {entry['covered_through']}, "
+            f"{entry['month_end_lists_checked']} month-end lists matched"
+        )
 
 
 @data_app.command("import")
