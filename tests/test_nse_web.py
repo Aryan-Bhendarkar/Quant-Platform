@@ -457,30 +457,57 @@ def test_a_given_name_cannot_escape_the_cache_folder(clock: FakeClock, tmp_path:
 
 # --- clause 3: this module is the only route ---------------------------------------------------
 
-ALLOWED = {
-    Path("src/qp/data/nse_web.py"),  # the throttle itself
+# Modules allowed to name an NSE host. Everything here except the two owners of a rate limit
+# must still hold no HTTP client of its own: it names a URL, and `nse_web` does the fetching.
+RATE_LIMIT_OWNERS = {
+    Path("src/qp/data/nse_web.py"),  # the website throttle itself
     Path("src/qp/data/nse_mcp.py"),  # the MCP server, its own <= 1 call/second limit
 }
+MAY_NAME_A_HOST = RATE_LIMIT_OWNERS | {
+    Path("src/qp/data/nse_circulars.py"),  # holds the index URL; fetches only via nse_web
+}
+HTTP_CLIENTS = ("urllib.request", "urllib.error", "import httpx", "import requests", "aiohttp")
 
 
-@pytest.mark.leakage
-def test_no_other_module_names_an_nse_host() -> None:
-    """ADR 0017 clause 3. A lint, not a guarantee: it catches an honest second route, not a
-    determined one (a split string or a host read from config would pass). If this fails, route
-    the request through `qp.data.nse_web.nse_transport()` rather than adding to ALLOWED."""
+def _modules() -> list[tuple[Path, str]]:
     root = Path(__file__).resolve().parents[1]
-    offenders = []
+    found = []
     for folder in ("src", "pipelines", "scripts", "research"):
         if not (root / folder).is_dir():
             continue
         for file in sorted((root / folder).rglob("*.py")):
-            relative = file.relative_to(root)
-            if relative in ALLOWED:
-                continue
-            text = file.read_text(encoding="utf-8")
-            if "nseindia" in text or "niftyindices" in text:
-                offenders.append(str(relative))
+            found.append((file.relative_to(root), file.read_text(encoding="utf-8")))
+    return found
+
+
+@pytest.mark.leakage
+def test_no_unexpected_module_names_an_nse_host() -> None:
+    """ADR 0017 clause 3. A tripwire, not a guarantee: a split string or a host read from
+    configuration would pass it. If this fails, route the request through
+    `qp.data.nse_web.nse_transport()` instead of adding to the allowlist."""
+    offenders = [
+        str(path)
+        for path, text in _modules()
+        if path not in MAY_NAME_A_HOST and ("nseindia" in text or "niftyindices" in text)
+    ]
     assert offenders == [], (
         f"these modules name an NSE host directly: {offenders}. Every NSE website request goes "
         "through qp.data.nse_web.nse_transport() (ADR 0017 clause 3)."
+    )
+
+
+@pytest.mark.leakage
+def test_a_module_that_names_an_nse_host_holds_no_http_client_of_its_own() -> None:
+    """What makes the allowlist mean something. A module may name an NSE URL, but if it also
+    carries its own HTTP client then adding it to the allowlist opened a second, unpaced route —
+    which is exactly what clause 3 forbids. Only the two rate-limit owners may do both."""
+    offenders = []
+    for path, text in _modules():
+        if path in RATE_LIMIT_OWNERS or path not in MAY_NAME_A_HOST:
+            continue
+        if used := [client for client in HTTP_CLIENTS if client in text]:
+            offenders.append(f"{path} uses {used}")
+    assert offenders == [], (
+        f"these allowlisted modules carry their own HTTP client: {offenders}. They must take a "
+        "transport from qp.data.nse_web instead, or they are a second unpaced route."
     )

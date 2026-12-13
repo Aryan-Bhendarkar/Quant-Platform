@@ -101,6 +101,16 @@ class NseBudgetError(Exception):
     """This run has already made `MAX_REQUESTS_PER_RUN` NSE requests; nothing further was sent."""
 
 
+class NseMovedError(Exception):
+    """NSE redirected us to another NSE host: the resource moved, we are not blocked.
+
+    Still not followed — following a redirect leaves the host check behind — but the response is
+    different from a block: update the URL constant to the new location and run again, rather than
+    stopping and telling the owner. NSE began moving `www.nseindia.com` to `www.nseindia.in` with
+    HTTP 301 during December 2026, which is how this case was found.
+    """
+
+
 class NseConcurrencyError(Exception):
     """Two NSE requests overlapped. ADR 0017 clause 2 allows exactly one at a time."""
 
@@ -258,9 +268,15 @@ class ThrottledTransport:
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
-    """A redirect from NSE is a stop. Following one leaves the host check behind: an NSE URL can
-    redirect to a captcha host (so a block would arrive as a 200 from somewhere else), and
-    urllib would follow an https -> http downgrade."""
+    """A redirect is never followed. Following one leaves the host check behind: an NSE URL can
+    redirect to a captcha host (so a block would arrive as a 200 from somewhere else), and urllib
+    would follow an https -> http downgrade.
+
+    Not following it still leaves two very different situations to tell apart. A redirect to
+    another NSE host over HTTPS means the resource moved and the fix is to update a URL constant
+    (`NseMovedError`). Anything else — a different site, or a downgrade to http — is treated as a
+    block (`NseBlockedError`), because that is what an interstitial or a CDN challenge looks like.
+    """
 
     def redirect_request(  # noqa: PLR0917 (urllib's signature)
         self,
@@ -271,6 +287,12 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> None:
+        if newurl.startswith("https://") and is_nse(newurl):
+            raise NseMovedError(
+                f"NSE answered {req.full_url} with HTTP {code} to {newurl}. The resource moved to "
+                "another NSE host; we are not blocked. We do not follow redirects (that would "
+                "leave the host check behind), so point the caller at the new URL and run again."
+            )
         raise _blocked(req.full_url, f"HTTP {code} redirect to {newurl}, which we do not follow")
 
 
@@ -278,7 +300,9 @@ class _NseUrllibTransport(UrllibTransport):
     """`UrllibTransport` with ADR 0017's honest identity, no redirects, and NSE hosts only."""
 
     headers: ClassVar[dict[str, str]] = {"User-Agent": USER_AGENT}
-    opener: ClassVar[urllib.request.OpenerDirector] = urllib.request.build_opener(_NoRedirects())
+    opener: ClassVar[urllib.request.OpenerDirector | None] = urllib.request.build_opener(
+        _NoRedirects()
+    )
 
     def _request(self, url: str) -> urllib.request.Request:
         if not is_nse(url):
