@@ -165,6 +165,7 @@ def default_steps(
     nse: Callable[[], NseMcp] | None = None,
     previous_session: Callable[[date], date] | None = None,
     latest: Callable[[], date] | None = None,
+    news: Callable[[date], None] | None = None,
 ) -> list[Step]:
     """`sessions_through(day)` gives `day` and every later completed session, so one SmartAPI
     request per symbol covers a whole catch-up."""
@@ -211,7 +212,7 @@ def default_steps(
         ),
         Step("quality_checks", None, needs=("market_data",)),
         Step("features", None, needs=("quality_checks",)),
-        Step("news", None, needs=("health_check",)),
+        Step("news", news, needs=("health_check",)),
         Step("signals", None, needs=("features",)),
         Step("orders", None, needs=("signals",)),
         Step("reconciliation", None, needs=("orders",)),
