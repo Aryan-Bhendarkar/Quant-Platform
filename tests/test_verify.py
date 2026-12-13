@@ -54,8 +54,8 @@ def store_days(
         write_year(data_dir, year, frame)
 
 
-def weekdays(year: int, count: int = 30) -> list[date]:
-    out, day = [], date(year, 1, 1)
+def weekdays(year: int, count: int = 30, month: int = 1) -> list[date]:
+    out, day = [], date(year, month, 1)
     while len(out) < count:
         if day.weekday() < 5:
             out.append(day)
@@ -80,7 +80,8 @@ def official_file(folder: Path, day: date, symbols: dict[str, float]) -> Path:
 
 @pytest.fixture
 def history(tmp_path: Path) -> Path:
-    days = [d for year in range(2005, 2013) for d in weekdays(year)] + weekdays(2022)
+    days = [d for year in range(2005, 2013) for d in weekdays(year) + weekdays(year, 5, 7)]
+    days += weekdays(2022) + weekdays(2022, 5, 7)
     store_days(tmp_path, days, {"AAA": 10.0})
     last = [d for d in days if d.year == 2008][-1]
     write_year(
@@ -225,7 +226,7 @@ def test_zip_is_read(history: Path, tmp_path: Path) -> None:
 
 
 def test_third_party_year_needs_two_clean_official_dates(history: Path, tmp_path: Path) -> None:
-    days = weekdays(2010)[:2]
+    days = [weekdays(2010)[0], weekdays(2010, 5, 7)[0]]
     files = [official_file(tmp_path / "dl", d, {"AAA": 10.0}) for d in days]
     prices = scan_prices(history)
     one = verify.verified_flags(prices, verify.verify_files(prices, files[:1]), [])
@@ -236,7 +237,7 @@ def test_third_party_year_needs_two_clean_official_dates(history: Path, tmp_path
 
 
 def test_one_differing_file_unverifies_the_year(history: Path, tmp_path: Path) -> None:
-    days = weekdays(2010)[:3]
+    days = [weekdays(2010)[0], weekdays(2010)[1], weekdays(2010, 5, 7)[0]]
     prices_in = {days[0]: 10.0, days[1]: 10.0, days[2]: 11.0}
     files = [official_file(tmp_path / "dl", d, {"AAA": p}) for d, p in prices_in.items()]
     prices = scan_prices(history)
@@ -263,7 +264,7 @@ def test_mcp_difference_vetoes_but_agreement_never_grants(history: Path, tmp_pat
     prices = scan_prices(history)
     agree = [{"year": 2010, "error": None, "clean": True, "sources": ["tejhq"]} for _ in range(50)]
     assert not verify.verified_flags(prices, [], agree)["tejhq:2010"]["verified"]
-    days = weekdays(2010)[:2]
+    days = [weekdays(2010)[0], weekdays(2010, 5, 7)[0]]
     files = [official_file(tmp_path / "dl", d, {"AAA": 10.0}) for d in days]
     results = verify.verify_files(prices, files)
     veto = [{"year": 2010, "error": None, "clean": False, "sources": ["tejhq"]}]
@@ -457,7 +458,7 @@ def test_mcp_gap_on_a_confirmed_special_session_does_not_veto(
     history: Path, tmp_path: Path
 ) -> None:
     prices = scan_prices(history)
-    days = weekdays(2010)[:2]
+    days = [weekdays(2010)[0], weekdays(2010, 5, 7)[0]]
     results = verify.verify_files(
         prices, [official_file(tmp_path / "dl", d, {"AAA": 10.0}) for d in days]
     )
@@ -480,3 +481,25 @@ def test_plan_includes_special_weekend_sessions(tmp_path: Path) -> None:
         delisted=(),
     )
     assert date(2010, 3, 6) in [p.day for p in planned]
+
+
+def test_two_official_dates_in_one_quarter_do_not_verify_a_year(
+    history: Path, tmp_path: Path
+) -> None:
+    prices = scan_prices(history)
+    files = [official_file(tmp_path / "dl", d, {"AAA": 10.0}) for d in weekdays(2010)[:2]]
+    flag = verify.verified_flags(prices, verify.verify_files(prices, files), [])["tejhq:2010"]
+    assert not flag["verified"] and "quarter" in flag["reason"]
+    assert "sampled" in flag["basis"]
+
+
+def test_official_file_without_eq_rows_is_not_clean(history: Path, tmp_path: Path) -> None:
+    day = weekdays(2010)[3]
+    folder = tmp_path / "dl"
+    folder.mkdir()
+    header = OLD_HEADER
+    line = f"AAA,BE,10,11,9,10,10,10,100,1000,{day:%d}-{day:%b}-{day:%Y},".upper()
+    file = write(folder / f"cm{day.strftime('%d%b%Y').upper()}bhav.csv", header, line)
+    prices = scan_prices(history).filter(pl.col("series") == "BE")  # nothing stored in EQ
+    [result] = verify.verify_files(prices, [file])
+    assert not result["clean"]

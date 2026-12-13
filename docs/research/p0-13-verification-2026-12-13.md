@@ -12,7 +12,7 @@ Full tables: `docs/research/verification-report.md`. Tolerance Rs 0.01 and 1 sha
 
 These two files are the ones the store was built from, so the match only proves the store still
 equals them. They say nothing about the NSEDATA4ME (2005-2009) or TejHQ (2010 on) rows. Those need
-the owner's 68 downloads (`docs/owner-downloads-verification.md`, seed 20261213); none is on disk.
+the owner's 69 downloads (`docs/owner-downloads-verification.md`, seed 20261213); none is on disk.
 
 ## NSE MCP, 50 random symbol-months
 
@@ -53,6 +53,13 @@ in the download list.
 2 of 24 source-years verified (`nse_manual` 2005 and 2026, trivially). The other 22
 (`nsedata4me` 2005-2009, `tejhq` 2010-2026) are unverified because 0 of the 2 needed official dates
 are on disk. NSE MCP agreement never grants a flag; an unexplained MCP difference withholds one.
+
+## Gate rules, after review
+
+A third-party year is verified only when at least 2 official dates in 2 different quarters match
+with zero differences. This is sampled assurance, not a full check of every session; the flag
+carries a `basis` field saying so. `nse_manual` years are verified only as store integrity (the
+rows were built from those files). A file with several trade dates or no EQ rows is never clean.
 
 ## Surprises
 

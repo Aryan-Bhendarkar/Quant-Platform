@@ -13,7 +13,7 @@ Prove the imported history equals NSE's own files before any backtest uses it.
 ## Acceptance criteria
 
 - [x] `qp data verify-plan` writes `docs/owner-downloads-verification.md`: 60 dates (2–3 per year plus split/demerger/bank-merger dates) for the owner to download by hand
-- [x] `qp data verify` compares every EQ row on those dates (raw close, open, high, low, volume) with the imported history; tolerance ₹0.01 and 1 share
+- [ ] `qp data verify` compares every EQ row on those dates (raw close, open, high, low, volume) with the imported history; tolerance ₹0.01 and 1 share
 - [x] Also compares 50 random symbol-months after 2021-12-09 with NSE MCP `get_stock_history` (series `EQ` only)
 - [ ] Delisted check: SATYAMCOMP, RANBAXY, HDFC (Ltd), ANDHRABANK, SYNDIBANK, ORIENTBANK present to their last trading day
 - [ ] Writes `docs/research/verification-report.md` and a `verified` flag per source-year; unverified years cannot feed a backtest
@@ -24,11 +24,11 @@ Prove the imported history equals NSE's own files before any backtest uses it.
 
 ## Notes (2026-12-13)
 
-- Criterion 1: the list has 68 dates, not 60: 2 random per year (44), the last session of each of
+- Criterion 1: the list has 69 dates, not 60: one random session per half-year, 45 in all, the last session of each of
   the six delisted symbols, 6 split, demerger and merger ex-dates (3, 2, 1: only one merger ex-date had its symbol stored on that session; bank mergers are covered by the delisted last days), 8 special weekend sessions and
   top-ups for the three must-include periods. Seed 20261213.
-- Criterion 2: the command is built and tested. On real data it compared the 2 official files held
-  (2005-01-03: 751 EQ rows, 2026-12-07: 2,803 EQ rows), zero differences. The 68 downloads
+- Criterion 2 (not done on real data): the command is built and unit-tested (31 tests), but it has only compared the 2 official files the store was built from, never an owner download. On real data it compared the 2 official files held
+  (2005-01-03: 751 EQ rows, 2026-12-07: 2,803 EQ rows), zero differences. The 69 downloads
   are not done, so no third-party year is verified yet.
 - Criterion 3: 50 symbol-months, 10 per year 2022 to 2026, 1,022 rows matched, 0 price or volume
   differences; 5 stored rows on special weekend sessions are absent from NSE MCP (see the note).

@@ -33,7 +33,6 @@ from qp.data.third_party import compare
 SEED = 20261213  # fixes the plan and the MCP sample: same data, same seed, same answer
 VALIDATION_PATH = Path(__file__).resolve().parents[3] / "config" / "validation.yaml"
 DELISTED = ("SATYAMCOMP", "RANBAXY", "HDFC", "ANDHRABANK", "SYNDIBANK", "ORIENTBANK")
-PER_YEAR = 2  # random sessions drawn for every year, on top of the special dates
 EVENT_COUNTS = (("split", 3), ("demerger", 2), ("merger", 2))
 THIN_SESSION_SHARE = 0.5
 WEEKEND_SESSIONS_RECENT = 10  # every special weekend session after MCP starts (7 stored)
@@ -41,6 +40,7 @@ WEEKEND_SESSIONS_OLDER = 1  # ...and one before it
 SATURDAY = 5
 MIN_PER_PERIOD = 4  # sessions planned inside each must-include period
 MIN_DATES_THIRD_PARTY = 2  # official dates that must match before a third-party year is verified
+MIN_QUARTERS_THIRD_PARTY = 2  # ...and they must fall in this many different quarters
 UDIFF_FROM = date(2024, 7, 8)  # NSE's new "CM-UDiFF Common Bhavcopy Final" naming starts here
 MCP_START = date(2021, 12, 9)  # NSE MCP serves roughly five years
 MCP_MONTHS = 50
@@ -120,7 +120,7 @@ def build_plan(
     delisted: tuple[str, ...] = DELISTED,
 ) -> list[PlannedDate]:
     """Pick sessions to verify: the last day of each delisted symbol, split/demerger/merger
-    ex-dates, `PER_YEAR` random sessions in every year, and enough inside each must-include
+    ex-dates, one random session per half-year, and enough inside each must-include
     period. Sessions already held from an official file are never planned."""
     held_officially = set(
         prices.filter(pl.col("source") == OFFICIAL).select("date").unique().collect()["date"]
@@ -167,9 +167,14 @@ def build_plan(
             add(day, "special weekend session (NSE MCP omits some of these)")
 
     for year in sorted({day.year for day in sessions}):
-        pool = [day for day in sessions if day.year == year and day not in chosen]
-        for day in sorted(rng.sample(pool, min(PER_YEAR, len(pool)))):
-            add(day, "random session in the year")
+        for half in (0, 1):  # one random session in each half-year: different quarters
+            pool = [
+                day
+                for day in sessions
+                if day.year == year and (day.month - 1) // 6 == half and day not in chosen
+            ]
+            if pool:
+                add(rng.choice(pool), "random session in the year")
 
     for start, end in periods:
         inside = [day for day in sessions if start <= day <= end]
@@ -251,13 +256,18 @@ def verify_files(prices: pl.LazyFrame, files: list[Path]) -> list[dict[str, Any]
             entry["error"] = str(error)
             results.append(entry)
             continue
+        if official["date"].n_unique() != 1:
+            entry["error"] = "more than one trade date"
+            results.append(entry)
+            continue
         day: date = official["date"][0]
         stored = _stored_day(prices, day)
         sources = sorted(stored["source"].unique().to_list())
         result = compare(
             stored.filter(pl.col("series") == "EQ"), official.filter(pl.col("series") == "EQ")
         )
-        entry.update(date=day, sources=sources, clean=_clean(result), **result)
+        entry.update(date=day, sources=sources, clean=_clean(result) and result["eq_right"] > 0)
+        entry.update(result)
         results.append(entry)
     return results
 
@@ -285,7 +295,7 @@ def sample_symbol_months(
 ) -> list[tuple[str, int, int, date]]:
     """Random (symbol, year, month, last stored session of that symbol in the month), spread
     evenly over the years from 2022 on; only complete months, only symbols with enough rows."""
-    first = (MCP_START.year, MCP_START.month + 1)  # December 2021 starts before MCP does
+    first = (2022, 1)  # December 2021 starts before MCP does
     pool = (
         prices.filter(pl.col("series") == "EQ", pl.col("date") > MCP_START)
         .with_columns(pl.col("date").dt.year().alias("y"), pl.col("date").dt.month().alias("m"))
@@ -429,6 +439,8 @@ def verified_flags(
         ]
         needed = sessions if source == OFFICIAL else MIN_DATES_THIRD_PARTY
         clean_dates = len(compared) - len(failed)
+        quarters = {(r["date"].month - 1) // 3 for r in compared if r["clean"]}
+        spread = source == OFFICIAL or len(quarters) >= MIN_QUARTERS_THIRD_PARTY
         reason = ""
         if failed:
             reason = f"{len(failed)} official file(s) differ from the stored rows"
@@ -436,10 +448,20 @@ def verified_flags(
             reason = f"{len(mcp_bad)} NSE MCP symbol-month(s) differ"
         elif clean_dates < needed:
             reason = f"{clean_dates} of {needed} needed official dates compared"
+        elif not spread:
+            reason = (
+                f"official dates fall in {len(quarters)} quarter(s); "
+                f"need {MIN_QUARTERS_THIRD_PARTY}"
+            )
         flags[f"{source}:{year}"] = {
             "source": source,
             "year": year,
             "verified": not reason,
+            "basis": (
+                "store integrity: rows built from these files"
+                if source == OFFICIAL
+                else "sampled: official dates only, not every session"
+            ),
             "reason": reason,
             "stored_sessions": sessions,
             "official_dates_matched": clean_dates,
