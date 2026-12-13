@@ -16,7 +16,7 @@ from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_dai
 from pipelines.steps import default_steps, smartapi_broker
 from qp import __version__
 from qp.data import inbox as inbox_import
-from qp.data import smartapi, third_party
+from qp.data import security_master, smartapi, third_party
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
@@ -159,6 +159,32 @@ def inbox_data(
             f"see the .reason.txt files in {data_dir / inbox_import.INBOX / 'rejected'}", err=True
         )
         raise typer.Exit(1)
+
+
+@data_app.command("security-master")
+def security_master_data() -> None:
+    """Rebuild the security master (permanent ids across renames and delistings) from the filed
+    reference files and the price store, and print the first-day classification."""
+    data_dir = _data_dir()
+    try:
+        inputs = security_master.load_inputs(data_dir)
+        master = security_master.build(inputs)
+        report = security_master.first_day_report(master, inputs, data_dir)
+        folder = security_master.write_master(master, data_dir, inputs.listing_date)
+    except (security_master.SecurityMasterError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    report.write_csv(folder / "first_day_report.csv")
+    for key, value in sorted(master.stats.items()):
+        typer.echo(f"{key}: {value}")
+    first = str(inputs.runs["first_date"].min())
+    typer.echo(f"tickers on {first} missing from today's scrip master: {report.height}")
+    by_class = report.group_by("class").agg(pl.len().alias("n"), pl.col("share").sum())
+    for row in by_class.iter_rows(named=True):
+        typer.echo(
+            f"  {row['class']}: {row['n']} tickers, {row['share']:.2%} of that day's traded value"
+        )
+    typer.echo(f"wrote {folder}")
 
 
 def _plain(text: str) -> str:

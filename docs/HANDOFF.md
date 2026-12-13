@@ -3,7 +3,14 @@
 Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "Status" and
 "Last session" sections at the end of every session (`/continue` does this).
 
-## Status (2026-12-12)
+## Status (2026-12-13)
+
+- **P0-11 built, in review** (`ticket/P0-11-security-master`, stacked on the P0-10 PR; merge after it):
+  `qp data security-master`, tables in `A:\qp-data\reference\security_master\`. 4,110 securities,
+  600 rename chains, 457 delisted. **Real-data check fails:** 17.67% of 2005-01-03 traded value is
+  `unknown` (mergers are in no downloaded file); top 41 tickers by value would close it, each
+  needing a sourced row in `src/qp/data/security_events.csv`. Evidence:
+  `docs/research/p0-11-security-master-2026-12-13.md`.
 
 - PRs #1–#9 all merged (latest: #8, P0-12). Open and waiting on the owner: **#10** (P0-07, docs
   only), **#11** (P0-06), **#12** (P0-10), and the ADR 0017 / tzdata PR from this session.

@@ -1,0 +1,5 @@
+# Corporate events that no downloaded NSE file carries. One row per event; `source` must name a
+# public record. A row is applied only if the ticker's last print is within 3 days of last_trade
+# and (when the ticker's ISIN is known) the ISIN agrees. Never add a row from memory alone.
+symbol,isin,event,last_trade,delisted_on,into_symbol,source
+HDFC,INE001A01036,merged,2023-07-12,2023-07-13,HDFCBANK,"HDFC Ltd merged into HDFC Bank: effective 2023-07-01, record date 2023-07-13, last day of trading 2023-07-12 (BSE/NSE circulars of July 2023; prices show the last HDFC print on 2023-07-12)"
