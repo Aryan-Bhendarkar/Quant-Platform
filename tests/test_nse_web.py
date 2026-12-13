@@ -450,9 +450,37 @@ def test_a_url_with_no_file_name_needs_one_given(clock: FakeClock, tmp_path: Pat
         fetch(ThrottledTransport(FakeTransport()), "https://www.nseindia.com/", tmp_path)
 
 
-def test_a_given_name_cannot_escape_the_cache_folder(clock: FakeClock, tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="pass name="):
-        fetch(ThrottledTransport(FakeTransport()), ARCHIVE, tmp_path, name="../../escape.pdf")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../../escape.pdf",
+        "..\\..\\escape.pdf",  # a check for "/" alone misses this, and the cache is on Windows
+        "..",
+        ".",
+        "sub/dir.pdf",
+        "C:escape.pdf",
+        ".hidden",
+        "x" * 200,
+    ],
+)
+def test_a_given_name_cannot_escape_the_cache_folder(
+    clock: FakeClock, tmp_path: Path, name: str
+) -> None:
+    """`name` is usually NSE's own `circFilename`: a value out of a remote JSON document, used as
+    a path. It gets an allowlisted shape, not a search for separators."""
+    inner = FakeTransport()
+    with pytest.raises(ValueError, match=r"refusing|file name"):
+        fetch(ThrottledTransport(inner), ARCHIVE, tmp_path, name=name)
+    assert inner.calls == [], "nothing should have been requested"
+    assert not (tmp_path / "raw").exists() or list(raw_dir(tmp_path).iterdir()) == []
+
+
+def test_an_ordinary_circular_name_is_accepted(clock: FakeClock, tmp_path: Path) -> None:
+    filed = fetch(
+        ThrottledTransport(FakeTransport()), ARCHIVE, tmp_path, name="CMTR71775.pdf", now=NOW
+    )
+    assert filed == raw_dir(tmp_path) / "CMTR71775.pdf"
+    assert filed.parent.resolve() == raw_dir(tmp_path).resolve()
 
 
 # --- clause 3: this module is the only route ---------------------------------------------------

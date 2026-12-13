@@ -35,6 +35,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -72,6 +73,10 @@ MIN_BODY_BYTES: Final = 2048
 MAGIC_BYTES: Final = {".pdf": b"%PDF", ".zip": b"PK\x03\x04", ".xlsx": b"PK\x03\x04"}
 
 RAW_SUBDIR: Final = "nse"
+# A cached file name is often NSE's own `circFilename`: remote, untrusted, and used as a
+# path. Allowlist its shape rather than hunting for separators (a check for "/" alone
+# misses "..\\x.pdf" and "C:x.pdf" on Windows, where the cache lives).
+SAFE_FILE_NAME: Final = re.compile(r"(?!\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 MANIFEST_NAME: Final = "manifest_nse.csv"
 MANIFEST_COLUMNS: Final = ["path", "url", "bytes", "sha256", "retrieved_at"]
 
@@ -328,6 +333,27 @@ def nse_transport() -> ThrottledTransport:
 # --- caching (ADR 0017 clause 4) ---------------------------------------------------------------
 
 
+def _cache_target(folder: Path, name: str, url: str) -> Path:
+    """Where `name` is allowed to land inside the cache.
+
+    `name` is usually NSE's own `circFilename`, i.e. a value from a remote JSON document, so it is
+    untrusted input on a path. `..\\..\\x.pdf`, `C:x.pdf` and a bare `\\` all slip past a check for
+    `/` on Windows, which is where the cache lives. An allowlisted shape is the only thing worth
+    trusting here, with a containment check behind it.
+    """
+    if not name:
+        raise ValueError(f"cannot work out a file name from {url!r}; pass name=")
+    if not SAFE_FILE_NAME.fullmatch(name):
+        raise ValueError(
+            f"refusing {name!r} as a file name for {url!r}: a cached name may only hold letters, "
+            "digits, dot, dash and underscore, and may not be '.' or '..'"
+        )
+    target = folder / name
+    if target.parent.resolve() != folder.resolve():  # belt and braces behind the pattern
+        raise ValueError(f"refusing {name!r}: it would land outside {folder}")
+    return target
+
+
 def manifest_path(data_dir: Path) -> Path:
     return raw_dir(data_dir) / MANIFEST_NAME
 
@@ -370,10 +396,8 @@ def fetch(
     we already hold it (ADR 0017 clause 4). Every download appends a manifest row, so a run is
     auditable afterwards: which file, from which URL, which hash, when."""
     name = name or Path(urlsplit(url).path).name
-    if not name or "/" in name or name in {".", ".."}:
-        raise ValueError(f"cannot work out a file name from {url!r}; pass name=")
     folder = raw_dir(data_dir)
-    target = folder / name
+    target = _cache_target(folder, name, url)
     if target.is_file():
         return target
     folder.mkdir(parents=True, exist_ok=True)
