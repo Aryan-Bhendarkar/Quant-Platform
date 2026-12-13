@@ -15,9 +15,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
-MODEL: Final = "sonnet"
+# pinned: features are stored per prompt version, so the model must not change under it
+MODEL: Final = "claude-sonnet-5-5"
 TIMEOUT_SECONDS: Final = 300
-BILLING_VARIABLES: Final = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+# The child gets only what the CLI needs to start and find the owner's login: no broker or
+# Telegram secrets from .env, and no variable that could point it at billed API use.
+ENVIRONMENT: Final = frozenset(
+    {
+        "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "PROGRAMFILES",
+        "PROGRAMDATA", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "USERNAME", "HOMEDRIVE",
+        "HOMEPATH", "HOME", "TEMP", "TMP", "LANG", "CLAUDE_CONFIG_DIR",
+    }
+)  # fmt: skip
 READ_ONLY_TOOLS: Final = frozenset({"WebSearch"})
 
 
@@ -30,6 +39,7 @@ class Reply:
     output: dict[str, Any]
     model_id: str
     duration_ms: int
+    web_searches: int = 0
 
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -64,7 +74,7 @@ def ask(
     ]  # fmt: skip
     if tools:
         argv += ["--allowedTools", ",".join(tools)]
-    env = {k: v for k, v in os.environ.items() if k not in BILLING_VARIABLES}
+    env = {k: v for k, v in os.environ.items() if k.upper() in ENVIRONMENT}
     try:
         with tempfile.TemporaryDirectory() as folder:
             done = (runner or subprocess.run)(
@@ -80,5 +90,7 @@ def ask(
     output = body.get("structured_output")
     if done.returncode != 0 or body.get("is_error") or not isinstance(output, dict):
         raise ClaudeError(f"exit {done.returncode}: {str(body.get('result'))[:200]}")
-    models = sorted(body.get("modelUsage") or {})
-    return Reply(output, ",".join(models) or MODEL, int(body.get("duration_ms") or 0))
+    usage = body.get("modelUsage") or {}
+    searches = sum(int(u.get("webSearchRequests") or 0) for u in usage.values())
+    model_id = ",".join(sorted(usage)) or MODEL
+    return Reply(output, model_id, int(body.get("duration_ms") or 0), searches)

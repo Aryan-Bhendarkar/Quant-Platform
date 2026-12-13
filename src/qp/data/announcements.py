@@ -10,7 +10,7 @@ Times are stored as naive UTC.
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import astuple, dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -50,8 +50,10 @@ create table if not exists raw_announcements (
     published_at_precision varchar, ingested_at timestamp, content_sha256 varchar,
     primary key (source, source_id, content_sha256));
 create table if not exists news_features (
-    source_id varchar, prompt_version varchar, model_id varchar, computed_at timestamp,
-    features varchar, primary key (source_id, prompt_version));
+    source_id varchar, content_sha256 varchar, prompt_version varchar, model_id varchar,
+    computed_at timestamp, features varchar,
+    primary key (source_id, content_sha256, prompt_version));
+create table if not exists collected (through date, at_utc timestamp);
 create table if not exists research_notes (
     session date, prompt_version varchar, model_id varchar, computed_at timestamp,
     body varchar, primary key (session, prompt_version));
@@ -91,13 +93,17 @@ def _clean(value: object) -> str:
 
 def _row(entry: dict[str, Any], ingested: datetime) -> Announcement:
     source_id, symbol = _clean(entry.get("seq_id")), _clean(entry.get("symbol"))
-    stamp = _clean(entry.get("exchdisstime")) or _clean(entry.get("an_dt"))
-    if not source_id or not symbol or not stamp:
-        raise AnnouncementError(f"a row lacks its id, symbol or time: {sorted(entry)[:8]}")
-    try:
-        published = datetime.strptime(stamp, "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST)
-    except ValueError as error:
-        raise AnnouncementError(f"{source_id}: unreadable time {stamp!r}") from error
+    stamp = _clean(entry.get("exchdisstime"))
+    if not source_id or not symbol:
+        raise AnnouncementError(f"a row lacks its id or symbol: {sorted(entry)[:8]}")
+    precision = "second"
+    if stamp:
+        try:
+            published = _utc(datetime.strptime(stamp, "%d-%b-%Y %H:%M:%S").replace(tzinfo=IST))
+        except ValueError as error:
+            raise AnnouncementError(f"{source_id}: unreadable time {stamp!r}") from error
+    else:  # no dissemination time: all we can claim is that it was public when we got it
+        published, precision = ingested, "ingested"
     category, body = _clean(entry.get("desc")), _clean(entry.get("attchmntText"))
     return Announcement(
         source=SOURCE,
@@ -108,23 +114,35 @@ def _row(entry: dict[str, Any], ingested: datetime) -> Announcement:
         subject=_clean(entry.get("sm_name")),
         text=body,
         attachment_url=_clean(entry.get("attchmntFile")),
-        published_at=_utc(published),
-        published_at_precision="second",
+        published_at=published,
+        published_at_precision=precision,
         ingested_at=ingested,
         content_sha256=hashlib.sha256(f"{symbol}|{category}|{body}".encode()).hexdigest(),
     )
 
 
-def fetch(transport: Any, start: date, end: date, *, now: datetime) -> list[Announcement]:
+def fetch(
+    transport: Any,
+    start: date,
+    end: date,
+    *,
+    now: Callable[[], datetime],
+    keep: Path | None = None,
+) -> list[Announcement]:
     """One request for `start`..`end` inclusive. The whole answer is refused if it is not a
     list, looks cut, or holds a row outside the range or from the future."""
     url = f"{URL}&from_date={start:%d-%m-%Y}&to_date={end:%d-%m-%Y}"
     payload = transport.get_json(url)
+    received = now()  # after the paced request, so it is never before we actually had the rows
+    if keep is not None:
+        keep.mkdir(parents=True, exist_ok=True)
+        name = f"{start:%Y%m%d}-{end:%Y%m%d}-{received:%Y%m%dT%H%M%S}.json"
+        (keep / name).write_text(json.dumps(payload), encoding="utf-8")
     if not isinstance(payload, list):
         raise AnnouncementError("the answer is not a list (shape change?)")
     if len(payload) >= ROW_LIMIT:
         raise AnnouncementError(f"{len(payload)} rows: at the limit, so it may be cut")
-    ingested = _utc(now)
+    ingested = _utc(received)
     rows = [_row(entry, ingested) for entry in payload]
     for row in rows:
         day = row.published_at.replace(tzinfo=UTC).astimezone(IST).date()
@@ -139,9 +157,11 @@ def fetch(transport: Any, start: date, end: date, *, now: datetime) -> list[Anno
 class NewsStore:
     """The news tables inside `state.duckdb`. Only the daily run writes them."""
 
-    def __init__(self, path: Path) -> None:
-        self._con = duckdb.connect(str(path))
-        self._con.execute(SCHEMA)
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        """Only the daily run opens this for writing; readers pass `read_only=True`."""
+        self._con = duckdb.connect(str(path), read_only=read_only)
+        if not read_only:
+            self._con.execute(SCHEMA)
 
     def __enter__(self) -> Self:
         return self
@@ -175,12 +195,15 @@ class NewsStore:
         """Newest non-routine filings for `symbols` not yet read by this prompt."""
         cursor = self._con.execute(
             """
-            select source_id, symbol, category, text from raw_announcements r
+            select source_id, symbol, category, text, content_sha256 from raw_announcements r
             where list_contains(?, symbol) and not list_contains(?, lower(category))
               and published_at >= ?
-              and not exists (select 1 from news_features f
-                              where f.source_id = r.source_id and f.prompt_version = ?)
             qualify row_number() over (partition by source_id order by ingested_at desc) = 1
+              -- the newest version of a filing is read again if its text changed
+              and not exists (select 1 from news_features f
+                              where f.source_id = r.source_id
+                                and f.content_sha256 = r.content_sha256
+                                and f.prompt_version = ?)
             order by published_at desc, source_id limit ?
             """,
             [
@@ -196,16 +219,26 @@ class NewsStore:
 
     def add_features(
         self,
+        batch: Sequence[dict[str, str]],
         features: dict[str, dict[str, Any]],
         *,
         prompt_version: str,
         model_id: str,
         now: datetime,
     ) -> None:
-        for source_id, body in features.items():
+        for filing in batch:
+            if (body := features.get(filing["source_id"])) is None:
+                continue
             self._con.execute(
-                "insert into news_features values (?,?,?,?,?) on conflict do nothing",
-                [source_id, prompt_version, model_id, _utc(now), json.dumps(body, sort_keys=True)],
+                "insert into news_features values (?,?,?,?,?,?) on conflict do nothing",
+                [
+                    filing["source_id"],
+                    filing["content_sha256"],
+                    prompt_version,
+                    model_id,
+                    _utc(now),
+                    json.dumps(body, sort_keys=True),
+                ],
             )
 
     def features_as_of(self, moment: datetime, prompt_version: str) -> list[dict[str, Any]]:
@@ -215,7 +248,7 @@ class NewsStore:
         rows = self._con.execute(
             """
             select r.symbol, r.source_id, r.published_at, f.computed_at, f.features
-            from news_features f join raw_announcements r using (source_id)
+            from news_features f join raw_announcements r using (source_id, content_sha256)
             where f.prompt_version = ? and f.computed_at <= ?
               and r.published_at <= ? and r.ingested_at <= ?
             qualify row_number() over (partition by r.source_id order by r.ingested_at desc) = 1
@@ -227,6 +260,13 @@ class NewsStore:
             {"symbol": s, "source_id": i, "published_at": p, "computed_at": c, **json.loads(f)}
             for s, i, p, c, f in rows
         ]
+
+    def collected_through(self) -> date | None:
+        row = self._con.execute("select max(through) from collected").fetchone()
+        return row[0] if row else None
+
+    def mark_collected(self, through: date, now: datetime) -> None:
+        self._con.execute("insert into collected values (?, ?)", [through, _utc(now)])
 
     def has_research(self, session: date, prompt_version: str) -> bool:
         return (

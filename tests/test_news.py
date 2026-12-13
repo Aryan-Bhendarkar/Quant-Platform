@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from pipelines.news import BLOCK_FLAG, news_step
+from pipelines.news import BLOCK_FLAG, news_job
 from qp.data import announcements as ann
 from qp.data.calendar import IST
 from qp.data.nse_web import NseBlockedError
@@ -49,7 +49,10 @@ class Feed:
 class Claude:
     """Stands in for the subprocess: labels whatever it is sent, or writes a research note."""
 
-    def __init__(self, fail: bool = False, extra_ids: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self, fail: bool = False, extra_ids: tuple[str, ...] = (), searches: int = 1
+    ) -> None:
+        self.searches = searches
         self.calls: list[dict[str, Any]] = []
         self.fail, self.extra_ids = fail, extra_ids
 
@@ -70,7 +73,9 @@ class Claude:
                     for i in ids
                 ]
             }  # fmt: skip
-        body = {"structured_output": out, "modelUsage": {"m": {}}, "duration_ms": 5}
+        searches = self.searches if "--allowedTools" in argv else 0
+        usage = {"m": {"webSearchRequests": searches}}
+        body = {"structured_output": out, "modelUsage": usage, "duration_ms": 5}
         return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
 
 
@@ -79,16 +84,16 @@ def _claude_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(claude.shutil, "which", lambda _: "claude")
 
 
-def run_step(tmp_path: Path, feed: Feed, model: Claude, session: date = SESSION) -> None:
-    news_step(
+def run_step(tmp_path: Path, feed: Feed, model: Claude, now: datetime = NOW, **more: Any) -> str:
+    return news_job(
         tmp_path,
-        previous_session=lambda _: PREVIOUS,
         latest=lambda: SESSION,
         symbols=lambda _: ["AAA"],
         transport=lambda: feed,
-        now=lambda: NOW,
+        now=lambda: now,
         runner=model,
-    )(session)
+        **more,
+    )()
 
 
 def query(tmp_path: Path, sql: str) -> list[tuple[Any, ...]]:
@@ -101,7 +106,7 @@ def query(tmp_path: Path, sql: str) -> list[tuple[Any, ...]]:
 
 def test_the_range_is_requested_and_times_become_utc() -> None:
     feed = Feed()
-    [row] = ann.fetch(feed, PREVIOUS, SESSION, now=NOW)
+    [row] = ann.fetch(feed, PREVIOUS, SESSION, now=lambda: NOW)
     assert feed.urls[0].endswith("from_date=10-12-2026&to_date=11-12-2026")
     assert row.published_at == datetime(2026, 12, 11, 9, 30)  # noqa: DTZ001 (stored naive UTC)
 
@@ -119,15 +124,18 @@ def test_the_range_is_requested_and_times_become_utc() -> None:
 )
 def test_an_untrustworthy_answer_is_refused_whole(payload: Any) -> None:
     with pytest.raises(ann.AnnouncementError):
-        ann.fetch(Feed(payload), PREVIOUS, SESSION, now=NOW)
+        ann.fetch(Feed(payload), PREVIOUS, SESSION, now=lambda: NOW)
 
 
 def test_rows_are_stored_once_and_first_seen_time_is_kept(tmp_path: Path) -> None:
     with ann.NewsStore(tmp_path / "s.duckdb") as store:
-        assert store.add(ann.fetch(Feed(), PREVIOUS, SESSION, now=NOW)) == 1
-        assert store.add(ann.fetch(Feed(), PREVIOUS, SESSION, now=NOW + timedelta(days=1))) == 0
+        assert store.add(ann.fetch(Feed(), PREVIOUS, SESSION, now=lambda: NOW)) == 1
+        assert (
+            store.add(ann.fetch(Feed(), PREVIOUS, SESSION, now=lambda: NOW + timedelta(days=1)))
+            == 0
+        )
         changed = Feed([entry(attchmntText="Corrected: no buyback.")])
-        assert store.add(ann.fetch(changed, PREVIOUS, SESSION, now=NOW)) == 1
+        assert store.add(ann.fetch(changed, PREVIOUS, SESSION, now=lambda: NOW)) == 1
 
 
 @pytest.mark.leakage
@@ -219,7 +227,65 @@ def test_a_refusal_is_remembered_and_not_sent_again(tmp_path: Path) -> None:
     assert (tmp_path / BLOCK_FLAG).exists()
 
 
-def test_an_older_session_is_not_researched(tmp_path: Path) -> None:
+def test_a_revised_filing_is_read_again(tmp_path: Path) -> None:
+    run_step(tmp_path, Feed(), Claude())
     model = Claude()
-    run_step(tmp_path, Feed([]), model, session=PREVIOUS)
+    later = NOW + timedelta(hours=1)
+    run_step(tmp_path, Feed([entry(attchmntText="The buyback is withdrawn.")]), model, now=later)
+    assert "withdrawn" in model.calls[0]["input"]
+    assert query(tmp_path, "select count(*) from news_features") == [(2,)]
+    with ann.NewsStore(tmp_path / "state.duckdb") as store:
+        assert len(store.features_as_of(NOW, news.READ_VERSION)) == 1
+        assert len(store.features_as_of(later, news.READ_VERSION)) == 1
+
+
+def test_a_missed_day_is_collected_by_the_next_good_run(tmp_path: Path) -> None:
+    run_step(tmp_path, Feed(), Claude())
+    note = run_step(tmp_path, Feed(error=TimeoutError("slow")), Claude(), now=NOW + timedelta(3))
+    assert "collect failed" in note
+    feed = Feed([])
+    run_step(tmp_path, feed, Claude(), now=NOW + timedelta(days=4))
+    assert "from_date=10-12-2026&to_date=15-12-2026" in feed.urls[0]
+
+
+def test_filings_left_by_a_plan_limit_are_read_later(tmp_path: Path) -> None:
+    run_step(tmp_path, Feed(), Claude(fail=True))
+    model = Claude()
+    run_step(tmp_path, Feed([]), model, now=NOW + timedelta(days=3))
+    assert query(tmp_path, "select count(*) from news_features") == [(1,)]
+
+
+def test_one_bad_item_does_not_discard_the_batch() -> None:
+    def runner(argv: list[str], **_: Any) -> "subprocess.CompletedProcess[str]":
+        good = {"id": "1", "event_type": "other", "sentiment": 0, "materiality": 0,
+                "red_flag": False, "summary": "x" * 900}  # fmt: skip
+        items = [good, good | {"id": "2", "sentiment": 7}]
+        body = {"structured_output": {"items": items}}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
+
+    filings = [{"source_id": i, "symbol": "A", "category": "c", "text": "t"} for i in "12"]
+    features, _ = news.read_filings(filings, runner=runner)
+    assert list(features) == ["1"]
+    assert len(features["1"]["summary"]) == 300
+
+
+def test_a_note_written_without_a_search_is_refused(tmp_path: Path) -> None:
+    note = run_step(tmp_path, Feed([]), Claude(searches=0))
+    assert "research failed" in note
+    assert query(tmp_path, "select count(*) from research_notes") == [(0,)]
+
+
+def test_the_child_process_sees_no_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("SMARTAPI_PIN", "TELEGRAM_BOT_TOKEN", "ANTHROPIC_BASE_URL"):
+        monkeypatch.setenv(name, "secret")
+    model = Claude()
+    claude.ask("s", "[]", {}, runner=model)
+    assert "secret" not in model.calls[0]["env"].values()
+
+
+def test_no_model_call_is_made_once_the_budget_is_spent(tmp_path: Path) -> None:
+    ticks = iter([0.0])
+    model = Claude()
+    note = run_step(tmp_path, Feed(), model, clock=lambda: next(ticks, 10_000.0))
     assert model.calls == []
+    assert "research failed" in note

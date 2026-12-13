@@ -1,91 +1,123 @@
-"""The daily run's news step (P0-17).
+"""The daily run's news work (P0-17): once per run, before the sessions are processed.
 
-It never fails the run: each part (collect, read, research) records its own trouble and the run
-goes on without news (ADR 0018). The one thing it remembers is an NSE refusal, so the next
-scheduled run does not send the same request again (ADR 0017 clause 6).
+It never fails the run. It returns a short note when something went wrong, which the run adds to
+its result. Filings are fetched from where the last good collection ended, so a failed or blocked
+day is picked up later, and unread filings stay in the queue for `BACKLOG_DAYS`. All model calls
+share one time budget. An NSE refusal is remembered so it is not sent again (ADR 0017 clause 6).
 """
 
 import logging
+import time
 from collections.abc import Callable, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
 from qp.data import announcements, nse_web
 from qp.data.calendar import IST
-from qp.llm import news
-from qp.llm.claude import Runner
+from qp.llm import claude, news
 
 log = logging.getLogger("qp.daily")
 
 BLOCK_FLAG: Final = "nse_blocked.txt"  # the owner deletes it once NSE answers by hand again
 BATCH: Final = 100
-MAX_BATCHES: Final = 2
+MAX_BATCHES: Final = 3
+LOOKBACK_DAYS: Final = 14  # furthest a collection reaches back after an outage
+FIRST_LOOKBACK_DAYS: Final = 3
+BACKLOG_DAYS: Final = 7
+BUDGET_SECONDS: Final = 480  # the whole news work; the daily run is killed at 30 minutes
+MIN_CALL_SECONDS: Final = 30
 
 
-def news_step(
+def news_job(  # noqa: PLR0915 (three small closures share one data folder and budget)
     data_dir: Path,
     *,
-    previous_session: Callable[[date], date],
-    latest: Callable[[], date],
     symbols: Callable[[date], Sequence[str]],
+    latest: Callable[[], date],
     transport: Callable[[], Any] = nse_web.nse_transport,
     now: Callable[[], datetime] = lambda: datetime.now(IST),
-    runner: Runner | None = None,
-) -> Callable[[date], None]:
+    runner: claude.Runner | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Callable[[], str]:
     flag = data_dir / BLOCK_FLAG
 
-    def collect(store: announcements.NewsStore, session: date) -> str:
+    def collect(store: announcements.NewsStore, _: float) -> str:
         if flag.exists():
-            return f"not asked: NSE refused us earlier (delete {flag.name} to retry)"
-        # start a session early so filings made after the last run are picked up; the newest
-        # session also takes everything up to today
-        start = previous_session(session)
-        end = now().date() if session == latest() else session
+            raise announcements.AnnouncementError(
+                f"not asked: NSE refused us earlier (delete {flag.name} to retry)"
+            )
+        end = now().date()
+        through = store.collected_through()
+        # start a day early: filings can be made after the last collection
+        start = (
+            end - timedelta(days=FIRST_LOOKBACK_DAYS)
+            if through is None
+            else max(through - timedelta(days=1), end - timedelta(days=LOOKBACK_DAYS))
+        )
         try:
-            rows = announcements.fetch(transport(), start, end, now=now())
+            rows = announcements.fetch(
+                transport(), start, end, now=now, keep=data_dir / "raw" / "nse" / "announcements"
+            )
         except nse_web.NseBlockedError as error:
             flag.write_text(f"{now().isoformat()} {error}\n", encoding="utf-8")
             raise
-        return f"{store.add(rows)} new of {len(rows)} filings {start}..{end}"
+        added = store.add(rows)
+        store.mark_collected(end, now())
+        return f"{added} new of {len(rows)} filings {start}..{end}"
 
-    def read(store: announcements.NewsStore, session: date) -> str:
-        wanted = list(symbols(session))
+    def left(deadline: float) -> int:
+        return int(min(claude.TIMEOUT_SECONDS, deadline - clock()))
+
+    def read(store: announcements.NewsStore, deadline: float) -> str:
+        wanted = list(symbols(latest()))
+        since = now().date() - timedelta(days=BACKLOG_DAYS)
         done = calls = 0
-        for _ in range(MAX_BATCHES):
-            batch = store.unread(wanted, previous_session(session), news.READ_VERSION, BATCH)
+        while calls < MAX_BATCHES and left(deadline) >= MIN_CALL_SECONDS:
+            batch = store.unread(wanted, since, news.READ_VERSION, BATCH)
             if not batch:
                 break
-            features, reply = news.read_filings(batch, runner=runner)
+            features, reply = news.read_filings(batch, runner=runner, timeout=left(deadline))
             store.add_features(
-                features, prompt_version=news.READ_VERSION, model_id=reply.model_id, now=now()
-            )
+                batch, features, prompt_version=news.READ_VERSION,
+                model_id=reply.model_id, now=now(),
+            )  # fmt: skip
             done, calls = done + len(features), calls + 1
             if len(features) < len(batch):
-                break  # asking again for what it skipped would spend the plan twice
-        left = len(store.unread(wanted, previous_session(session), news.READ_VERSION, 10_000))
-        return f"read {done} in {calls} call(s), {left} unread"
+                break  # asking again at once for what it skipped would spend the plan twice
+        waiting = len(store.unread(wanted, since, news.READ_VERSION, 10_000))
+        return f"read {done} in {calls} call(s), {waiting} unread"
 
-    def research(store: announcements.NewsStore, session: date) -> str:
-        if session != latest():
-            return "skipped: only the newest session is researched"
+    def research(store: announcements.NewsStore, deadline: float) -> str:
+        session = latest()
         if store.has_research(session, news.RESEARCH_VERSION):
             return "already stored"
-        body, reply = news.research_market(session.isoformat(), runner=runner)
+        if left(deadline) < MIN_CALL_SECONDS:
+            raise claude.ClaudeError("no time left in the news budget")
+        body, reply = news.research_market(
+            session.isoformat(), runner=runner, timeout=left(deadline)
+        )
         store.add_research(
             session, body, prompt_version=news.RESEARCH_VERSION, model_id=reply.model_id, now=now()
         )
         return f"{len(body['points'])} points"
 
-    def step(session: date) -> None:
-        with announcements.NewsStore(data_dir / "state.duckdb") as store:
-            for name, part in (("collect", collect), ("read", read), ("research", research)):
-                try:
-                    status, detail = "ok", part(store, session)
-                except Exception as error:  # news must never fail the run
-                    status, detail = "failed", f"{type(error).__name__}: {error}"[:500]
-                    log.warning("news %s failed for %s: %s", name, session, detail)
-                log.info("news %s %s: %s", name, session, detail)
-                store.record_run(session, status, f"{name}: {detail}", now())
+    def job() -> str:
+        deadline = clock() + BUDGET_SECONDS
+        troubles: list[str] = []
+        try:
+            with announcements.NewsStore(data_dir / "state.duckdb") as store:
+                for name, part in (("collect", collect), ("read", read), ("research", research)):
+                    try:
+                        status, detail = "ok", part(store, deadline)
+                    except Exception as error:  # news must never fail the run
+                        status, detail = "failed", f"{type(error).__name__}: {error}"[:300]
+                        troubles.append(f"{name} failed ({detail})")
+                        log.warning("news %s failed: %s", name, detail)
+                    log.info("news %s: %s", name, detail)
+                    store.record_run(latest(), status, f"{name}: {detail}", now())
+        except Exception as error:
+            log.warning("news store failed: %s", error)
+            troubles.append(f"news store failed ({type(error).__name__}: {error})"[:300])
+        return "; ".join(troubles)
 
-    return step
+    return job

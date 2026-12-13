@@ -5,14 +5,14 @@ are never rewritten.
 """
 
 import json
-from typing import Any, Final, Literal
+from typing import Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from qp.llm.claude import ClaudeError, Reply, Runner, ask
+from qp.llm.claude import TIMEOUT_SECONDS, ClaudeError, Reply, Runner, ask
 
-READ_VERSION: Final = "filings-v1"
-RESEARCH_VERSION: Final = "research-v1"
+READ_VERSION: Final = "filings-v1-sonnet-5-5"
+RESEARCH_VERSION: Final = "research-v1-sonnet-5-5"
 
 READ_SYSTEM: Final = (
     "You read Indian listed-company filings for a long-only cash-equity investor. The input is a "
@@ -41,7 +41,7 @@ class Filing(BaseModel):
     sentiment: float = Field(ge=-1, le=1)
     materiality: float = Field(ge=0, le=1)
     red_flag: bool
-    summary: str = Field(max_length=300)
+    summary: str
 
 
 class Filings(BaseModel):
@@ -53,7 +53,7 @@ class Point(BaseModel):
     model_config = ConfigDict(extra="forbid")
     topic: str
     summary: str
-    sources: list[str] = Field(min_length=1)
+    sources: list[Annotated[str, Field(pattern=r"^https://")]] = Field(min_length=1)
 
 
 class Research(BaseModel):
@@ -62,25 +62,42 @@ class Research(BaseModel):
 
 
 def read_filings(
-    filings: list[dict[str, str]], *, runner: Runner | None = None
+    filings: list[dict[str, str]], *, runner: Runner | None = None, timeout: int = TIMEOUT_SECONDS
 ) -> tuple[dict[str, dict[str, Any]], Reply]:
-    """Features by source_id. Ids we did not send are dropped, so text inside one filing cannot
-    write a row for another company."""
+    """Features by source_id. A bad item is dropped on its own, not with its batch. Ids we did not
+    send, and ids answered twice, are dropped.
+
+    This does not stop text in one filing from colouring the labels of others in the same batch.
+    Before these features may change an order, filings must be read one company per call."""
     sent = [
         {"id": f["source_id"], "symbol": f["symbol"], "category": f["category"],
          "text": f["text"][:1200]}
         for f in filings
     ]  # fmt: skip
-    reply = ask(READ_SYSTEM, json.dumps(sent), Filings.model_json_schema(), runner=runner)
-    try:
-        parsed = Filings.model_validate(reply.output)
-    except ValidationError as error:
-        raise ClaudeError(f"the answer does not fit the schema: {error}") from error
+    reply = ask(
+        READ_SYSTEM, json.dumps(sent), Filings.model_json_schema(), runner=runner, timeout=timeout
+    )
+    items = reply.output.get("items")
+    if not isinstance(items, list):
+        raise ClaudeError("the answer holds no list of items")
     wanted = {f["source_id"] for f in filings}
-    return {i.id: i.model_dump(exclude={"id"}) for i in parsed.items if i.id in wanted}, reply
+    found: dict[str, dict[str, Any]] = {}
+    repeated: set[str] = set()
+    for item in items:
+        try:
+            filing = Filing.model_validate(item)
+        except ValidationError:
+            continue
+        if filing.id in found:
+            repeated.add(filing.id)
+        if filing.id in wanted:
+            found[filing.id] = filing.model_dump(exclude={"id"}) | {"summary": filing.summary[:300]}
+    return {key: value for key, value in found.items() if key not in repeated}, reply
 
 
-def research_market(day: str, *, runner: Runner | None = None) -> tuple[dict[str, Any], Reply]:
+def research_market(
+    day: str, *, runner: Runner | None = None, timeout: int = TIMEOUT_SECONDS
+) -> tuple[dict[str, Any], Reply]:
     """One web-search note. It sends only the date: nothing about holdings leaves the machine."""
     reply = ask(
         RESEARCH_SYSTEM,
@@ -89,7 +106,10 @@ def research_market(day: str, *, runner: Runner | None = None) -> tuple[dict[str
         Research.model_json_schema(),
         tools=("WebSearch",),
         runner=runner,
+        timeout=timeout,
     )
+    if reply.web_searches < 1:  # without a search the sources would be made up
+        raise ClaudeError("no web search was made, so the note has no real sources")
     try:
         return Research.model_validate(reply.output).model_dump(), reply
     except ValidationError as error:

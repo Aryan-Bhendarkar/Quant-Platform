@@ -57,6 +57,19 @@ class RunContext:
     max_pending: int
     notify: Callable[[str], None]
     catch_up_all: bool = False
+    # once per run; returns a note when something went wrong, and never fails the run
+    news: Callable[[], str] | None = None
+
+
+def _news(context: RunContext) -> str:
+    if context.news is None:
+        return ""
+    try:
+        note = context.news()
+    except Exception as error:
+        log.warning("news failed: %s", error)
+        note = f"{type(error).__name__}: {error}"
+    return f" News: {note}" if note else ""
 
 
 def run_daily(context: RunContext) -> Outcome:
@@ -100,7 +113,8 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
         return Outcome(
             "halted",
             f"{len(pending)} sessions pending ({pending[0]} to {pending[-1]}), limit "
-            f"{context.max_pending}. Check the data, then run: qp run daily --catch-up-all",
+            f"{context.max_pending}. Check the data, then run: qp run daily --catch-up-all"
+            + _news(context),
         )
 
     if (context.data_dir / ECO_FLAG).exists():
@@ -108,15 +122,16 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
         if context.now < deadline:
             return Outcome("deferred", f"Eco mode; runs by {deadline:%Y-%m-%d %H:%M} IST")
 
+    note = _news(context)  # first: signals will need it, and collection must not wait
     for session in pending:
         try:
             failure = _run_session(state, run_id, session, context.steps)
         except StepDeferred as wait:
-            return Outcome("deferred", f"{session}: {wait}")
+            return Outcome("deferred", f"{session}: {wait}{note}")
         if failure:
-            return Outcome("failed", f"{session}: {failure}")
+            return Outcome("failed", f"{session}: {failure}{note}")
         state.complete_session(run_id, session)
-    return Outcome("success", f"processed {len(pending)} session(s) up to {pending[-1]}")
+    return Outcome("success", f"processed {len(pending)} session(s) up to {pending[-1]}{note}")
 
 
 def _run_session(state: State, run_id: str, session: date, steps: Sequence[Step]) -> str:
