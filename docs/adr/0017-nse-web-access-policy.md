@@ -124,6 +124,19 @@ Harder, and what to watch:
   ending in the same file name would collide; callers that fetch from more than one archive path
   must pass an explicit `name`.
 
+## Amendment 2026-12-13: the P0-13 verification files
+
+The owner asked for the missing files to be downloaded slowly, one at a time. That includes P0-13's
+69 dated bhavcopy files, which the Consequences above had kept as owner downloads. They may now be
+fetched with `qp data fetch`, under every limit in this ADR.
+
+This does not move price history onto NSE. The files go to `inbox/verification/`, are used to check
+the third-party rows, and the history in `prices_daily` still comes from ADR 0014's route. Anything
+in the hundreds of files is still an owner download.
+
+The pace and the one-request slot are also held on disk now, so they apply across commands and not
+only within one.
+
 ## Alternatives considered
 
 - **Keep the absolute ban.** Honest and zero-risk, but it leaves P1-03 blocked behind a human

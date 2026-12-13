@@ -1,7 +1,7 @@
 """The drop-folder importer (P0-10) and the owner's list of outstanding downloads.
 
-NSE's and niftyindices' terms forbid automated downloads (ADR 0014), so the owner saves each
-reference file by hand into `QP_DATA_DIR/inbox/`. This module only reads files already on disk:
+Files the owner saves by hand (or `qp data fetch` retrieves, ADR 0017) land in
+`QP_DATA_DIR/inbox/`. This module only reads files already on disk:
 it recognises each one by name and content, files it unchanged under `raw/` in the layout the
 first 222 files were filed in by hand, and logs its SHA-256 in `raw/manifest_manual.csv`.
 

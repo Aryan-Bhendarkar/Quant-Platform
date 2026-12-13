@@ -1,22 +1,14 @@
 # Owner downloads
 
-Save every file into `A:\qp-data\inbox\` with its original name, then run `uv run qp data inbox`
-(once P0-10 is built; until then, just collect them there). If a page has moved, search NSE's
-site for the name.
+**Updated 2026-12-13:** code may fetch NSE files at 4 requests a minute (ADR 0017), including the
+verification files in section C. What is left for the owner is section D (the emails) and anything
+in the hundreds of files.
 
-**Since ADR 0017 (2026-12-12) most of this list no longer needs the owner.** Code may fetch NSE
-and NSE Indices files itself at 4 requests a minute through `qp.data.nse_web.nse_transport()`.
-What is still owner-only, and why:
-
-- **Section C** (about 60 verification bhavcopy files) — allowed by the budget, but it is the one
-  place where an automated NSE download would be building price history, which ADR 0014 keeps on
-  the third-party route. Ask before changing that.
-- **Section D** — emails.
-- Anything in the hundreds or thousands of files. ADR 0017 clause 7 keeps bulk out of code.
-
-Sections A and B may be fetched by whichever ticket needs them (P0-13, P0-16), one at a time,
-cached, stopping on a 403 or 429 rather than retrying. Downloading them by hand is still fine and
-is still the fastest route when the owner is at the machine anyway.
+Files saved by hand go into `A:\qp-data\inbox\` with their **original name** (the importer recognises
+files by name and content), then run `uv run qp data inbox`. It files each one unchanged under
+`raw/`, logs its SHA-256, and moves what it cannot validate to `inbox/rejected/` with a reason.
+Nothing is deleted. `uv run qp data todo` lists what is outstanding. A repeat download named
+`name (1).csv` is fine. The `<!-- todo: ... -->` comments are read by that command; leave them.
 
 ## A. Reference files (once now, then monthly)
 
