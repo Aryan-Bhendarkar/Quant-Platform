@@ -10,12 +10,12 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-02](P0-02-laptop-environment-native-windows-gpu-scheduler.md) | Laptop environment: native Windows, GPU, scheduler | P0-01 | – | done |
 | [P0-09](P0-09-daily-run-command-with-catch-up.md) | Daily run command with catch-up | P0-01 | – | done |
 | [P0-03](P0-03-indian-cost-and-tax-model.md) | Indian cost and tax model | P0-01 | yes | done |
-| [P0-16](P0-16-backfill-the-cost-table-to-2005.md) | Backfill the dated cost table toward 2005 (blocks P1-03) | P0-03 | yes | todo |
+| [P0-16](P0-16-backfill-the-cost-table-to-2005.md) | Backfill the dated cost table toward 2005 (blocks P1-03) | P0-03 | yes | in-progress (rates found) |
 | [P0-04](P0-04-daily-price-ingestion-to-parquet.md) | Daily price ingestion to Parquet (history check moved to P0-13) | P0-02, P0-09 | – | done |
 | [P0-14](P0-14-nse-mcp-client-and-nightly-cross-check.md) | NSE MCP client and nightly cross-check | P0-01 | – | done |
 | [P0-10](P0-10-reference-files-and-drop-folder-importer.md) | Reference files and drop-folder importer | P0-09 | – | review |
 | [P0-12](P0-12-import-third-party-bhavcopy-history-data-only.md) | Import third-party bhavcopy history (data only) | P0-04 | – | done |
-| [P0-11](P0-11-security-master-permanent-ids-across-renames-and.md) | Security master: permanent IDs across renames and delistings | P0-10 | – | todo |
+| [P0-11](P0-11-security-master-permanent-ids-across-renames-and.md) | Security master: permanent IDs across renames and delistings | P0-10 | – | review (partial) |
 | [P0-13](P0-13-verification-against-official-files-and-nse-mcp.md) | Verification against official files and NSE MCP | P0-12, P0-14 | – | review (partial) |
 | [P0-15](P0-15-liquidity-universe-and-the-survivor-only-stamp.md) | Liquidity universe and the SURVIVOR_ONLY stamp | P0-11, P0-13 | – | todo |
 | [P0-05](P0-05-corporate-actions-adjusted-prices-data-quality.md) | Corporate actions, adjusted prices, data quality | P0-04, P0-11 | – | todo |
