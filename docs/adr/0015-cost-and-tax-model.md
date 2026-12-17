@@ -5,7 +5,8 @@
 > only. See Consequences.
 
 - Status: accepted
-- Date: 2026-12-11 (rates corrected 2026-12-12 after calculator verification)
+- Date: 2026-12-11 (rates corrected 2026-12-12 after calculator verification; tax history and the
+  2018 grandfathering rule added 2026-12-17, P0-21)
 - Evidence: Angel One brokerage calculator (angelone.in/calculators/brokerage-calculator), driven
   with Playwright on 2026-12-12 over five round trips and written up in
   `docs/research/p0-03-angel-one-calculator-verification-2026-12-12.md`; NSE circulars on
@@ -93,6 +94,21 @@ broker-, exchange- and depository-controlled components.
    are computed outside the strategy. The function returns the base CGT only; the daily report
    can add the owner's slab-dependent surcharge separately.
 
+9. **Tax history from 2005, and the 2018 grandfathering rule is modelled exactly (owner decision,
+   2026-12-17).** `tax()` works for any sale from 2005-01-03. Short-term gains on shares with STT
+   paid are 10% to 2008-03-31 and 15% from 2008-04-01; long-term gains are exempt (section
+   10(38)) to 2018-03-31 and 10% above Rs 1 lakh a year from 2018-04-01 (section 112A). An exempt
+   period is a block marked `exempt`, so `tax()` reports no taxable gain rather than a gain taxed
+   at 0%. Each rate and its source sentence is in `docs/research/p0-21-tax-sources-2026-12-17.md`,
+   marked `unverified` (a statute or Bill memorandum, never seen on a contract note).
+   For a **long-term** sale on or after 2018-04-01 of a share (or equity-fund unit) bought before
+   2018-02-01, the cost is the higher of the actual cost and the lower of the 2018-01-31 close
+   and the sale price (section 55(2)(ac)). It can cut a gain to nil but never makes a loss or
+   turns one into a gain. The caller supplies the close as `Trade.close_2018_01_31`; a trade the
+   rule applies to and has no close raises `CostsError`, never defaults to the actual cost. A
+   short-term sale is not grandfathered, because the section is for gains under section 112A.
+   The rule dates live in `config/costs.yaml` (`tax.grandfathering`).
+
 ## Consequences
 - A backtest without costs *will be* impossible, but is not yet: `charges()` has no caller
   outside its own tests today. There is no fills ledger. The enforcement this ADR intends — every
@@ -131,3 +147,20 @@ broker-, exchange- and depository-controlled components.
   One's published pricing and would undercharge real sell orders below ₹5,000. Rejected.
 - Model surcharge and cess in `tax()`: needs the owner's slab income and other-capital-gain
   totals, which the system does not and should not know. Rejected.
+- **The 2018 rule uses the close, the Act uses the day's highest price.** Section 55(2)(ac)'s
+  Explanation takes "the highest price of the capital asset quoted" on 31 January 2018 (or the last
+  earlier trading day). The owner chose the close on 2026-12-17. A close is never above that day's
+  high, so the model's cost is never higher than the law's and tax is never understated, but it can
+  be overstated: the most is the gap between the high and the close times 10%, on the shares that
+  had a gain above their 2018-01-31 value. To use the high instead, pass the high in the same
+  field; the code does not care which it is, only the field's name would then be wrong.
+- The close is the share's last trading day on or before 2018-01-31 (the Act's own fallback when
+  it did not trade that day), in the same price basis as the trade's buy and sell prices. A split
+  or bonus after 2018-01-31 means all three adjusted, or none; the Act has separate cost rules for
+  bonus shares, which are not modelled. The Act's other rule, for a share not yet listed on
+  2018-01-31, cannot arise from an on-exchange purchase and is not modelled.
+- Someone has to supply `close_2018_01_31` for each such trade, from the price store. Backtests
+  that sell pre-2018 holdings after 2018-04-01 stop with a `CostsError` until they do. Nothing in
+  the repo supplies it yet (P1-03).
+- Not modelled, and the sources do not say whether it matters: section 112A needs STT paid on the
+  purchase as well, with exceptions notified separately. An on-exchange delivery buy has paid it.

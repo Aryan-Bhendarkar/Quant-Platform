@@ -234,20 +234,43 @@ etf_instruments:
   LIQUIDBEES: other_fund_unit
 
 # Capital-gains tax on equity on which STT has been paid (shares and equity-fund units).
+# Sources, files and SHA-256: docs/research/p0-21-tax-sources-2026-12-17.md. `verification` has the
+# meaning it has for charges: `unverified` is a statute or Bill memorandum, never seen on a
+# contract note. The first block starts 2005-01-01, the start of the price history; the law began
+# earlier (STT, Chapter VII of the Finance (No.2) Act 2004) and no saved source gives the date.
 # Finance Act 2024 raised both rates and the LTCG exemption, effective for transfers from 2024-07-23.
 tax:
   stcg_percent:                                   # holding <= 12 months
+    - effective_from: 2005-01-01
+      rate: 0.10                                  # section 111A, 2004 memo p.11; 2008 memo p.10
+      verification: unverified
     - effective_from: 2008-04-01
-      rate: 0.15
+      rate: 0.15                                  # Finance Act 2008, assessment year 2009-10; 2008 memo p.10
+      verification: unverified
     - effective_from: 2024-07-23
       rate: 0.20
   ltcg_percent:                                   # holding > 12 months
+    - effective_from: 2005-01-01
+      rate: 0.0                                   # section 10(38): exempt, 2004 memo p.11
+      exempt: true                                # not "taxable at 0%": tax() reports 0 taxable gain
+      verification: unverified
     - effective_from: 2018-04-01
-      rate: 0.10
+      rate: 0.10                                  # section 112A, Finance Act 2018 p.17-18
       exemption_per_fy_inr: 100000
+      verification: unverified
     - effective_from: 2024-07-23
       rate: 0.125
       exemption_per_fy_inr: 125000
+  # Section 55(2)(ac), Finance Act 2018 p.13-14. For a long-term sale on or after
+  # `sold_on_or_after` of a share bought before `acquired_before`, the cost is
+  # max(actual cost, min(value on `value_date`, sale price)). The Act says "highest price quoted"
+  # that day; the owner chose the close on 2026-12-17 (ADR 0015), which is never higher, so tax is
+  # never understated. The value itself comes from the caller (`Trade.close_2018_01_31`). A
+  # short-term sale is not grandfathered.
+  grandfathering:
+    acquired_before: 2018-02-01
+    sold_on_or_after: 2018-04-01
+    value_date: 2018-01-31
   # Section 2(42A): listed equity with STT paid is long-term when held for MORE than 12 months.
   # Measured in calendar months, not 365 days: buy 2024-01-01 / sell 2025-01-01 is exactly 12
   # months but 366 days, and is short-term. Selling on the 12-month mark itself is short-term.

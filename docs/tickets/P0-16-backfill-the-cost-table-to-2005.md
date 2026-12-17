@@ -144,8 +144,8 @@ Moved to follow-up tickets: P0-18 (index windows complete), P0-19 (NSE refusal a
 P0-20 (hand reconciliation per gate window, contract note). The 2005-01-03 to 2005-09-19 window
 stays unpriced (owner decision, 2026-12-17).
 
-Capital-gains tax before 2008-04-01 (short-term) and 2018-04-01 (long-term) is open: `tax()`
-raises for a sale before the first rate block, and backtests start in 2005. Moved to P0-21.
+Capital-gains tax before 2008-04-01 (short-term) and 2018-04-01 (long-term) was open: `tax()`
+raised for a sale before the first rate block. Done in P0-21.
 
 ## Real-data check
 
@@ -156,6 +156,8 @@ raises for a sale before the first rate block, and backtests start in 2005. Move
 
 ## Out of scope
 
+- Capital-gains tax history: first written here as out of scope, wrongly, because backtests run
+  from 2005. Done in P0-21.
 - Brokerage before 2019-10-01: the owner's Angel One account did not exist. If a backtest needs
   pre-2019 brokerage, use the 2019-10-01 block's rates and say so in the tear sheet, or add a
   block citing Angel One's own historical pricing page — not a guess.
