@@ -157,3 +157,28 @@ def test_a_block_page_served_as_200_is_a_stop(tmp_path: Path) -> None:
     page = b"<html><body>Please verify you are human</body></html>"
     with pytest.raises(feeds.FeedBlockedError):
         feeds.fetch("rbi_press_releases", lambda _: page, now=lambda: NOW, keep=tmp_path)
+
+
+def test_escaped_markup_is_removed_not_passed_on() -> None:
+    assert feeds._text("a &lt;script&gt;alert(1)&lt;/script&gt; b &amp; c") == "a alert(1) b & c"
+
+
+def test_a_download_that_drips_past_the_total_limit_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Slow:
+        def __enter__(self) -> "Slow":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def read1(self, size: int) -> bytes:
+            assert size <= 16384  # asked for a few KB at most, so the clock is checked often
+            return b"x"
+
+    ticks = iter([0.0, 0.0, 100.0, 200.0])
+    monkeypatch.setattr(feeds, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(feeds._OPENER, "open", lambda *a, **k: Slow())
+    with pytest.raises(ann.AnnouncementError, match="not finished"):
+        feeds.download(feeds.FEEDS["sebi_rss"].url)

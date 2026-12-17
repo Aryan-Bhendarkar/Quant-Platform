@@ -10,6 +10,7 @@ Times are stored as naive UTC.
 
 import hashlib
 import json
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import astuple, dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -21,12 +22,16 @@ import duckdb
 
 from qp.data.calendar import IST
 
+log = logging.getLogger("qp.daily")
+
 SOURCE: Final = "nse_announcements"
 URL: Final = "https://www.nseindia.in/api/corporate-announcements?index=equities"
 # 819 rows came back for two days (2026-12-13), with no cap seen. Far above that, treat the
 # answer as possibly cut and refuse it.
 ROW_LIMIT: Final = 5000
 CLOCK_SKEW: Final = timedelta(minutes=10)
+MAX_BAD_ROWS: Final = 3  # rows out of range or dated after receipt that are dropped alone
+BAD_FRACTION: Final = 20  # ... or one in this many, if that is more
 
 # Filings that carry no news. A denylist: an unknown category is read.
 ROUTINE: Final = frozenset(
@@ -145,14 +150,27 @@ def fetch(
         raise AnnouncementError(f"{len(payload)} rows: at the limit, so it may be cut")
     ingested = _utc(received)
     rows = [_row(entry, ingested) for entry in payload]
+    good: list[Announcement] = []
     for row in rows:
         day = row.published_at.replace(tzinfo=UTC).astimezone(IST).date()
         # dissemination can follow submission past midnight, hence one day of slack at the end
-        if not start <= day <= end + timedelta(days=1):
-            raise AnnouncementError(f"{row.source_id}: dated {day}, outside {start}..{end}")
-        if row.published_at > ingested + CLOCK_SKEW:
-            raise AnnouncementError(f"{row.source_id}: published after we received it")
-    return rows
+        outside = not start <= day <= end + timedelta(days=1)
+        if not outside and row.published_at <= ingested + CLOCK_SKEW:
+            good.append(row)
+    # A few odd rows are dropped alone: refusing the whole answer would stall collection until
+    # its look-back ran out and lost days. Many odd rows mean the answer cannot be trusted.
+    bad = len(rows) - len(good)
+    if bad:
+        log.warning(
+            "dropped %d of %d rows outside %s..%s or dated in the future",
+            bad,
+            len(rows),
+            start,
+            end,
+        )
+    if bad and (not good or bad > len(good) or bad > max(MAX_BAD_ROWS, len(rows) // BAD_FRACTION)):
+        raise AnnouncementError(f"{bad} of {len(rows)} rows are outside {start}..{end} or future")
+    return good
 
 
 class NewsStore:
@@ -264,6 +282,13 @@ class NewsStore:
 
     def collected_through(self) -> date | None:
         row = self._con.execute("select max(through) from collected").fetchone()
+        return row[0] if row else None
+
+    def last_attempt_at(self) -> datetime | None:
+        """When news collection was last tried, successful or not, as naive UTC."""
+        row = self._con.execute(
+            "select max(ran_at) from news_runs where detail like 'collect:%'"
+        ).fetchone()
         return row[0] if row else None
 
     def mark_collected(self, through: date, now: datetime) -> None:

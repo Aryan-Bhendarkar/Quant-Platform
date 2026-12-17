@@ -66,6 +66,16 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Last session
 
+- 2026-12-17: **nse_check was blocking every daily run.** SmartAPI's interim candles for 2026-12-11
+  held last-traded prices, not official closes, for ASTRAMICRO (1794.0 vs 1784.4) and BALUFORGE
+  (512.5 vs 513.4); about 4 of 250 stocks a day differ this way (also 4 on 12-16). Fixed by
+  fetching the official bhavcopy for 12-11, 12-14, 12-15 and 12-16 (4 paced NSE requests) with
+  `qp data fetch` and importing them with `qp data update --date`; none of the days conflicted.
+  Open: the daily run should fetch the previous session's official file itself, or the
+  check will stop it again every few days. PR #19 reviewed twice and fixed (news runs after the
+  sessions); PR #18's findings are in `docs/proposals/2026-12-17-p0-16-review-findings.md`
+  (protected zone, owner mode).
+
 - 2026-12-13: combined P0-06, 07, 10, 11, 13, 16 and ADR 0017. Downloaded 69 verification files,
   3 index releases and 56 circulars at 4 a minute with no refusals. Decisions: ADR 0016 accepted;
   news is collected, not researched, so the price holdout stays clean.

@@ -364,3 +364,32 @@ def test_a_feed_is_asked_once_a_day_even_when_the_run_repeats(tmp_path: Path) ->
     assert len(urls) == len(regulator_feeds.FEEDS)
     run_step(tmp_path, Feed(), Claude(), feed_get=get, now=NOW + timedelta(days=1))
     assert len(urls) == 2 * len(regulator_feeds.FEEDS)
+
+
+def test_one_odd_row_is_dropped_alone_but_many_refuse_the_answer() -> None:
+    odd = entry(seq="9", exchdisstime="01-Dec-2026 10:00:00")
+    rows = ann.fetch(Feed([entry(), odd]), PREVIOUS, SESSION, now=lambda: NOW)
+    assert [row.source_id for row in rows] == ["1"]
+    mostly_bad = [entry(seq=str(i), exchdisstime="01-Dec-2026 10:00:00") for i in range(3)]
+    with pytest.raises(ann.AnnouncementError):  # 3 odd rows beside 1 good one is not "a few"
+        ann.fetch(Feed([entry(), *mostly_bad]), PREVIOUS, SESSION, now=lambda: NOW)
+    many = [entry(seq=str(i), exchdisstime="01-Dec-2026 10:00:00") for i in range(5)]
+    with pytest.raises(ann.AnnouncementError):
+        ann.fetch(Feed([entry(), *many]), PREVIOUS, SESSION, now=lambda: NOW)
+
+
+def test_an_only_recent_news_run_does_nothing_but_a_stale_one_collects(tmp_path: Path) -> None:
+    job_args: dict[str, Any] = {"now": NOW}
+    run_step(tmp_path, Feed(), Claude(), **job_args)
+    feed = Feed()
+    job = news_job(
+        tmp_path, latest=lambda: SESSION, symbols=lambda _: ["AAA"], transport=lambda: feed,
+        now=lambda: NOW + timedelta(hours=1), runner=Claude(), feed_get=no_feeds,
+    )  # fmt: skip
+    assert job(only_if_stale=True) == "" and feed.urls == []
+    later = news_job(
+        tmp_path, latest=lambda: SESSION, symbols=lambda _: ["AAA"], transport=lambda: feed,
+        now=lambda: NOW + timedelta(hours=7), runner=Claude(), feed_get=no_feeds,
+    )  # fmt: skip
+    later(only_if_stale=True)
+    assert len(feed.urls) == 1

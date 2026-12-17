@@ -9,7 +9,7 @@ share one time budget. An NSE refusal is remembered so it is not sent again (ADR
 import logging
 import time
 from collections.abc import Callable, Sequence
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -28,6 +28,7 @@ FIRST_LOOKBACK_DAYS: Final = 3
 BACKLOG_DAYS: Final = 7
 BUDGET_SECONDS: Final = 480  # the whole news work; the daily run is killed at 30 minutes
 MIN_CALL_SECONDS: Final = 30
+STALE_AFTER: Final = timedelta(hours=6)  # a run with nothing pending collects only if older
 
 
 def news_job(  # noqa: PLR0915 (three small closures share one data folder and budget)
@@ -40,7 +41,7 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     runner: claude.Runner | None = None,
     feed_get: Callable[[str], bytes] = regulator_feeds.download,
     clock: Callable[[], float] = time.monotonic,
-) -> Callable[[], str]:
+) -> Callable[..., str]:
     flag = data_dir / BLOCK_FLAG
 
     def collect(store: announcements.NewsStore, _: float) -> str:
@@ -70,7 +71,9 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     def feed(name: str) -> Callable[[announcements.NewsStore, float], str]:
         stop = data_dir / FEED_BLOCK.format(name=name)
 
-        def part(store: announcements.NewsStore, _: float) -> str:
+        def part(store: announcements.NewsStore, deadline: float) -> str:
+            if left(deadline) < MIN_CALL_SECONDS:
+                raise announcements.AnnouncementError("no time left in the news budget")
             if stop.exists():
                 raise announcements.AnnouncementError(
                     f"not asked: {name} refused us earlier (delete {stop.name} to retry)"
@@ -123,11 +126,18 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
         )
         return f"{len(body['points'])} points"
 
-    def job() -> str:
+    def job(*, only_if_stale: bool = False) -> str:
         deadline = clock() + BUDGET_SECONDS
         troubles: list[str] = []
         try:
             with announcements.NewsStore(data_dir / "state.duckdb") as store:
+                last = store.last_attempt_at()
+                if (
+                    only_if_stale
+                    and last is not None
+                    and now() - last.replace(tzinfo=UTC) < STALE_AFTER
+                ):
+                    return ""
                 steps = (
                     ("collect", collect),
                     *((name, feed(name)) for name in regulator_feeds.FEEDS),

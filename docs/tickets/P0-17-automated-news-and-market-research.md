@@ -61,3 +61,17 @@ manual step.
   failure leaves the run successful and flagged. Items are stored under symbol `MARKET` and read
   with the existing filings prompt (no version change); reading them with a market-wide prompt is
   a later decision once their labels have been looked at.
+
+## Review fixes (2026-12-17)
+
+- News now runs **after** the sessions, so a slow source or Claude call cannot delay prices. It is
+  skipped when a session is deferred (the next run does it), and a run with nothing pending
+  collects only if the last attempt is over 6 hours old.
+- A few odd NSE rows are dropped and logged instead of refusing the whole answer (which stalled
+  collection until the 14-day look-back lost days). No good rows, more bad than good, or more
+  than 3 (or 1 in 20) still refuses it.
+- Feed downloads are capped at 60 s in total and read in small chunks; feed text is
+  stripped, decoded and stripped again.
+- Remaining: the five-session check, per-company reading and `research_as_of` (see above), and
+  the feeds' short windows (RBI about 10 items, SEBI about 30): a gap of several days can lose items.
+

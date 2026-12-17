@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, time
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any, Final
 from urllib.parse import parse_qs, urlsplit
 
@@ -35,7 +36,8 @@ from qp.data.nse_web import USER_AGENT
 
 MARKET: Final = "MARKET"
 MAX_BYTES: Final = 5_000_000
-TIMEOUT_SECONDS: Final = 30
+TIMEOUT_SECONDS: Final = 30  # per socket operation
+TOTAL_SECONDS: Final = 60  # for the whole download, however slowly it drips
 TEXT_LIMIT: Final = 2000
 BLOCK_CODES: Final = frozenset({401, 403, 429, 451})
 
@@ -59,8 +61,10 @@ FEEDS: Final = {
 
 
 def _text(markup: str | None) -> str:
+    """Plain text. Tags are removed, entities decoded, and tags that decoding reveals removed
+    too, so `&lt;script&gt;` does not reach the model as markup."""
     stripped = re.sub(r"<[^>]+>", " ", markup or "")
-    return " ".join(html.unescape(stripped).split())
+    return " ".join(re.sub(r"<[^>]+>", " ", html.unescape(stripped)).split())
 
 
 def _items(body: bytes) -> list[ET.Element]:
@@ -173,11 +177,18 @@ def download(url: str) -> bytes:
     if parts.hostname not in {spec.host for spec in FEEDS.values()}:
         raise ValueError(f"{url}: host is not a known feed host")
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310
+    stop = monotonic() + TOTAL_SECONDS
+    chunks: list[bytes] = []
+    size = 0
     with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
-        body: bytes = response.read(MAX_BYTES + 1)
-    if len(body) > MAX_BYTES:
-        raise AnnouncementError(f"{url}: more than {MAX_BYTES} bytes")
-    return body
+        while chunk := response.read1(8192):  # small, so the clock below is checked often
+            size += len(chunk)
+            if size > MAX_BYTES:
+                raise AnnouncementError(f"{url}: more than {MAX_BYTES} bytes")
+            if monotonic() > stop:
+                raise AnnouncementError(f"{url}: not finished in {TOTAL_SECONDS} s")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def fetch(

@@ -58,14 +58,16 @@ class RunContext:
     notify: Callable[[str], None]
     catch_up_all: bool = False
     # once per run; returns a note when something went wrong, and never fails the run
-    news: Callable[[], str] | None = None
+    news: Callable[..., str] | None = None
 
 
-def _news(context: RunContext) -> str:
+def _news(context: RunContext, *, only_if_stale: bool = False) -> str:
+    """News runs after the sessions, so a slow source or Claude call can never delay prices.
+    With `only_if_stale` (nothing was pending) it skips unless the last collection is old."""
     if context.news is None:
         return ""
     try:
-        note = context.news()
+        note = context.news(only_if_stale=only_if_stale)
     except Exception as error:
         log.warning("news failed: %s", error)
         note = f"{type(error).__name__}: {error}"
@@ -107,7 +109,8 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
     # With no history there is nothing to catch up: start from the latest completed session.
     pending = [latest] if done is None else calendar.sessions_between(done, latest)
     if not pending:
-        return Outcome("nothing_pending", f"up to date at {done}")
+        note = _news(context, only_if_stale=True)  # weekends and holidays still collect, rarely
+        return Outcome("nothing_pending", f"up to date at {done}{note}")
 
     if len(pending) > context.max_pending and not context.catch_up_all:
         return Outcome(
@@ -122,16 +125,17 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
         if context.now < deadline:
             return Outcome("deferred", f"Eco mode; runs by {deadline:%Y-%m-%d %H:%M} IST")
 
-    note = _news(context)  # first: signals will need it, and collection must not wait
     for session in pending:
         try:
             failure = _run_session(state, run_id, session, context.steps)
         except StepDeferred as wait:
-            return Outcome("deferred", f"{session}: {wait}{note}")
+            return Outcome("deferred", f"{session}: {wait}")  # the next run does the news
         if failure:
-            return Outcome("failed", f"{session}: {failure}{note}")
+            return Outcome("failed", f"{session}: {failure}{_news(context)}")
         state.complete_session(run_id, session)
-    return Outcome("success", f"processed {len(pending)} session(s) up to {pending[-1]}{note}")
+    return Outcome(
+        "success", f"processed {len(pending)} session(s) up to {pending[-1]}{_news(context)}"
+    )
 
 
 def _run_session(state: State, run_id: str, session: date, steps: Sequence[Step]) -> str:
