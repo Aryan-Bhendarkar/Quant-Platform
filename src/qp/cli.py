@@ -14,7 +14,8 @@ from filelock import FileLock, Timeout
 
 from pipelines import notify
 from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_daily
-from pipelines.steps import default_steps, smartapi_broker
+from pipelines.news import news_job
+from pipelines.steps import allowed_etfs, default_steps, smartapi_broker
 from qp import __version__
 from qp.data import inbox as inbox_import
 from qp.data import (
@@ -28,6 +29,7 @@ from qp.data import (
     verify,
 )
 from qp.data.bhavcopy import BhavcopyError
+from qp.data.broker_jobs import daily_symbols
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
 from qp.data.store import ConflictError, import_file, scan_prices
@@ -541,6 +543,11 @@ def daily(
         max_pending=max_pending_sessions(),
         notify=notify.telegram,
         catch_up_all=catch_up_all,
+        news=news_job(
+            Path(data_dir),
+            latest=lambda: latest,
+            symbols=lambda day: daily_symbols(Path(data_dir), allowed_etfs(), on_or_before=day),
+        ),
     )
     outcome = run_daily(context)
     typer.echo(f"{outcome.status}: {outcome.detail}")

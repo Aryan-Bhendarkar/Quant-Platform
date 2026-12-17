@@ -190,3 +190,61 @@ def test_uncovered_calendar_year_fails_and_alerts(tmp_path: Path) -> None:
     outcome = run(tmp_path, datetime(2031, 3, 3, 20, 0, tzinfo=IST), [], messages=messages)
     assert outcome.status == "failed"
     assert "2031" in messages[-1]
+
+
+class News:
+    """A news hook that records when it ran, and the order against the session work."""
+
+    def __init__(self, log: list[str], note: str = "") -> None:
+        self.log, self.note = log, note
+
+    def __call__(self, *, only_if_stale: bool = False) -> str:
+        self.log.append("news-stale" if only_if_stale else "news")
+        return self.note
+
+
+def run_with_news(data_dir: Path, now: datetime, steps: list[Step], news: News) -> Outcome:
+    return run_daily(
+        RunContext(
+            data_dir=data_dir,
+            now=now,
+            calendar=CALENDAR,
+            steps=steps,
+            max_pending=5,
+            notify=lambda _: None,
+            news=news,
+        )
+    )
+
+
+def test_news_runs_after_the_sessions_so_it_cannot_delay_prices(tmp_path: Path) -> None:
+    log: list[str] = []
+    outcome = run_with_news(
+        tmp_path, at(2), [Step("work", lambda day: log.append(f"work {day}"))], News(log, "slow")
+    )
+    assert log == ["work 2030-01-02", "news"]
+    assert outcome.status == "success" and outcome.detail.endswith("News: slow")
+
+
+def test_news_still_runs_when_a_session_fails_but_not_when_deferred(tmp_path: Path) -> None:
+    log: list[str] = []
+
+    def boom(_: date) -> None:
+        raise RuntimeError("boom")
+
+    def wait(_: date) -> None:
+        raise StepDeferred("not yet")
+
+    assert run_with_news(tmp_path, at(2), [Step("work", boom)], News(log)).status == "failed"
+    assert log == ["news"]
+    log.clear()
+    assert run_with_news(tmp_path, at(2), [Step("work", wait)], News(log)).status == "deferred"
+    assert log == []
+
+
+def test_news_is_asked_to_run_only_if_stale_when_nothing_is_pending(tmp_path: Path) -> None:
+    log: list[str] = []
+    run_with_news(tmp_path, at(2), [Step("work", Recorder())], News(log))
+    log.clear()
+    outcome = run_with_news(tmp_path, at(2, 21), [Step("work", Recorder())], News(log))
+    assert outcome.status == "nothing_pending" and log == ["news-stale"]
