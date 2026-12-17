@@ -571,18 +571,8 @@ def tax(
 
 def _check_taxable(trade: Trade, cfg: CostsConfig) -> None:
     """Refuse a trade whose instrument is not known to be taxed at the equity rates."""
-    if trade.instrument == "share":
-        if trade.symbol in cfg.etf_instruments:
-            raise CostsError(
-                f"{trade.symbol} is an ETF in etf_instruments but the trade says share"
-            )
-        return
-    mapped = etf_instrument(trade.symbol, cfg)  # raises for an unmapped symbol
-    if mapped != trade.instrument:
-        raise CostsError(
-            f"{trade.symbol} is {mapped} in etf_instruments, the trade says {trade.instrument}"
-        )
-    if mapped == "other_fund_unit":
+    _check_symbol_instrument(trade.symbol, trade.instrument, cfg)
+    if trade.instrument == "other_fund_unit":
         raise CostsError(f"tax on {trade.symbol}, a non-equity fund, is not modelled")
 
 

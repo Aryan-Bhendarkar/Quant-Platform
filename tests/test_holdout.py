@@ -144,8 +144,9 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
             found.append("allow_holdout")
         elif isinstance(node, ast.Name) and node.id == "__import__":
             found.append("__import__")
-        elif isinstance(node, ast.Constant) and node.value == "prices_daily":
-            found.append("prices_daily")
+        elif isinstance(node, ast.Constant) and node.value in ("prices_daily", "QP_CONFIG_DIR"):
+            # QP_CONFIG_DIR moves the holdout start; only the owner's shell may set it
+            found.append(str(node.value))
     return found
 
 
@@ -173,6 +174,7 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "from importlib import import_module",
         "__import__('qp.data.store')",
         "pl.scan_parquet(folder / 'prices_daily')",
+        "os.environ['QP_CONFIG_DIR'] = '/tmp/later'",
         "universe(day, allow_holdout=True)",
         "from qp.cli import scan_prices",
         "from qp import cli",
