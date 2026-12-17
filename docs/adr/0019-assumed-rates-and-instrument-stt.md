@@ -35,11 +35,11 @@ rounded up per order, and the Rs 50 per-note cap of 2010 is ignored.
 ## Consequences
 
 - `charges()` prices from **2005-09-20**, not from 2005: 2005-01-03 to 2005-09-19 is not priced
-  (it raises). Open owner decision: leave it unpriced, or add an assumed `exchange_fee` block at
-  the highest rate seen (Rs 4 per lakh) like the other early components. `charges()` prices
-  2008-09, February to June 2020 and 2022. **`tax()` does not reach as far**: its rates start at 2008-04-01 (short-term) and
-  2018-04-01 (long-term), so an after-tax run cannot yet cover the 2008 window or a pre-2018
-  long-term hold.
+  (it raises). The owner decided on 2026-12-17 to leave it unpriced rather than add an assumed
+  `exchange_fee` block (Rs 4 per lakh, the highest rate seen). `charges()` prices 2008-09,
+  February to June 2020 and 2022. **`tax()` does not reach as far**: its rates start at
+  2008-04-01 (short-term) and 2018-04-01 (long-term), so an after-tax run cannot yet cover the
+  2008 window or a pre-2018 long-term hold.
 - The Karnataka text comes from non-official compilations (PRS to 2015, Indian Kanoon to
   December 2019). A change between January and June 2020 would not show in either.
 - Brokerage before 2019 is **not an upper bound**: full-service brokers then charged more. A

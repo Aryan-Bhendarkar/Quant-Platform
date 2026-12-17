@@ -81,10 +81,9 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   (`docs/proposals/2026-12-17-p0-16-review-findings.md`): `Trade` now states its instrument and
   `tax()` refuses an unmapped or mislabelled ETF; `charges(symbol=...)`; assumed/unstated
   verification raises everywhere; holdout guard lists files, not folders, and scans `pipelines/`;
-  `QP_CONFIG_DIR`. Open: item 4's decision (price 2005-01-03 to 2005-09-19 or not), item 5's list
-  of uncapped data files needs the owner's read (`security_master.py`, `universe_membership.py`).
-- 2026-12-13 (Claude Code, owner mode): applied the P0-16 circular rates, sourced the SEBI fee,
-  added the capped price loader, then decided assumed rates and ETF STT (ADR 0019). Sources: `docs/research/p0-16-rate-sources-2026-12-13.md`.
+  `QP_CONFIG_DIR`. Follow-ups (2026-12-17): `QP_CONFIG_DIR` now works only under pytest; the
+  2005-01-03 to 2005-09-19 window stays unpriced; `research/` is confirmed free of `security_master`
+  and `universe_membership`; P0-16's unticked criteria moved to P0-18, P0-19 and P0-20.
 
 - 2026-12-13: combined P0-06, 07, 10, 11, 13, 16 and ADR 0017. Downloaded 69 verification files,
   3 index releases and 56 circulars at 4 a minute with no refusals. Decisions: ADR 0016 accepted;
