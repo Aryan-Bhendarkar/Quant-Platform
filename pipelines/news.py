@@ -13,13 +13,14 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from qp.data import announcements, nse_web
+from qp.data import announcements, nse_web, regulator_feeds
 from qp.data.calendar import IST
 from qp.llm import claude, news
 
 log = logging.getLogger("qp.daily")
 
 BLOCK_FLAG: Final = "nse_blocked.txt"  # the owner deletes it once NSE answers by hand again
+FEED_BLOCK: Final = "{name}_blocked.txt"  # the same, per regulator feed
 BATCH: Final = 100
 MAX_BATCHES: Final = 3
 LOOKBACK_DAYS: Final = 14  # furthest a collection reaches back after an outage
@@ -37,6 +38,7 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     transport: Callable[[], Any] = nse_web.nse_transport,
     now: Callable[[], datetime] = lambda: datetime.now(IST),
     runner: claude.Runner | None = None,
+    feed_get: Callable[[str], bytes] = regulator_feeds.download,
     clock: Callable[[], float] = time.monotonic,
 ) -> Callable[[], str]:
     flag = data_dir / BLOCK_FLAG
@@ -65,11 +67,31 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
         store.mark_collected(end, now())
         return f"{added} new of {len(rows)} filings {start}..{end}"
 
+    def feed(name: str) -> Callable[[announcements.NewsStore, float], str]:
+        stop = data_dir / FEED_BLOCK.format(name=name)
+
+        def part(store: announcements.NewsStore, _: float) -> str:
+            if stop.exists():
+                raise announcements.AnnouncementError(
+                    f"not asked: {name} refused us earlier (delete {stop.name} to retry)"
+                )
+            folder = data_dir / "raw" / "feeds" / name
+            if any(folder.glob(f"{now():%Y%m%d}T*.xml")):
+                return "already fetched today"  # reruns and catch-up do not ask again
+            try:
+                rows, dropped = regulator_feeds.fetch(name, feed_get, now=now, keep=folder)
+            except regulator_feeds.FeedBlockedError as error:
+                stop.write_text(f"{now().isoformat()} {error}\n", encoding="utf-8")
+                raise
+            return f"{store.add(rows)} new of {len(rows)} items, {dropped} dropped"
+
+        return part
+
     def left(deadline: float) -> int:
         return int(min(claude.TIMEOUT_SECONDS, deadline - clock()))
 
     def read(store: announcements.NewsStore, deadline: float) -> str:
-        wanted = list(symbols(latest()))
+        wanted = [*symbols(latest()), regulator_feeds.MARKET]
         since = now().date() - timedelta(days=BACKLOG_DAYS)
         done = calls = 0
         while calls < MAX_BATCHES and left(deadline) >= MIN_CALL_SECONDS:
@@ -106,7 +128,13 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
         troubles: list[str] = []
         try:
             with announcements.NewsStore(data_dir / "state.duckdb") as store:
-                for name, part in (("collect", collect), ("read", read), ("research", research)):
+                steps = (
+                    ("collect", collect),
+                    *((name, feed(name)) for name in regulator_feeds.FEEDS),
+                    ("read", read),
+                    ("research", research),
+                )
+                for name, part in steps:
                     try:
                         status, detail = "ok", part(store, deadline)
                     except Exception as error:  # news must never fail the run

@@ -3,6 +3,7 @@
 import ast
 import json
 import subprocess
+import urllib.error
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import pytest
 
 from pipelines.news import BLOCK_FLAG, news_job
 from qp.data import announcements as ann
+from qp.data import regulator_feeds
 from qp.data.calendar import IST
 from qp.data.nse_web import NseBlockedError
 from qp.llm import claude, news
@@ -84,7 +86,16 @@ def _claude_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(claude.shutil, "which", lambda _: "claude")
 
 
+EMPTY_RSS = b'<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>'
+
+
+def no_feeds(url: str) -> bytes:
+    """The regulator feeds answer with nothing; no test here may reach the network."""
+    return EMPTY_RSS
+
+
 def run_step(tmp_path: Path, feed: Feed, model: Claude, now: datetime = NOW, **more: Any) -> str:
+    more.setdefault("feed_get", no_feeds)
     return news_job(
         tmp_path,
         latest=lambda: SESSION,
@@ -289,3 +300,67 @@ def test_no_model_call_is_made_once_the_budget_is_spent(tmp_path: Path) -> None:
     note = run_step(tmp_path, Feed(), model, clock=lambda: next(ticks, 10_000.0))
     assert model.calls == []
     assert "research failed" in note
+
+
+# --- regulator feeds in the job ---------------------------------------------------------------
+
+
+def rbi_item(prid: str = "64206") -> bytes:
+    return (
+        b'<rss version="2.0"><channel><item><title>Repo rate unchanged</title>'
+        b"<description>MPC decision</description>"
+        b"<link>https://www.rbi.org.in/scripts/x.aspx?prid=" + prid.encode() + b"</link>"
+        b"<pubDate>Fri, 11 Dec 2026 15:00:00</pubDate></item></channel></rss>"
+    )
+
+
+def test_regulator_items_are_stored_and_read_with_the_filings(tmp_path: Path) -> None:
+    model = Claude()
+    note = run_step(
+        tmp_path, Feed(), model,
+        feed_get=lambda url: rbi_item() if "rbi" in url else EMPTY_RSS,
+    )  # fmt: skip
+    assert note == ""
+    rows = query(tmp_path, "select symbol, source from raw_announcements order by symbol")
+    assert rows == [("AAA", "nse_announcements"), ("MARKET", "rbi_press_releases")]
+    sent = {item["id"] for item in json.loads(model.calls[0]["input"])}
+    assert sent == {"1", "rbi:64206"}
+    assert query(tmp_path, "select count(*) from news_features") == [(2,)]
+
+
+def test_a_failed_feed_flags_the_run_but_not_the_other_sources(tmp_path: Path) -> None:
+    def get(url: str) -> bytes:
+        if "sebi" in url:
+            raise TimeoutError("slow")
+        return rbi_item()
+
+    note = run_step(tmp_path, Feed(), Claude(), feed_get=get)
+    assert "sebi_rss failed" in note and "rbi" not in note
+    assert query(tmp_path, "select count(*) from raw_announcements") == [(2,)]
+
+
+def test_a_feed_refusal_is_remembered_and_not_sent_again(tmp_path: Path) -> None:
+    urls: list[str] = []
+
+    def refuse(url: str) -> bytes:
+        urls.append(url)
+        raise urllib.error.HTTPError(url, 403, "no", None, None)  # type: ignore[arg-type]
+
+    run_step(tmp_path, Feed(), Claude(), feed_get=refuse)
+    run_step(tmp_path, Feed(), Claude(), feed_get=refuse)
+    assert len(urls) == len(regulator_feeds.FEEDS)  # each asked once, over two runs
+    assert (tmp_path / "sebi_rss_blocked.txt").exists()
+
+
+def test_a_feed_is_asked_once_a_day_even_when_the_run_repeats(tmp_path: Path) -> None:
+    urls: list[str] = []
+
+    def get(url: str) -> bytes:
+        urls.append(url)
+        return EMPTY_RSS
+
+    run_step(tmp_path, Feed(), Claude(), feed_get=get)
+    run_step(tmp_path, Feed(), Claude(), feed_get=get, now=NOW + timedelta(hours=1))
+    assert len(urls) == len(regulator_feeds.FEEDS)
+    run_step(tmp_path, Feed(), Claude(), feed_get=get, now=NOW + timedelta(days=1))
+    assert len(urls) == 2 * len(regulator_feeds.FEEDS)

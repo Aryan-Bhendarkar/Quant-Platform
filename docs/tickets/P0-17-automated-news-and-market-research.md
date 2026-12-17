@@ -1,7 +1,7 @@
 # P0-17: Automated news collection and Claude research
 
 - Phase: 0 (collection), features stay shadow until Phase 4
-- Status: in review
+- Status: review
 - Depends on: P0-09
 - protected: no
 - Spec: docs/architecture/system-spec.md §8, §10, §18; ADR 0017, ADR 0018
@@ -15,7 +15,8 @@ manual step.
 
 - [x] NSE announcements collected per pending day through `qp.data.nse_web`; date range and row
       limit measured, and a truncated answer refused
-- [ ] At least one free news source with terms read and recorded, chosen after a real request
+- [x] At least one free news source with terms read and recorded, chosen after a real request
+      (RBI press releases and the SEBI feed, 2026-12-17; see Evidence)
 - [x] `raw_announcements` and `news_features` as in ADR 0016, insert-only, with `published_at` and
       `ingested_at` kept apart; leakage test
 - [x] `src/qp/llm/` calls `claude -p` with a JSON schema and no tools; test that it imports nothing
@@ -45,3 +46,18 @@ manual step.
   them as noisy until measured.
 - The market note cites web pages nobody has checked. It is context, not a fact source.
 - Open: no general news API yet (GDELT refused with HTTP 429); five-session check not done.
+
+## Evidence: regulator feeds (2026-12-17)
+
+- **RBI press releases** (`rbi.org.in/pressreleases_rss.xml`): HTTP 200 to an honest user agent,
+  10 items, full text, a time to the second (IST). RBI's copyright policy allows accurate
+  reproduction with RBI named as the source. Its robots.txt returns a block page, not a policy.
+- **SEBI** (`sebi.gov.in/sebirss.xml`): HTTP 200, 30 items, robots.txt allows all paths. Dates only,
+  no time: an item is claimed public from the end of that IST day, or from when we first saw it
+  if earlier. 3 of 30 items were appeal PDFs with no item id and were dropped.
+- One live fetch through the real code into a scratch store: 37 rows, 0 refused. SEBI categories
+  seen: recovery proceedings 13 (stored, not read), orders 11, circulars 3.
+- Each feed is fetched once per run, has its own refusal flag (`<feed>_blocked.txt`), and a
+  failure leaves the run successful and flagged. Items are stored under symbol `MARKET` and read
+  with the existing filings prompt (no version change); reading them with a market-wide prompt is
+  a later decision once their labels have been looked at.

@@ -40,6 +40,7 @@ ROUTINE: Final = frozenset(
         "esop/esos/esps",
         "shareholders meeting",
         "investor presentation",
+        "enforcement/recovery-proceedings",  # SEBI recovery notices against small private firms
     }
 )
 
