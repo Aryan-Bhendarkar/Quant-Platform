@@ -117,6 +117,9 @@ class Trade:
     qty: int
     buy_price: Decimal
     sell_price: Decimal
+    # No default, as in charges(): a trade must say whether it is a share or a fund unit, so an ETF
+    # cannot be taxed as a share by omission.
+    instrument: Instrument
 
     @property
     def holding_days(self) -> int:
@@ -226,6 +229,19 @@ def etf_instrument(symbol: str, config: CostsConfig | None = None) -> Instrument
     return cast("Instrument", kind)
 
 
+def _check_symbol_instrument(symbol: str, instrument: Instrument, cfg: CostsConfig) -> None:
+    """Raise unless `instrument` agrees with how `etf_instruments` types `symbol`."""
+    if instrument == "share":
+        if symbol in cfg.etf_instruments:
+            raise CostsError(
+                f"{symbol} is {cfg.etf_instruments[symbol]} in etf_instruments, not a share"
+            )
+        return
+    mapped = etf_instrument(symbol, cfg)  # raises for an unmapped symbol
+    if mapped != instrument:
+        raise CostsError(f"{symbol} is {mapped} in etf_instruments, not {instrument}")
+
+
 def _tables(
     cfg: CostsConfig, segment: str, instrument: str
 ) -> Mapping[str, list[Mapping[str, Any]]]:
@@ -239,13 +255,24 @@ def _tables(
     return {**cfg.segments[segment], "stt": list(cfg.fund_unit_stt.get(instrument) or [])}
 
 
+def _verification(block: Mapping[str, Any], component: str) -> str:
+    """The block's stated verification. A block that states none, or an unknown one, raises."""
+    value = block.get("verification")
+    if value not in VERIFICATION_LEVELS:
+        raise CostsError(
+            f"{component} block effective {block.get('effective_from')} has verification "
+            f"{value!r}; expected one of {VERIFICATION_LEVELS}"
+        )
+    return str(value)
+
+
 def _assumed(
     tables: Mapping[str, list[Mapping[str, Any]]], on_date: date, names: Iterable[str]
 ) -> tuple[str, ...]:
     return tuple(
         name
         for name in names
-        if _pick(list(tables.get(name) or []), on_date, name).get("verification") == "assumed"
+        if _verification(_pick(list(tables.get(name) or []), on_date, name), name) == "assumed"
     )
 
 
@@ -261,12 +288,15 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
     config: CostsConfig | None = None,
     *,
     instrument: Instrument,
+    symbol: str | None = None,
 ) -> Charges:
     """Return the per-order charges breakdown rounded to paisa.
 
     `side` is "buy" or "sell". `segment` is a key in `config/costs.yaml`; only
     "NSE_EQ_DELIVERY" is supported today. `instrument` has no default: pricing an ETF as a share
-    overstates its STT, so the caller says which it is (see `etf_instrument()`).
+    overstates its STT, so the caller says which it is (see `etf_instrument()`). Pass `symbol` and
+    the instrument is checked against `etf_instruments`: a mapped ETF priced as a share, a share
+    priced as a fund unit, or an unmapped fund unit all raise.
     """
     if side not in ("buy", "sell"):
         raise CostsError(f"side must be 'buy' or 'sell', got {side!r}")
@@ -278,6 +308,8 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         raise CostsError(f"price must be positive, got {price!r}")
 
     cfg = config or CostsConfig.load()
+    if symbol is not None:
+        _check_symbol_instrument(symbol, instrument, cfg)
     blocks = _tables(cfg, segment, instrument)
 
     turnover = price_dec * Decimal(qty)
@@ -437,12 +469,7 @@ def rate_verification(
     status: dict[str, str] = {}
     for component, blocks in tables.items():
         block = _pick(list(blocks), on_date, component)
-        value = block.get("verification")
-        if value not in VERIFICATION_LEVELS:
-            raise CostsError(
-                f"{component} block effective {block.get('effective_from')} has verification "
-                f"{value!r}; expected one of {VERIFICATION_LEVELS}"
-            )
+        value = _verification(block, component)
         status[component] = value if seen or value == "assumed" else "unverified"
     return status
 
@@ -483,11 +510,11 @@ def settlement_charges(
             "state it explicitly rather than defaulting to no GST"
         )
     gst = Decimal("0")
-    assumed = ["dp_charge"] if block.get("verification") == "assumed" else []
+    assumed = ["dp_charge"] if _verification(block, "dp_charge") == "assumed" else []
     if block["gst_applies"] and dp_charge > 0:
         gst_block = _pick(list(cfg.segments[segment].get("gst") or []), on_date, "gst")
         gst = dp_charge * Decimal(str(gst_block["rate"]))
-        if gst_block.get("verification") == "assumed":
+        if _verification(gst_block, "gst") == "assumed":
             assumed.append("gst")
 
     rounded_dp = _paisa(dp_charge)
@@ -524,13 +551,13 @@ def tax(
     Not included: surcharge and cess (owner's slab income, computed outside this module).
 
     A non-equity fund (LIQUIDBEES) is taxed on different rules that are not modelled, so a trade
-    in one raises rather than being taxed at equity rates.
+    in one raises rather than being taxed at equity rates. So does a fund unit whose symbol is not
+    mapped in `etf_instruments`, and a mapped ETF declared a share.
     """
     cfg = config or CostsConfig.load()
     trades = list(trades)
     for trade in trades:
-        if cfg.etf_instruments.get(trade.symbol) == "other_fund_unit":
-            raise CostsError(f"tax on {trade.symbol}, a non-equity fund, is not modelled")
+        _check_taxable(trade, cfg)
     by_fy: dict[str, list[Trade]] = {}
     for trade in trades:
         fy = _fy_of(trade.sell_date, cfg)
@@ -540,6 +567,23 @@ def tax(
     for fy, group in by_fy.items():
         results[fy] = _tax_one_fy(fy, group, cfg)
     return results
+
+
+def _check_taxable(trade: Trade, cfg: CostsConfig) -> None:
+    """Refuse a trade whose instrument is not known to be taxed at the equity rates."""
+    if trade.instrument == "share":
+        if trade.symbol in cfg.etf_instruments:
+            raise CostsError(
+                f"{trade.symbol} is an ETF in etf_instruments but the trade says share"
+            )
+        return
+    mapped = etf_instrument(trade.symbol, cfg)  # raises for an unmapped symbol
+    if mapped != trade.instrument:
+        raise CostsError(
+            f"{trade.symbol} is {mapped} in etf_instruments, the trade says {trade.instrument}"
+        )
+    if mapped == "other_fund_unit":
+        raise CostsError(f"tax on {trade.symbol}, a non-equity fund, is not modelled")
 
 
 def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:

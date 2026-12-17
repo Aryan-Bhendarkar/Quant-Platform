@@ -12,7 +12,7 @@ One command decides whether a strategy may move on.
 
 ## Prerequisite: what the cost table covers
 
-`qp.validation.costs.charges()` prices from **2005-09-20** (P0-16, ADR 0019); some periods use
+`qp.validation.costs.charges()` prices from **2005-09-20** (not 2005-01-03) (P0-16, ADR 0019); some periods use
 assumed rates. `tax()` starts at 2008-04-01 (short-term) and 2018-04-01 (long-term), so sourced
 tax blocks are needed before an after-tax run covers the 2008 window. Tax on a non-equity fund
 (LIQUIDBEES) is not modelled.
@@ -32,7 +32,9 @@ tax blocks are needed before an after-tax run covers the 2008 window. Tax on a n
 - [ ] Tear sheet (HTML + JSON) with every backtest-gate rule marked pass/fail
 - [ ] Exit code 0 only if every gate passes
 
-- [ ] The tear sheet names every assumed rate a result used (`Charges.assumed`, ADR 0019).
+- [ ] The tear sheet lists every assumed line a result used (`Charges.assumed`,
+      `SettlementCharges.assumed`, ADR 0019) with its share of total cost. A gate period priced
+      mostly from assumed rates is reported as such, and does not read as a plain pass.
 - [ ] A gate that passes on data before 2019-10-01 is re-run at 0.50% brokerage a side, and both
       results are shown.
 

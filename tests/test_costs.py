@@ -293,7 +293,14 @@ def test_settlement_gst_comes_from_the_named_segment() -> None:
     real = config.segments[SEGMENT]
     decoy = {
         **real,
-        "gst": [{"effective_from": date(2017, 7, 1), "rate": 0.99, "applies_to": ["brokerage"]}],
+        "gst": [
+            {
+                "effective_from": date(2017, 7, 1),
+                "rate": 0.99,
+                "applies_to": ["brokerage"],
+                "verification": "unverified",
+            }
+        ],
     }
     with_decoy = replace(config, segments={"ZZ_DECOY": decoy, SEGMENT: real})
 
@@ -429,7 +436,7 @@ def _config_with_stubs(component: str) -> CostsConfig:
     real = CostsConfig.load()
     blocks = real.segments[SEGMENT]
     start = date(2000, 1, 1)
-    zero = [{"effective_from": start, "buy_bps": 0, "sell_bps": 0}]
+    zero = [{"effective_from": start, "buy_bps": 0, "sell_bps": 0, "verification": "unverified"}]
     stubbed = {
         **blocks,
         "brokerage": [
@@ -439,6 +446,7 @@ def _config_with_stubs(component: str) -> CostsConfig:
                 "percent_of_turnover": 0,
                 "cap_per_order_inr": 0,
                 "min_per_order_inr": 0,
+                "verification": "unverified",
             }
         ],
         "stt": zero,
@@ -446,7 +454,9 @@ def _config_with_stubs(component: str) -> CostsConfig:
         "exchange_fee": zero,
         "sebi_fee": zero,
         "ipft_fee": zero,
-        "gst": [{"effective_from": start, "rate": 0, "applies_to": []}],
+        "gst": [
+            {"effective_from": start, "rate": 0, "applies_to": [], "verification": "unverified"}
+        ],
         component: blocks[component],
     }
     return replace(real, segments={SEGMENT: stubbed})
@@ -594,6 +604,34 @@ def test_rate_verification_rejects_a_missing_or_unknown_status(value: object) ->
     broken = replace(config, segments={SEGMENT: {**real, "sebi_fee": [block]}})
     with pytest.raises(CostsError, match="verification"):
         rate_verification(SEGMENT, date(2026, 12, 12), config=broken, instrument="share")
+
+
+@pytest.mark.parametrize("value", [None, "verified", True])
+def test_charges_reject_a_block_with_no_stated_verification(value: object) -> None:
+    """charges() must agree with rate_verification(): no `assumed` label by omission (item 3)."""
+    config = CostsConfig.load()
+    real = config.segments[SEGMENT]
+    block = {"effective_from": date(2013, 4, 1), "buy_bps": 0.01, "sell_bps": 0.01}
+    if value is not None:
+        block["verification"] = value
+    broken = replace(config, segments={SEGMENT: {**real, "sebi_fee": [block]}})
+    with pytest.raises(CostsError, match="verification"):
+        charges("buy", 10, "100", SEGMENT, date(2026, 12, 12), broken, instrument="share")
+
+
+@pytest.mark.parametrize("which", ["dp_charge", "gst"])
+def test_settlement_charges_reject_a_block_with_no_stated_verification(which: str) -> None:
+    config = CostsConfig.load()
+    on_date = date(2026, 12, 12)
+    if which == "dp_charge":
+        block = {k: v for k, v in config.dp_charge[-1].items() if k != "verification"}
+        broken = replace(config, dp_charge=[block])
+    else:
+        real = config.segments[SEGMENT]
+        gst = {k: v for k, v in real["gst"][-1].items() if k != "verification"}
+        broken = replace(config, segments={SEGMENT: {**real, "gst": [gst]}})
+    with pytest.raises(CostsError, match="verification"):
+        settlement_charges(1, on_date, config=broken)
 
 
 def test_rate_verification_before_coverage_raises() -> None:
@@ -844,6 +882,28 @@ def test_every_allowed_etf_has_an_instrument_type() -> None:
     assert etf_instrument("LIQUIDBEES") == "other_fund_unit"
 
 
+def test_charges_check_the_symbol_against_the_instrument() -> None:
+    """An ETF symbol priced as a share overstates STT; with symbol= it raises (item 7)."""
+    on_date = date(2026, 12, 12)
+    with pytest.raises(CostsError, match="NIFTYBEES"):
+        charges("sell", 10, "100", SEGMENT, on_date, instrument="share", symbol="NIFTYBEES")
+    with pytest.raises(CostsError, match="GOLDBEES"):
+        charges(
+            "sell", 10, "100", SEGMENT, on_date, instrument="equity_fund_unit", symbol="GOLDBEES"
+        )
+    with pytest.raises(CostsError, match="NIFTYBEES"):
+        charges(
+            "sell", 10, "100", SEGMENT, on_date, instrument="other_fund_unit", symbol="NIFTYBEES"
+        )
+    ok = charges(
+        "sell", 10, "100", SEGMENT, on_date, instrument="equity_fund_unit", symbol="NIFTYBEES"
+    )
+    assert ok == charges("sell", 10, "100", SEGMENT, on_date, instrument="equity_fund_unit")
+    assert charges(
+        "sell", 10, "100", SEGMENT, on_date, instrument="share", symbol="RELIANCE"
+    ) == charges("sell", 10, "100", SEGMENT, on_date, instrument="share")
+
+
 def test_unmapped_etf_raises() -> None:
     with pytest.raises(CostsError, match="GOLDBEES"):
         etf_instrument("GOLDBEES")
@@ -852,10 +912,33 @@ def test_unmapped_etf_raises() -> None:
 def test_tax_refuses_a_non_equity_fund() -> None:
     """Equity capital-gains rates do not apply to a liquid fund, and its rules are not modelled."""
     trade = replace(
-        _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010"), symbol="LIQUIDBEES"
+        _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010"),
+        symbol="LIQUIDBEES",
+        instrument="other_fund_unit",
     )
     with pytest.raises(CostsError, match="LIQUIDBEES"):
         tax([trade])
+
+
+def test_tax_refuses_an_unmapped_etf() -> None:
+    """An ETF missing from etf_instruments must not fall through to equity rates (review item 1)."""
+    base = _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010")
+    unmapped = replace(base, symbol="GOLDBEES", instrument="equity_fund_unit")
+    with pytest.raises(CostsError, match="GOLDBEES"):
+        tax([unmapped])
+
+
+def test_tax_refuses_a_mapped_etf_declared_a_share() -> None:
+    """Declaring NIFTYBEES a share would skip its fund-unit checks; the mapping disagrees."""
+    base = _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010")
+    with pytest.raises(CostsError, match="NIFTYBEES"):
+        tax([replace(base, symbol="NIFTYBEES", instrument="share")])
+
+
+def test_tax_accepts_a_mapped_equity_fund_unit() -> None:
+    base = _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010")
+    result = tax([replace(base, symbol="NIFTYBEES", instrument="equity_fund_unit")])
+    assert result["2025-26"].stcg_gain == Decimal("1000.00")
 
 
 # ---------------------------- tax function ----------------------------------
@@ -869,6 +952,7 @@ def _trade(buy_date: date, sell_date: date, qty: int, buy_price: str, sell_price
         qty=qty,
         buy_price=Decimal(buy_price),
         sell_price=Decimal(sell_price),
+        instrument="share",
     )
 
 

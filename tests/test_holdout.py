@@ -12,13 +12,36 @@ import pytest
 
 from qp.data.bhavcopy import SCHEMA
 from qp.data.store import write_year
-from qp.validation.holdout import holdout_start, research_prices
+from qp.validation.holdout import HoldoutError, holdout_start, research_prices
 
 ROOT = Path(__file__).parents[1]
 # Everything under research/ and src/qp/ is checked except these, which need the latest sessions
 # (ingestion, data checks, the CLI) or are the sanctioned loader itself. A new package that needs
 # uncapped prices has to be added here, where a reviewer sees it.
-UNCAPPED = ("src/qp/data/", "src/qp/cli.py", "src/qp/validation/holdout.py")
+UNCAPPED = (
+    # The loaders themselves (review item 5's five named files).
+    "src/qp/data/store.py",
+    "src/qp/data/update.py",
+    "src/qp/data/verify.py",
+    "src/qp/data/smartapi.py",
+    "src/qp/data/third_party.py",
+    # Ingestion modules that import those loaders, and the daily run. Named one by one so a file
+    # added beside them is checked, not exempted by its folder. security_master.py and
+    # universe_membership.py read uncapped price data: confirm each use is not a research path.
+    "src/qp/data/bhavcopy.py",
+    "src/qp/data/broker_jobs.py",
+    "src/qp/data/inbox.py",
+    "src/qp/data/nse_circulars.py",
+    "src/qp/data/nse_files.py",
+    "src/qp/data/nse_mcp.py",
+    "src/qp/data/nse_web.py",
+    "src/qp/data/security_master.py",
+    "src/qp/data/universe_membership.py",
+    "pipelines/daily.py",
+    "pipelines/steps.py",
+    "src/qp/cli.py",
+    "src/qp/validation/holdout.py",
+)
 # The only names checked code may import from the data layer or the holdout module.
 ALLOWED = {
     "qp.cli": set[str](),  # imports the uncapped loader, so nothing may be taken from it
@@ -42,6 +65,27 @@ def _store_prices(data_dir: Path, days: list[date]) -> None:
 @pytest.mark.leakage
 def test_holdout_start_is_the_configured_date() -> None:
     assert holdout_start() == date(2025, 1, 1)
+
+
+@pytest.mark.leakage
+def test_the_config_folder_comes_from_qp_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review item 6: the folder is a setting, not a count of parent directories."""
+    (tmp_path / "validation.yaml").write_text("holdout:\n  start: 2031-03-04\n", encoding="utf-8")
+    monkeypatch.setenv("QP_CONFIG_DIR", str(tmp_path))
+    assert holdout_start() == date(2031, 3, 4)
+
+
+@pytest.mark.leakage
+def test_a_missing_config_folder_still_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QP_CONFIG_DIR", str(tmp_path / "nowhere"))
+    with pytest.raises(HoldoutError, match="nowhere"):
+        holdout_start()
+    with pytest.raises(HoldoutError):
+        research_prices(tmp_path)
 
 
 @pytest.mark.leakage
@@ -158,10 +202,14 @@ def test_the_bypass_check_allows(source: str) -> None:
 
 def _research_sources() -> list[tuple[str, str]]:
     sources = []
-    paths = [*(ROOT / "research").rglob("*"), *(ROOT / "src/qp").rglob("*")]
+    paths = [
+        *(ROOT / "research").rglob("*"),
+        *(ROOT / "src/qp").rglob("*"),
+        *(ROOT / "pipelines").rglob("*"),
+    ]
     for path in sorted(paths):
         name = path.relative_to(ROOT).as_posix()
-        if name.startswith(UNCAPPED):
+        if name in UNCAPPED:
             continue
         if path.suffix == ".py":
             sources.append((name, path.read_text(encoding="utf-8")))
@@ -185,6 +233,22 @@ def test_the_bypass_check_reads_the_research_packages() -> None:
     for package in ("features", "strategies", "decision", "llm", "validation"):
         assert any(name.startswith(f"src/qp/{package}/") for name in names), package
     assert (ROOT / "research").is_dir()
+
+
+@pytest.mark.leakage
+def test_only_named_files_are_uncapped() -> None:
+    """A folder entry would exempt every file added under it, a loader included (review item 5)."""
+    for entry in UNCAPPED:
+        assert entry.endswith(".py"), entry
+        assert (ROOT / entry).is_file(), entry
+
+
+@pytest.mark.leakage
+def test_a_new_loader_under_qp_data_and_pipelines_is_checked() -> None:
+    names = [name for name, _ in _research_sources()]
+    assert "src/qp/data/calendar.py" in names  # not named in UNCAPPED, so it is scanned
+    assert "src/qp/data/store.py" not in names
+    assert any(name.startswith("pipelines/") for name in names)  # state.py, notify.py
 
 
 @pytest.mark.leakage
