@@ -24,7 +24,8 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
    non-equity fund is not modelled (`tax()` raises); it depends on the owner's tax slab.
 2. **P0-11**, close the `unknown` share with sourced merger rows, and give securities an id that
    does not change when history is extended (needed before anything stores one).
-- **P0-17** automated news and Claude research (ADR 0018); start early, every missed day is lost.
+- **P0-17** built, in review: check it over five sessions, add a free news source, and confirm
+  Task Scheduler's account finds the `claude` command and its login.
 3. **P0-15** liquidity universe (dependencies are now met).
 4. **P0-05** corporate actions and adjusted prices.
 5. **P0-08** Nifty 200 Momentum 30. NSE Indices releases list Nifty 200 changes; that is the
@@ -67,6 +68,21 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Last session
 
+- 2026-12-17: **nse_check was blocking every daily run.** SmartAPI's interim candles for 2026-12-11
+  held last-traded prices, not official closes, for ASTRAMICRO (1794.0 vs 1784.4) and BALUFORGE
+  (512.5 vs 513.4); about 4 of 250 stocks a day differ this way (also 4 on 12-16). Fixed by
+  fetching the official bhavcopy for 12-11, 12-14, 12-15 and 12-16 (4 paced NSE requests) with
+  `qp data fetch` and importing them with `qp data update --date`; none of the days conflicted.
+  Open: the daily run should fetch the previous session's official file itself, or the
+  check will stop it again every few days. PR #19 reviewed twice and fixed (news runs after the
+  sessions); PR #18's findings are in `docs/proposals/2026-12-17-p0-16-review-findings.md`
+  (protected zone, owner mode).
+- 2026-12-17 (Claude Code, owner mode): applied the PR #18 review findings
+  (`docs/proposals/2026-12-17-p0-16-review-findings.md`): `Trade` now states its instrument and
+  `tax()` refuses an unmapped or mislabelled ETF; `charges(symbol=...)`; assumed/unstated
+  verification raises everywhere; holdout guard lists files, not folders, and scans `pipelines/`;
+  `QP_CONFIG_DIR`. Open: item 4's decision (price 2005-01-03 to 2005-09-19 or not), item 5's list
+  of uncapped data files needs the owner's read (`security_master.py`, `universe_membership.py`).
 - 2026-12-13 (Claude Code, owner mode): applied the P0-16 circular rates, sourced the SEBI fee,
   added the capped price loader, then decided assumed rates and ETF STT (ADR 0019). Sources: `docs/research/p0-16-rate-sources-2026-12-13.md`.
 

@@ -21,7 +21,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-05](P0-05-corporate-actions-adjusted-prices-data-quality.md) | Corporate actions, adjusted prices, data quality | P0-04, P0-11 | – | todo |
 | [P0-06](P0-06-point-in-time-index-membership.md) | Point-in-time index membership (reduced: cross-check for P0-15) | P0-04 | – | review |
 | [P0-07](P0-07-news-and-filings-logger-start-early.md) | News and filings logger (start early) | P0-09 | – | review (ADR 0016 proposed) |
-| [P0-17](P0-17-automated-news-and-market-research.md) | Automated news collection and Claude research | P0-09 | – | todo |
+| [P0-17](P0-17-automated-news-and-market-research.md) | Automated news collection and Claude research | P0-09 | – | review |
 | [P0-08](P0-08-reproduce-the-nifty-200-momentum-30-index.md) | Reproduce the Nifty 200 Momentum 30 index | P0-03, P0-05, P0-06, P0-15 | – | todo |
 | [P1-01](P1-01-feature-store-with-as-of-and-leakage-tests.md) | Feature store with as_of and leakage tests | P0-05, P0-06 | – | todo |
 | [P1-02](P1-02-strategy-interface-and-index-trend-filter.md) | Strategy interface and index trend filter | P1-01 | – | todo |

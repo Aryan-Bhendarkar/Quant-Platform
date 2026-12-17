@@ -507,6 +507,7 @@ RATE_LIMIT_OWNERS = {
     Path("src/qp/data/nse_mcp.py"),  # the MCP server, its own <= 1 call/second limit
 }
 MAY_NAME_A_HOST = RATE_LIMIT_OWNERS | {
+    Path("src/qp/data/announcements.py"),  # holds the feed URL; fetches only via nse_web
     Path("src/qp/data/nse_files.py"),  # holds the archive URL; fetches only via nse_web
     Path("src/qp/data/nse_circulars.py"),  # holds the index URL; fetches only via nse_web
 }
