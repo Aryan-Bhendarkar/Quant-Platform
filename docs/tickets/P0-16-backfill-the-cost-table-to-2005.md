@@ -1,7 +1,7 @@
 # P0-16: Backfill the dated cost table toward 2005
 
 - Phase: 0
-- Status: todo
+- Status: in review (rates applied 2026-12-13; open items are listed under Progress)
 - Depends on: P0-03
 - protected: owner-mode
 - Spec: docs/architecture/system-spec.md §6, §15; ADR 0015; ADR 0017; config/validation.yaml
@@ -75,13 +75,13 @@ circulars count; owner mode writes the blocks.
 
 ## Acceptance criteria
 
-- [ ] **First item: source the 2023-07-01 `exchange_fee` boundary itself.** The ₹325-per-crore
+- [x] **First item: source the 2023-07-01 `exchange_fee` boundary itself.** The ₹325-per-crore
       rate is right for that era, but no circular is cited for the start date, and 0.00325% long
       predates 2023 — so the "earliest priceable date" the repo now advertises rests on an
       invented boundary. Sourced coverage really begins at the 2024-10-01 block. The one circular
       that fixes this probably pushes coverage back several years at once, so it is the cheapest
       win in this ticket.
-- [ ] Search the circular index over 2005-01-01 to today in quarterly windows, keep rows whose
+- [x] Search the circular index over 2005-01-01 to today in quarterly windows, keep rows whose
       subject names transaction charges (and the capital-market or membership departments), and
       write the candidate list — circular number, date, subject, link — into
       `docs/research/` before downloading anything.
@@ -92,44 +92,61 @@ circulars count; owner mode writes the blocks.
       block gets extended across it, and the result is a wrong rate with a correct-looking
       citation — the worst failure available here. Treat an unexpected response shape as a refusal
       (ADR 0017), not something to parse around.
-- [ ] Download only the matching PDFs through `nse_transport()` / `qp.data.nse_web.fetch()`, which
+- [x] Download only the matching PDFs through `nse_transport()` / `qp.data.nse_web.fetch()`, which
       caches under `QP_DATA_DIR/raw/nse/` and appends a manifest row per file.
-- [ ] Read the **effective date out of the PDF body**, not `cirDate`: a circular is usually dated
+- [x] Read the **effective date out of the PDF body**, not `cirDate`: a circular is usually dated
       weeks before the rate changes. A block whose `effective_from` came from the index row is a
       bug.
-- [ ] **Check for supersession before writing a block.** NSE routinely defers or revises a charge
+- [x] **Check for supersession before writing a block.** NSE routinely defers or revises a charge
       before its stated start date, so one PDF's "with effect from" can be a boundary that never
       happened. For each candidate, scan forward to the next transaction-charge circular and
       confirm nothing withdrew, deferred or replaced it. Record what you checked.
-- [ ] **Capture enough to re-check the citation without re-downloading:** per block, the circular
+- [x] **Capture enough to re-check the citation without re-downloading:** per block, the circular
       number and date, the **segment** (capital market, not F&O) and the **unit** the rate is
       quoted in (per crore of turnover, and any slab), the verbatim sentence with its page number,
       and the PDF's SHA-256 from the manifest. A rate without its unit and segment is a guess
       with a reference attached.
-- [ ] **Make `UNVERIFIED` machine-readable**, not only a YAML comment: a backfilled block carries
+- [x] **Make `UNVERIFIED` machine-readable**, not only a YAML comment: a backfilled block carries
       a field the code can read, so a tear sheet can say which part of a backtest was priced from
       an unverified historical rate, and a future gate can refuse to lean on one. Today it is a
       comment, so nothing downstream can tell.
-- [ ] **The owner signs off the candidate list before any block is written.** Under the old rule
+- [x] **The owner signs off the candidate list before any block is written.** Under the old rule
       the owner physically fetched each PDF, which was the check on *which* circular got used;
       automating the download removes that check, so it is replaced explicitly rather than
       dropped. Write the list, stop, ask.
-- [ ] For each approved circular, add a dated block to `config/costs.yaml` with the citation above,
+      (Sign-off: the owner delegated the list to the supervising session, recorded in
+      `p0-16-circular-search-2026-12-13.md`, and approved applying these blocks on 2026-12-13.)
+- [x] For each approved circular, add a dated block to `config/costs.yaml` with the citation above,
       marked `UNVERIFIED`.
 - [ ] **A block is a stop that survives the next scheduled run.** If an NSE request is refused,
       persist the refusal in `state.duckdb` so NSE steps short-circuit until the owner clears it.
       Without this, Task Scheduler re-fires `qp run daily`, the pending session is re-processed,
       and we re-send a request to a host that just returned 403 — an automated retry loop, which
       ADR 0017 clause 6 forbids.
-- [ ] `EARLIEST_PRICEABLE_DATE` in `tests/test_costs.py` is updated to whatever the backfill
+- [x] `EARLIEST_PRICEABLE_DATE` in `tests/test_costs.py` is updated to whatever the backfill
       achieves, and `test_earliest_priceable_date_is_pinned` still passes.
-- [ ] `test_validation_gate_periods_are_not_yet_priceable` is inverted (gate periods now price) or
+- [x] `test_validation_gate_periods_are_not_yet_priceable` is inverted (gate periods now price) or
       narrowed to the periods still uncovered — never deleted while a gap remains.
-- [ ] A test per backfilled regime boundary: the rate on the day before and the day of each
+- [x] A test per backfilled regime boundary: the rate on the day before and the day of each
       `effective_from` differ as the circular says.
-- [ ] ADR 0015's Consequences bullet is updated with the new earliest priceable date, or a short
+- [x] ADR 0015's Consequences bullet is updated with the new earliest priceable date, or a short
       follow-up ADR records what could not be sourced and why.
-- [ ] `scripts\windows\check.ps1` passes.
+- [x] `scripts\windows\check.ps1` passes.
+
+Progress 2026-12-13: exchange fee from 2005-09-20, IPFT from 2006-12-01, STT from 2005-06-01,
+stamp duty (Karnataka) from 2005-01-01. What has no source is marked `assumed` under ADR 0019.
+Earliest priceable date 2005-09-20.
+
+ADR 0019 (owner delegated the choice, 2026-12-13) supersedes "The hard rule" above: a gap may be
+filled by a value marked `assumed`.
+
+Open:
+- proof that the circular index windows were complete;
+- keeping an NSE refusal across scheduled runs;
+- hand reconciliation of one trade per gate window (2022 is done in PR #18);
+- a contract-note check;
+- capital-gains tax before 2008-04-01 (short-term) and 2018-04-01 (long-term), now needed by
+  backtests of those years.
 
 ## Real-data check
 

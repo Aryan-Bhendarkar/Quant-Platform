@@ -10,16 +10,18 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   source-years carry a `verified` flag (a sample of about 1.3% of sessions).
 - **Index membership:** Nifty 50, Next 50 and 100 match NSE Indices releases on three rebalances.
   Nifty 500 has three unexplained differences and unlisted swaps (P0-06 ticket).
-- **Cost rates found:** exchange fee, IPFT and STT are sourced back to 2005
-  (`docs/proposals/2026-12-13-backfill-exchange-fee-ipft-stt.md`). Not applied yet, and stamp duty,
-  service tax, SEBI fee and brokerage still stop the model before 2020.
+- **Cost rates applied (P0-16, PR #18):** priced from **2005-09-20**, so 2008, 2020 and 2022 all
+  price. Unsourced periods use assumed rates (ADR 0019): any report built on them must say so.
+  `charges()` needs `instrument=` (share, equity or other fund unit).
+- **Holdout:** research loads prices only through `qp.validation.holdout.research_prices`.
 - **Security master:** built; 17.67% of 2005-01-03 traded value is still `unknown` (mergers).
 - `prices_daily`: 2005-01-03 to 2026-12-10, 8.74 M rows.
 - NSE website access: ADR 0017, at most 4 requests a minute through `qp.data.nse_web`.
 
 ## Next tickets, in order
 
-1. **P0-16**, apply the rate proposal in owner mode, then decide the four unsourced components.
+1. **P0-16** follow-up, needed before an after-tax backtest holds LIQUIDBEES: tax on a
+   non-equity fund is not modelled (`tax()` raises); it depends on the owner's tax slab.
 2. **P0-11**, close the `unknown` share with sourced merger rows, and give securities an id that
    does not change when history is extended (needed before anything stores one).
 - **P0-17** built, in review: check it over five sessions, add a free news source, and confirm
@@ -75,6 +77,14 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
   check will stop it again every few days. PR #19 reviewed twice and fixed (news runs after the
   sessions); PR #18's findings are in `docs/proposals/2026-12-17-p0-16-review-findings.md`
   (protected zone, owner mode).
+- 2026-12-17 (Claude Code, owner mode): applied the PR #18 review findings
+  (`docs/proposals/2026-12-17-p0-16-review-findings.md`): `Trade` now states its instrument and
+  `tax()` refuses an unmapped or mislabelled ETF; `charges(symbol=...)`; assumed/unstated
+  verification raises everywhere; holdout guard lists files, not folders, and scans `pipelines/`;
+  `QP_CONFIG_DIR`. Open: item 4's decision (price 2005-01-03 to 2005-09-19 or not), item 5's list
+  of uncapped data files needs the owner's read (`security_master.py`, `universe_membership.py`).
+- 2026-12-13 (Claude Code, owner mode): applied the P0-16 circular rates, sourced the SEBI fee,
+  added the capped price loader, then decided assumed rates and ETF STT (ADR 0019). Sources: `docs/research/p0-16-rate-sources-2026-12-13.md`.
 
 - 2026-12-13: combined P0-06, 07, 10, 11, 13, 16 and ADR 0017. Downloaded 69 verification files,
   3 index releases and 56 circulars at 4 a minute with no refusals. Decisions: ADR 0016 accepted;

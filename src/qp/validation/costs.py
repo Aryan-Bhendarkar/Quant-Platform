@@ -1,4 +1,4 @@
-"""Broker and statutory charges and capital-gains tax on NSE cash equity delivery.
+"""Broker and statutory charges and capital-gains tax on NSE cash equity and ETF delivery.
 
 One function for backtest, paper and live. Rates are dated (see `config/costs.yaml` and ADR 0015);
 `charges()` picks the rate block whose `effective_from <= on_date`. Money is `decimal.Decimal`
@@ -6,8 +6,8 @@ throughout; each returned line is rounded to paisa with `ROUND_HALF_UP`.
 
 A full round trip costs::
 
-    charges("buy", qty, buy_price, segment, buy_date).total
-    + charges("sell", qty, sell_price, segment, sell_date).total
+    charges("buy", qty, buy_price, segment, buy_date, instrument=kind).total
+    + charges("sell", qty, sell_price, segment, sell_date, instrument=kind).total
     + settlement_charges(sell_isins=1, on_date=sell_date).total
 
 That sum is what reconciles against Angel One's brokerage calculator (five golden round trips in
@@ -49,11 +49,11 @@ from __future__ import annotations
 
 from calendar import monthrange
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 
 import yaml
 
@@ -63,6 +63,8 @@ BPS = Decimal("10000")  # 1% = 100 bps; 1 bp = 1e-4 of turnover
 HUNDRED = Decimal("100")
 
 Side = Literal["buy", "sell"]
+# What is being traded. STT differs between them; nothing else in this module does.
+Instrument = Literal["share", "equity_fund_unit", "other_fund_unit"]
 
 
 class CostsError(Exception):
@@ -84,6 +86,8 @@ class Charges:
     ipft_fee: Decimal
     gst: Decimal
     total: Decimal
+    # Lines priced from an assumed rate (ADR 0019). Any report built on them must say so.
+    assumed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,7 @@ class SettlementCharges:
     dp_charge: Decimal
     gst: Decimal
     total: Decimal
+    assumed: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,6 +117,9 @@ class Trade:
     qty: int
     buy_price: Decimal
     sell_price: Decimal
+    # No default, as in charges(): a trade must say whether it is a share or a fund unit, so an ETF
+    # cannot be taxed as a share by omission.
+    instrument: Instrument
 
     @property
     def holding_days(self) -> int:
@@ -147,6 +155,9 @@ class CostsConfig:
     holding_months_long_term: int
     fy_start_month: int
     fy_start_day: int
+    calculator_checked_on: date | None = None
+    fund_unit_stt: Mapping[str, list[Mapping[str, Any]]] = field(default_factory=dict)
+    etf_instruments: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path | None = None) -> Self:
@@ -161,6 +172,7 @@ class CostsConfig:
         depository_cfg = raw.get("depository") or {}
         tax_cfg = raw.get("tax") or {}
         fy_cfg = raw.get("fiscal_year") or {}
+        checked = raw.get("calculator_checked_on")
         return cls(
             segments=segments,
             dp_charge=list(depository_cfg.get("dp_charge") or []),
@@ -169,6 +181,9 @@ class CostsConfig:
             holding_months_long_term=int(tax_cfg.get("holding_months_long_term", 12)),
             fy_start_month=int(fy_cfg.get("start_month", 4)),
             fy_start_day=int(fy_cfg.get("start_day", 1)),
+            calculator_checked_on=None if checked is None else _as_date(checked),
+            fund_unit_stt=raw.get("fund_unit_stt") or {},
+            etf_instruments=raw.get("etf_instruments") or {},
         )
 
 
@@ -202,6 +217,65 @@ def _bps_of(turnover: Decimal, bps: Any) -> Decimal:
     return turnover * Decimal(str(bps)) / BPS
 
 
+# -------------------------- instruments ------------------------------------
+
+
+def etf_instrument(symbol: str, config: CostsConfig | None = None) -> Instrument:
+    """The instrument type of an approved ETF. An unmapped symbol raises: never guess "share"."""
+    cfg = config or CostsConfig.load()
+    kind = cfg.etf_instruments.get(symbol)
+    if kind not in ("equity_fund_unit", "other_fund_unit"):
+        raise CostsError(f"no instrument type for ETF {symbol!r} in costs config etf_instruments")
+    return cast("Instrument", kind)
+
+
+def _check_symbol_instrument(symbol: str, instrument: Instrument, cfg: CostsConfig) -> None:
+    """Raise unless `instrument` agrees with how `etf_instruments` types `symbol`."""
+    if instrument == "share":
+        if symbol in cfg.etf_instruments:
+            raise CostsError(
+                f"{symbol} is {cfg.etf_instruments[symbol]} in etf_instruments, not a share"
+            )
+        return
+    mapped = etf_instrument(symbol, cfg)  # raises for an unmapped symbol
+    if mapped != instrument:
+        raise CostsError(f"{symbol} is {mapped} in etf_instruments, not {instrument}")
+
+
+def _tables(
+    cfg: CostsConfig, segment: str, instrument: str
+) -> Mapping[str, list[Mapping[str, Any]]]:
+    """The segment's rate tables, with the STT table that applies to `instrument`."""
+    if segment not in cfg.segments:
+        raise CostsError(f"unknown segment {segment!r}; known: {sorted(cfg.segments)}")
+    if instrument == "share":
+        return cfg.segments[segment]
+    if instrument not in ("equity_fund_unit", "other_fund_unit"):
+        raise CostsError(f"unknown instrument {instrument!r}")
+    return {**cfg.segments[segment], "stt": list(cfg.fund_unit_stt.get(instrument) or [])}
+
+
+def _verification(block: Mapping[str, Any], component: str) -> str:
+    """The block's stated verification. A block that states none, or an unknown one, raises."""
+    value = block.get("verification")
+    if value not in VERIFICATION_LEVELS:
+        raise CostsError(
+            f"{component} block effective {block.get('effective_from')} has verification "
+            f"{value!r}; expected one of {VERIFICATION_LEVELS}"
+        )
+    return str(value)
+
+
+def _assumed(
+    tables: Mapping[str, list[Mapping[str, Any]]], on_date: date, names: Iterable[str]
+) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name in names
+        if _verification(_pick(list(tables.get(name) or []), on_date, name), name) == "assumed"
+    )
+
+
 # -------------------------- charges() --------------------------------------
 
 
@@ -212,11 +286,17 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
     segment: str,
     on_date: date,
     config: CostsConfig | None = None,
+    *,
+    instrument: Instrument,
+    symbol: str | None = None,
 ) -> Charges:
     """Return the per-order charges breakdown rounded to paisa.
 
     `side` is "buy" or "sell". `segment` is a key in `config/costs.yaml`; only
-    "NSE_EQ_DELIVERY" is supported today.
+    "NSE_EQ_DELIVERY" is supported today. `instrument` has no default: pricing an ETF as a share
+    overstates its STT, so the caller says which it is (see `etf_instrument()`). Pass `symbol` and
+    the instrument is checked against `etf_instruments`: a mapped ETF priced as a share, a share
+    priced as a fund unit, or an unmapped fund unit all raise.
     """
     if side not in ("buy", "sell"):
         raise CostsError(f"side must be 'buy' or 'sell', got {side!r}")
@@ -228,9 +308,9 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         raise CostsError(f"price must be positive, got {price!r}")
 
     cfg = config or CostsConfig.load()
-    if segment not in cfg.segments:
-        raise CostsError(f"unknown segment {segment!r}; known: {sorted(cfg.segments)}")
-    blocks = cfg.segments[segment]
+    if symbol is not None:
+        _check_symbol_instrument(symbol, instrument, cfg)
+    blocks = _tables(cfg, segment, instrument)
 
     turnover = price_dec * Decimal(qty)
     brokerage = _brokerage(blocks, side, turnover, on_date)
@@ -259,6 +339,19 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         ipft_fee=_paisa(ipft_fee),
         gst=_paisa(gst),
         total=Decimal("0.00"),
+        assumed=_assumed(
+            blocks,
+            on_date,
+            (
+                "brokerage",
+                "stt",
+                "stamp_duty",
+                "exchange_fee",
+                "sebi_fee",
+                "ipft_fee",
+                "gst",
+            ),
+        ),
     )
     total = (
         rounded.brokerage
@@ -278,6 +371,7 @@ def charges(  # noqa: PLR0917  (API matches ticket spec; fine as positional)
         ipft_fee=rounded.ipft_fee,
         gst=rounded.gst,
         total=total,
+        assumed=rounded.assumed,
     )
 
 
@@ -315,6 +409,11 @@ def _side_bps(
     field = "buy_bps" if side == "buy" else "sell_bps"
     if field not in block:
         raise CostsError(f"{key} block effective {block.get('effective_from')} is missing {field}")
+    part = block.get("per_part_of_inr")
+    if part is not None:
+        # "for every Rs N or part thereof": a started part is charged in full.
+        unit = Decimal(str(part))
+        turnover = (turnover / unit).to_integral_value(rounding=ROUND_CEILING) * unit
     return _bps_of(turnover, block[field])
 
 
@@ -334,6 +433,45 @@ def _brokerage(
         return max(Decimal(str(block["min_per_order_inr"])), capped)
     _ = side  # not used for delivery-equity models today; reserved for future segments
     raise CostsError(f"unknown brokerage model {model!r}")
+
+
+# -------------------------- rate_verification() ----------------------------
+
+
+# What stands behind a rate. "calculator": Angel One's calculator shows the figure on its own.
+# "calculator_combined": the calculator confirmed it only as part of a sum with other lines.
+# "unverified": a circular or statute and no observation at all.
+# "assumed": no source for that date, a value chosen under ADR 0019.
+VERIFICATION_LEVELS = ("calculator", "calculator_combined", "unverified", "assumed")
+
+
+def rate_verification(
+    segment: str,
+    on_date: date,
+    config: CostsConfig | None = None,
+    *,
+    instrument: Instrument,
+) -> dict[str, str]:
+    """Return what stands behind each rate in force on `on_date`, by component.
+
+    For tear sheets and gates: a result priced from a historical rate must be able to say so. The
+    calculator takes no date, so any day before `calculator_checked_on` is "unverified" whichever
+    block prices it, as is every rate for a fund unit (only shares were observed). An assumed rate
+    is "assumed" on every day. A block that does not state
+    its `verification` raises rather than passing as checked.
+    """
+    cfg = config or CostsConfig.load()
+    segment_tables = _tables(cfg, segment, instrument)
+    if cfg.calculator_checked_on is None:
+        raise CostsError("costs config has no calculator_checked_on date")
+    seen = instrument == "share" and on_date >= cfg.calculator_checked_on
+    tables = {**segment_tables, "dp_charge": cfg.dp_charge}
+    status: dict[str, str] = {}
+    for component, blocks in tables.items():
+        block = _pick(list(blocks), on_date, component)
+        value = _verification(block, component)
+        status[component] = value if seen or value == "assumed" else "unverified"
+    return status
 
 
 # -------------------------- settlement_charges() ---------------------------
@@ -372,9 +510,12 @@ def settlement_charges(
             "state it explicitly rather than defaulting to no GST"
         )
     gst = Decimal("0")
+    assumed = ["dp_charge"] if _verification(block, "dp_charge") == "assumed" else []
     if block["gst_applies"] and dp_charge > 0:
         gst_block = _pick(list(cfg.segments[segment].get("gst") or []), on_date, "gst")
         gst = dp_charge * Decimal(str(gst_block["rate"]))
+        if _verification(gst_block, "gst") == "assumed":
+            assumed.append("gst")
 
     rounded_dp = _paisa(dp_charge)
     rounded_gst = _paisa(gst)
@@ -382,6 +523,7 @@ def settlement_charges(
         dp_charge=rounded_dp,
         gst=rounded_gst,
         total=rounded_dp + rounded_gst,
+        assumed=tuple(assumed),
     )
 
 
@@ -407,8 +549,15 @@ def tax(
     amendment) and is applied to the highest-rate regime first (also taxpayer-favourable).
 
     Not included: surcharge and cess (owner's slab income, computed outside this module).
+
+    A non-equity fund (LIQUIDBEES) is taxed on different rules that are not modelled, so a trade
+    in one raises rather than being taxed at equity rates. So does a fund unit whose symbol is not
+    mapped in `etf_instruments`, and a mapped ETF declared a share.
     """
     cfg = config or CostsConfig.load()
+    trades = list(trades)
+    for trade in trades:
+        _check_taxable(trade, cfg)
     by_fy: dict[str, list[Trade]] = {}
     for trade in trades:
         fy = _fy_of(trade.sell_date, cfg)
@@ -418,6 +567,13 @@ def tax(
     for fy, group in by_fy.items():
         results[fy] = _tax_one_fy(fy, group, cfg)
     return results
+
+
+def _check_taxable(trade: Trade, cfg: CostsConfig) -> None:
+    """Refuse a trade whose instrument is not known to be taxed at the equity rates."""
+    _check_symbol_instrument(trade.symbol, trade.instrument, cfg)
+    if trade.instrument == "other_fund_unit":
+        raise CostsError(f"tax on {trade.symbol}, a non-equity fund, is not modelled")
 
 
 def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:

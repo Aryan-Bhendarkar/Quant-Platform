@@ -3,7 +3,7 @@
 - Date: 2026-12-11
 - From: P0-12 review (quant-reviewer)
 - Touches: `src/qp/validation/` (protected), so the owner applies it
-- Status: open
+- Status: applied 2026-12-13 (`research_prices` in `qp.validation.holdout`; the import check also covers `decision` and `validation`, bans the whole `qp.data.store` module and `allow_holdout`)
 
 ## Why
 

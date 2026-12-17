@@ -8,6 +8,7 @@ from qp.validation.costs import (
     TaxResult,
     Trade,
     charges,
+    etf_instrument,
     settlement_charges,
     tax,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "TaxResult",
     "Trade",
     "charges",
+    "etf_instrument",
     "settlement_charges",
     "tax",
 ]

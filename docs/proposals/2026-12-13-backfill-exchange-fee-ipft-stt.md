@@ -37,9 +37,13 @@ Ignoring it overstates cost slightly, which is the safe direction.
 
 | From | Rs per crore | bps | Circular |
 | --- | --- | --- | --- |
-| 2005-09-20 | 0.01 | 0.000001 | NSE/FA/56129 (implied by "enhanced by Rs 9.99") |
+| 2006-12-01 | 0.01 | 0.00001 | NSE/F&A/8337 |
 | 2023-04-01 | 10 | 0.01 | NSE/FA/56129, FA/73061 |
-| 2026-03-01 | 0.01 | 0.000001 | NSE/FA/73061 |
+| 2026-03-01 | 0.01 | 0.00001 | NSE/FA/73061 |
+
+Corrected 2026-12-13 while applying: the first and last rows read 0.000001 bps (10 times too
+small), and the first started at 2005-09-20, inferred from a 2023 circular. F&A/8337 sets the
+Rs 0.01 rate from 2006-12-01 and calls it a revision; the rate before it is not sourced.
 
 On 2026-03-01 NSE moved Rs 9.99 per crore from IPFT into the transaction charge. The total is
 unchanged (Rs 307), so no result priced with today's table is wrong.

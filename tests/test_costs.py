@@ -29,6 +29,8 @@ from qp.validation.costs import (
     CostsError,
     Trade,
     charges,
+    etf_instrument,
+    rate_verification,
     settlement_charges,
     tax,
 )
@@ -41,6 +43,26 @@ GST_RATE = Decimal("0.18")
 TOLERANCE = Decimal("0.05")
 
 
+def share_charges(  # noqa: PLR0917  (mirrors charges())
+    side: str,
+    qty: int,
+    price: Decimal,
+    segment: str,
+    on_date: date,
+    config: CostsConfig | None = None,
+) -> Charges:
+    """charges() for an equity share, which is what most tests here trade."""
+    return charges(
+        side,  # type: ignore[arg-type]
+        qty,
+        price,
+        segment,
+        on_date,
+        config=config,
+        instrument="share",
+    )
+
+
 # ---------------------------- golden cases ----------------------------------
 
 
@@ -50,7 +72,7 @@ def _golden_cases() -> list[dict[str, Any]]:
 
 
 def _leg(case: dict[str, Any], side: str) -> Charges:
-    return charges(
+    return share_charges(
         side=side,  # type: ignore[arg-type]
         qty=case["qty"],
         price=Decimal(case["buy_price"] if side == "buy" else case["sell_price"]),
@@ -129,26 +151,26 @@ def test_fixture_covers_the_cap_the_floor_and_the_band() -> None:
 
 def test_brokerage_cap_is_twenty_rupees_per_order() -> None:
     # 0.10% of Rs 1,00,000 is Rs 100; the cap holds it at Rs 20.
-    result = charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 12, 12))
+    result = share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 12, 12))
     assert result.brokerage == Decimal("20.00")
 
 
 def test_brokerage_floor_is_five_rupees_per_order_on_both_sides() -> None:
     # 0.10% of Rs 500 is Rs 0.50; the floor lifts it to Rs 5 on buy and on sell.
     for side in ("buy", "sell"):
-        result = charges(side, 10, Decimal("50"), SEGMENT, date(2026, 12, 12))  # type: ignore[arg-type]
+        result = share_charges(side, 10, Decimal("50"), SEGMENT, date(2026, 12, 12))  # type: ignore[arg-type]
         assert result.brokerage == Decimal("5.00"), side
 
 
 def test_brokerage_is_proportional_between_floor_and_cap() -> None:
     # Rs 10,000 turnover: 0.10% = Rs 10, neither floored nor capped.
-    result = charges("buy", 10, Decimal("1000"), SEGMENT, date(2026, 12, 12))
+    result = share_charges("buy", 10, Decimal("1000"), SEGMENT, date(2026, 12, 12))
     assert result.brokerage == Decimal("10.00")
 
 
 def test_brokerage_is_never_zero_on_delivery() -> None:
     """Regression: the first cut of config/costs.yaml modelled delivery brokerage as zero."""
-    result = charges("buy", 1, Decimal("1"), SEGMENT, date(2026, 12, 12))
+    result = share_charges("buy", 1, Decimal("1"), SEGMENT, date(2026, 12, 12))
     assert result.brokerage > 0
 
 
@@ -164,11 +186,11 @@ def test_unknown_brokerage_model_raises() -> None:
     }
     broken = replace(config, segments=segments)
     with pytest.raises(CostsError, match="brokerage model"):
-        charges("buy", 10, Decimal("1000"), SEGMENT, date(2026, 12, 12), config=broken)
+        share_charges("buy", 10, Decimal("1000"), SEGMENT, date(2026, 12, 12), config=broken)
 
 
 def test_total_equals_sum_of_lines() -> None:
-    result = charges("buy", 100, Decimal("1500"), SEGMENT, date(2026, 11, 10))
+    result = share_charges("buy", 100, Decimal("1500"), SEGMENT, date(2026, 11, 10))
     expected_total = (
         result.brokerage
         + result.stt
@@ -185,37 +207,37 @@ def test_total_equals_sum_of_lines() -> None:
 
 
 def test_stt_both_sides_on_delivery() -> None:
-    buy = charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
-    sell = charges("sell", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
+    buy = share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
+    sell = share_charges("sell", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
     assert buy.stt > 0
     assert sell.stt > 0
     assert buy.stt == sell.stt  # same 0.1% rate
 
 
 def test_stamp_duty_on_buy_only() -> None:
-    buy = charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
-    sell = charges("sell", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
+    buy = share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
+    sell = share_charges("sell", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
     assert buy.stamp_duty > 0
     assert sell.stamp_duty == Decimal("0.00")
 
 
 def test_ipft_levy_applies_to_both_sides_at_the_sebi_rate() -> None:
-    """NSE Investor Protection Fund Trust levy: Rs 10 per crore, both sides."""
-    buy = charges("buy", 100, Decimal("10000"), SEGMENT, date(2026, 12, 12))
-    sell = charges("sell", 100, Decimal("10000"), SEGMENT, date(2026, 12, 12))
+    """NSE Investor Protection Fund Trust levy: Rs 10 per crore from 2023-04-01, both sides."""
+    buy = share_charges("buy", 100, Decimal("10000"), SEGMENT, date(2025, 6, 2))
+    sell = share_charges("sell", 100, Decimal("10000"), SEGMENT, date(2025, 6, 2))
     assert buy.ipft_fee == Decimal("1.00")  # 0.0001% of Rs 10,00,000 turnover
     assert buy.ipft_fee == sell.ipft_fee
     assert buy.ipft_fee == buy.sebi_fee  # same rate, recorded separately
 
 
 def test_gst_base_is_brokerage_exchange_sebi_and_ipft() -> None:
-    result = charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
+    result = share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
     base = result.brokerage + result.exchange_fee + result.sebi_fee + result.ipft_fee
     assert result.gst == (base * GST_RATE).quantize(Decimal("0.01"))
 
 
 def test_gst_excludes_stt_and_stamp_duty() -> None:
-    result = charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
+    result = share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))
     with_statutory = (result.stt + result.stamp_duty) * GST_RATE
     assert result.gst < with_statutory  # would be far larger if STT/stamp were in the base
 
@@ -252,11 +274,11 @@ def test_dp_charge_is_linear_in_isin_count_and_blind_to_order_size() -> None:
     assert five.dp_charge == 5 * one.dp_charge
 
     # The charge cannot see order size: there is no parameter for it. The contrast is with
-    # charges(), where turnover does move the total.
+    # share_charges(), where turnover does move the total.
     assert "qty" not in signature(settlement_charges).parameters
     assert "price" not in signature(settlement_charges).parameters
-    big = charges("sell", 10_000, Decimal("2500"), SEGMENT, day)
-    small = charges("sell", 1, Decimal("50"), SEGMENT, day)
+    big = share_charges("sell", 10_000, Decimal("2500"), SEGMENT, day)
+    small = share_charges("sell", 1, Decimal("50"), SEGMENT, day)
     assert big.total > small.total
 
 
@@ -271,7 +293,14 @@ def test_settlement_gst_comes_from_the_named_segment() -> None:
     real = config.segments[SEGMENT]
     decoy = {
         **real,
-        "gst": [{"effective_from": date(2017, 7, 1), "rate": 0.99, "applies_to": ["brokerage"]}],
+        "gst": [
+            {
+                "effective_from": date(2017, 7, 1),
+                "rate": 0.99,
+                "applies_to": ["brokerage"],
+                "verification": "unverified",
+            }
+        ],
     }
     with_decoy = replace(config, segments={"ZZ_DECOY": decoy, SEGMENT: real})
 
@@ -299,7 +328,7 @@ def test_gst_block_with_an_unknown_component_raises() -> None:
     }
     broken = replace(config, segments={SEGMENT: typo})
     with pytest.raises(CostsError, match="transaction_fee"):
-        charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 12, 12), config=broken)
+        share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 12, 12), config=broken)
 
 
 def test_gst_block_without_applies_to_raises() -> None:
@@ -308,7 +337,7 @@ def test_gst_block_without_applies_to_raises() -> None:
     bare = {**real, "gst": [{"effective_from": date(2017, 7, 1), "rate": 0.18}]}
     broken = replace(config, segments={SEGMENT: bare})
     with pytest.raises(CostsError, match="applies_to"):
-        charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 12, 12), config=broken)
+        share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2026, 12, 12), config=broken)
 
 
 def test_dp_block_without_gst_applies_raises() -> None:
@@ -341,85 +370,294 @@ def test_negative_sell_isins_raises() -> None:
 
 def test_settlement_date_before_any_coverage_raises() -> None:
     with pytest.raises(CostsError, match=r"no .* rate"):
-        settlement_charges(sell_isins=1, on_date=date(2005, 1, 3))
+        settlement_charges(sell_isins=1, on_date=date(2004, 12, 31))
 
 
 def test_dated_rate_table_picks_pre_cut_exchange_fee() -> None:
-    before = charges("buy", 100, Decimal("1000"), SEGMENT, date(2024, 9, 30))
-    after = charges("buy", 100, Decimal("1000"), SEGMENT, date(2024, 10, 1))
+    before = share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2024, 9, 30))
+    after = share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2024, 10, 1))
     assert before.exchange_fee > after.exchange_fee
 
 
 def test_date_before_any_coverage_raises() -> None:
     with pytest.raises(CostsError, match=r"no .* rate"):
-        charges("buy", 100, Decimal("1000"), SEGMENT, date(2005, 1, 3))
+        share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2005, 1, 3))
 
 
-# The dated table starts later than the price history, so the model cannot price an old trade.
-# Earliest block per component: exchange_fee 2023-07-01 (the binding one), stamp_duty 2020-07-01,
-# brokerage and dp_charge 2019-10-01, gst 2017-07-01, stt 2013-06-01, sebi_fee and ipft_fee
-# 2013-04-01. Until the table is backfilled from circulars (ticket P0-16), any backtest that
-# reaches a pre-2023-07-01 session raises rather than mispricing it. ADR 0015, Consequences.
-EARLIEST_PRICEABLE_DATE = date(2023, 7, 1)
+# Exchange transaction charge is the binding table: nothing before 2005-09-20 is sourced. Prices
+# start 2005-01-03, so the first 8.5 months of history stay unpriced (ADR 0019).
+EARLIEST_PRICEABLE_DATE = date(2005, 9, 20)
 
 
 def test_earliest_priceable_date_is_pinned() -> None:
-    """Fails loud before the exchange-fee table starts; a backfill must move this assertion."""
     day_before = date.fromordinal(EARLIEST_PRICEABLE_DATE.toordinal() - 1)
     with pytest.raises(CostsError, match="exchange_fee"):
-        charges("buy", 100, Decimal("1000"), SEGMENT, day_before)
-    priced = charges("buy", 100, Decimal("1000"), SEGMENT, EARLIEST_PRICEABLE_DATE)
+        share_charges("buy", 100, Decimal("1000"), SEGMENT, day_before)
+    priced = share_charges("buy", 100, Decimal("1000"), SEGMENT, EARLIEST_PRICEABLE_DATE)
     assert priced.total > 0
 
 
-def _gate_period_starts() -> list[date]:
-    """The start of each `must_include_periods` window in config/validation.yaml."""
+def _gate_periods() -> list[tuple[date, date]]:
+    """Each `must_include_periods` window in config/validation.yaml, read from the file."""
     config = yaml.safe_load(
         (Path(__file__).parents[1] / "config" / "validation.yaml").read_text(encoding="utf-8")
     )
     periods: list[str] = config["data"]["must_include_periods"]
-    return [date.fromisoformat(window.split("/")[0]) for window in periods]
+    return [
+        (date.fromisoformat(window.split("/")[0]), date.fromisoformat(window.split("/")[1]))
+        for window in periods
+    ]
 
 
-def test_validation_gate_periods_are_not_yet_priceable() -> None:
-    """Every `must_include_periods` window in config/validation.yaml predates the table.
+@pytest.mark.parametrize("instrument", ["share", "equity_fund_unit", "other_fund_unit"])
+def test_every_gate_period_is_priceable(instrument: str) -> None:
+    """Every `must_include_periods` window in config/validation.yaml, first and last day."""
+    periods = _gate_periods()
+    assert periods
+    for window in periods:
+        for day in window:
+            result = charges("buy", 100, Decimal("1000"), SEGMENT, day, instrument=instrument)  # type: ignore[arg-type]
+            assert result.total > 0
 
-    Read from the config rather than hard-coded, so changing the gate windows cannot leave this
-    test passing while no longer describing the gate. It documents the gap that blocks P1-03's
-    walk-forward; a backfill must invert or narrow it, never delete it while a gap remains
-    (ticket P0-16).
 
-    Note the raising component varies by date and is not always the exchange fee: 2008 trips on
-    `brokerage` and 2020-03-23 on `stamp_duty`. `exchange_fee` is what binds the *earliest
-    priceable date*, not what fails at every gate date.
+# ---------------------------- backfilled regimes ----------------------------
+
+# Rs 10 crore of turnover, so even Rs 0.01 per crore shows up as Rs 0.10.
+BIG_QTY = 100_000
+BIG_PRICE = Decimal("1000")
+
+
+def _config_with_stubs(component: str) -> CostsConfig:
+    """The real table for `component`; flat zero stubs for every other one.
+
+    share_charges() needs every component, and they start on different dates. The stubs exist so
+    one sourced table can be read on old dates; no test asserts anything about them.
     """
-    starts = _gate_period_starts()
-    assert starts, "config/validation.yaml lists no must_include_periods"
-    for gate_date in starts:
-        assert gate_date < EARLIEST_PRICEABLE_DATE
-        with pytest.raises(CostsError, match=r"no .* rate"):
-            charges("buy", 100, Decimal("1000"), SEGMENT, gate_date)
+    real = CostsConfig.load()
+    blocks = real.segments[SEGMENT]
+    start = date(2000, 1, 1)
+    zero = [{"effective_from": start, "buy_bps": 0, "sell_bps": 0, "verification": "unverified"}]
+    stubbed = {
+        **blocks,
+        "brokerage": [
+            {
+                "effective_from": start,
+                "model": "percent_capped",
+                "percent_of_turnover": 0,
+                "cap_per_order_inr": 0,
+                "min_per_order_inr": 0,
+                "verification": "unverified",
+            }
+        ],
+        "stt": zero,
+        "stamp_duty": zero,
+        "exchange_fee": zero,
+        "sebi_fee": zero,
+        "ipft_fee": zero,
+        "gst": [
+            {"effective_from": start, "rate": 0, "applies_to": [], "verification": "unverified"}
+        ],
+        component: blocks[component],
+    }
+    return replace(real, segments={SEGMENT: stubbed})
+
+
+def _line(field: str, side: str, on_date: date) -> Decimal:
+    result = share_charges(
+        side,  # type: ignore[arg-type]
+        BIG_QTY,
+        BIG_PRICE,
+        SEGMENT,
+        on_date,
+        config=_config_with_stubs(field),
+    )
+    value: Decimal = getattr(result, field)
+    return value
+
+
+# (component, first day of the new rate, rupees per side the day before, rupees on the day).
+# None means unpriced: there is no earlier block to fall back on. An earlier value with no
+# circular behind it is an assumed rate (ADR 0019).
+BOUNDARIES: list[tuple[str, date, str | None, str]] = [
+    ("exchange_fee", date(2005, 9, 20), None, "4000.00"),  # NSE/F&A/6665, stated as current
+    ("exchange_fee", date(2005, 10, 1), "4000.00", "3500.00"),  # NSE/F&A/6665
+    ("exchange_fee", date(2009, 10, 1), "3500.00", "3250.00"),  # NSE/F&A/13028
+    ("exchange_fee", date(2021, 1, 1), "3250.00", "3450.00"),  # NSE/FA/46730
+    ("exchange_fee", date(2023, 4, 1), "3450.00", "3250.00"),  # NSE/FA/56129
+    ("exchange_fee", date(2024, 4, 1), "3250.00", "3220.00"),  # NSE/FA/61137
+    ("exchange_fee", date(2024, 10, 1), "3220.00", "2970.00"),  # NSE/FA/64232
+    ("exchange_fee", date(2026, 3, 1), "2970.00", "3069.90"),  # NSE/FA/73061
+    ("ipft_fee", date(2006, 12, 1), "100.00", "0.10"),  # assumed, then NSE/F&A/8337
+    ("ipft_fee", date(2023, 4, 1), "0.10", "100.00"),  # NSE/FA/56129
+    ("ipft_fee", date(2026, 3, 1), "100.00", "0.10"),  # NSE/FA/73061
+    ("stt", date(2005, 6, 1), None, "100000.00"),  # NSE/F&A/6164
+    ("stt", date(2006, 6, 1), "100000.00", "125000.00"),  # NSE/F&A/7526
+    ("stt", date(2012, 7, 1), "125000.00", "100000.00"),  # NSE/FATAX/20990
+    ("sebi_fee", date(2009, 7, 1), "10000.00", "100.00"),  # SEBI notification, NSE/MEM/12656
+    ("sebi_fee", date(2014, 5, 23), "100.00", "200.00"),  # SEBI Payment of Fees Amdt 2014
+    ("sebi_fee", date(2017, 4, 1), "200.00", "150.00"),  # SEBI Payment of Fees Amdt 2017
+    ("sebi_fee", date(2019, 4, 1), "150.00", "100.00"),  # SEBI/LAD-NRO/GN/2019/03
+]
+
+
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize(
+    ("component", "day", "before", "on"),
+    BOUNDARIES,
+    ids=[f"{component}-{day}" for component, day, _, _ in BOUNDARIES],
+)
+def test_rate_changes_on_the_circular_date(
+    side: str, component: str, day: date, before: str | None, on: str
+) -> None:
+    day_before = date.fromordinal(day.toordinal() - 1)
+    if before is None:
+        with pytest.raises(CostsError, match=f"no {component} rate"):
+            _line(component, side, day_before)
+    else:
+        assert _line(component, side, day_before) == Decimal(before)
+    assert _line(component, side, day) == Decimal(on)
+
+
+@pytest.mark.parametrize("component", ["exchange_fee", "ipft_fee", "stt", "sebi_fee"])
+def test_sourced_tables_hold_only_the_circular_dates(component: str) -> None:
+    """A leftover unsourced block (ipft 2013-04-01) would silently override the sourced one."""
+    blocks = CostsConfig.load().segments[SEGMENT][component]
+    sourced = [block for block in blocks if block["verification"] != "assumed"]
+    assert [block["effective_from"] for block in sourced] == [
+        day for name, day, _, _ in BOUNDARIES if name == component
+    ]
+
+
+def test_ipft_in_2015_is_one_paisa_per_crore() -> None:
+    """Regression: an unsourced 2013-04-01 block charged Rs 10 per crore here, 1000 times more."""
+    assert _line("ipft_fee", "buy", date(2015, 6, 1)) == Decimal("0.10")
+
+
+def test_every_rate_list_is_sorted_by_effective_from() -> None:
+    """_pick takes the last matching block in file order, so file order must be date order."""
+    config = CostsConfig.load()
+    lists = [*config.segments[SEGMENT].values(), config.dp_charge, config.stcg, config.ltcg]
+    for blocks in lists:
+        dates = [block["effective_from"] for block in blocks]
+        assert dates == sorted(set(dates))
+
+
+# ---------------------------- verification status ---------------------------
+
+
+def test_backfilled_blocks_are_marked_unverified() -> None:
+    config = CostsConfig.load()
+    segment = config.segments[SEGMENT]
+    # The blocks in force on the day of the calculator check, confirmed only inside a total.
+    combined = {("exchange_fee", date(2026, 3, 1)), ("ipft_fee", date(2026, 3, 1))}
+    combined |= {("sebi_fee", date(2019, 4, 1)), ("stt", date(2012, 7, 1))}
+    for component in ("exchange_fee", "ipft_fee", "stt", "sebi_fee"):
+        for block in segment[component]:
+            if block["verification"] == "assumed":
+                continue
+            key = (component, block["effective_from"])
+            expected = "calculator_combined" if key in combined else "unverified"
+            assert block["verification"] == expected, (component, block["effective_from"])
+
+
+COMPONENTS = (
+    "brokerage",
+    "stt",
+    "stamp_duty",
+    "exchange_fee",
+    "sebi_fee",
+    "ipft_fee",
+    "gst",
+    "dp_charge",
+)
+
+
+@pytest.mark.parametrize("on_date", [date(2022, 6, 1), date(2026, 12, 11)])
+def test_rate_verification_before_the_calculator_check_is_unverified(on_date: date) -> None:
+    """The calculator takes no date: it says nothing about any day before it was read."""
+    assert rate_verification(SEGMENT, on_date, instrument="share") == dict.fromkeys(
+        COMPONENTS, "unverified"
+    )
+
+
+def test_rate_verification_from_the_calculator_check_on() -> None:
+    """Only brokerage has its own figure on the calculator; the rest sit inside one total."""
+    expected = dict.fromkeys(COMPONENTS, "calculator_combined")
+    expected["brokerage"] = "calculator"
+    assert rate_verification(SEGMENT, date(2026, 12, 12), instrument="share") == expected
+
+
+def test_rate_verification_without_a_check_date_raises() -> None:
+    broken = replace(CostsConfig.load(), calculator_checked_on=None)
+    with pytest.raises(CostsError, match="calculator_checked_on"):
+        rate_verification(SEGMENT, date(2026, 12, 12), config=broken, instrument="share")
+
+
+@pytest.mark.parametrize("value", [None, "verified", True])
+def test_rate_verification_rejects_a_missing_or_unknown_status(value: object) -> None:
+    """A block that states nothing must not read as verified."""
+    config = CostsConfig.load()
+    real = config.segments[SEGMENT]
+    block = {"effective_from": date(2013, 4, 1), "buy_bps": 0.01, "sell_bps": 0.01}
+    if value is not None:
+        block["verification"] = value
+    broken = replace(config, segments={SEGMENT: {**real, "sebi_fee": [block]}})
+    with pytest.raises(CostsError, match="verification"):
+        rate_verification(SEGMENT, date(2026, 12, 12), config=broken, instrument="share")
+
+
+@pytest.mark.parametrize("value", [None, "verified", True])
+def test_charges_reject_a_block_with_no_stated_verification(value: object) -> None:
+    """charges() must agree with rate_verification(): no `assumed` label by omission (item 3)."""
+    config = CostsConfig.load()
+    real = config.segments[SEGMENT]
+    block = {"effective_from": date(2013, 4, 1), "buy_bps": 0.01, "sell_bps": 0.01}
+    if value is not None:
+        block["verification"] = value
+    broken = replace(config, segments={SEGMENT: {**real, "sebi_fee": [block]}})
+    with pytest.raises(CostsError, match="verification"):
+        charges("buy", 10, "100", SEGMENT, date(2026, 12, 12), broken, instrument="share")
+
+
+@pytest.mark.parametrize("which", ["dp_charge", "gst"])
+def test_settlement_charges_reject_a_block_with_no_stated_verification(which: str) -> None:
+    config = CostsConfig.load()
+    on_date = date(2026, 12, 12)
+    if which == "dp_charge":
+        block = {k: v for k, v in config.dp_charge[-1].items() if k != "verification"}
+        broken = replace(config, dp_charge=[block])
+    else:
+        real = config.segments[SEGMENT]
+        gst = {k: v for k, v in real["gst"][-1].items() if k != "verification"}
+        broken = replace(config, segments={SEGMENT: {**real, "gst": [gst]}})
+    with pytest.raises(CostsError, match="verification"):
+        settlement_charges(1, on_date, config=broken)
+
+
+def test_rate_verification_before_coverage_raises() -> None:
+    with pytest.raises(CostsError, match=r"no .* rate"):
+        rate_verification(SEGMENT, date(2005, 1, 3), instrument="share")
 
 
 def test_unknown_segment_raises() -> None:
     with pytest.raises(CostsError, match="segment"):
-        charges("buy", 100, Decimal("1000"), "NSE_FO", date(2026, 11, 10))
+        share_charges("buy", 100, Decimal("1000"), "NSE_FO", date(2026, 11, 10))
 
 
 def test_unknown_side_raises() -> None:
     with pytest.raises(CostsError, match="side"):
-        charges("short", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))  # type: ignore[arg-type]
+        share_charges("short", 100, Decimal("1000"), SEGMENT, date(2026, 11, 10))  # type: ignore[arg-type]
 
 
 def test_zero_quantity_raises() -> None:
     with pytest.raises(CostsError, match="qty"):
-        charges("buy", 0, Decimal("1000"), SEGMENT, date(2026, 11, 10))
+        share_charges("buy", 0, Decimal("1000"), SEGMENT, date(2026, 11, 10))
 
 
 def test_boolean_qty_raises() -> None:
     """bool is an int in Python: True must not price as qty=1."""
     with pytest.raises(CostsError, match="qty"):
-        charges("buy", True, Decimal("1000"), SEGMENT, date(2026, 12, 12))
+        share_charges("buy", True, Decimal("1000"), SEGMENT, date(2026, 12, 12))
 
 
 def test_boolean_sell_isins_raises() -> None:
@@ -429,7 +667,7 @@ def test_boolean_sell_isins_raises() -> None:
 
 def test_negative_price_raises() -> None:
     with pytest.raises(CostsError, match="price"):
-        charges("buy", 100, Decimal("-1"), SEGMENT, date(2026, 11, 10))
+        share_charges("buy", 100, Decimal("-1"), SEGMENT, date(2026, 11, 10))
 
 
 # ---------------------------- property tests --------------------------------
@@ -445,32 +683,262 @@ on = st.dates(min_value=date(2024, 10, 1), max_value=date(2030, 12, 31))
 
 @given(side=side, qty=qty, price=money, on_date=on)
 def test_charges_are_non_negative(side: str, qty: int, price: Decimal, on_date: date) -> None:
-    result = charges(side, qty, price, SEGMENT, on_date)
+    result = share_charges(side, qty, price, SEGMENT, on_date)
     for field in LINES:
         assert getattr(result, field) >= 0
 
 
 @given(side=side, qty=qty, price=money, on_date=on)
 def test_charges_grow_with_quantity(side: str, qty: int, price: Decimal, on_date: date) -> None:
-    small = charges(side, qty, price, SEGMENT, on_date)
-    big = charges(side, qty + 1, price, SEGMENT, on_date)
+    small = share_charges(side, qty, price, SEGMENT, on_date)
+    big = share_charges(side, qty + 1, price, SEGMENT, on_date)
     assert big.total >= small.total
 
 
 @given(qty=qty, price=money, on_date=on)
 def test_round_trip_is_positive(qty: int, price: Decimal, on_date: date) -> None:
     # The Rs 5 brokerage floor alone makes every round trip cost at least Rs 10.
-    buy = charges("buy", qty, price, SEGMENT, on_date)
-    sell = charges("sell", qty, price, SEGMENT, on_date)
+    buy = share_charges("buy", qty, price, SEGMENT, on_date)
+    sell = share_charges("sell", qty, price, SEGMENT, on_date)
     assert buy.total + sell.total >= Decimal("10")
 
 
 @given(side=side, qty=qty, price=money, on_date=on)
 def test_every_line_is_two_decimals(side: str, qty: int, price: Decimal, on_date: date) -> None:
-    result = charges(side, qty, price, SEGMENT, on_date)
+    result = share_charges(side, qty, price, SEGMENT, on_date)
     for field in LINES:
         value: Decimal = getattr(result, field)
         assert -value.as_tuple().exponent == 2, f"{field}={value} is not quantised to paisa"
+
+
+# ---------------------------- assumed rates (ADR 0019) ----------------------
+
+
+def test_every_block_states_its_verification() -> None:
+    config = CostsConfig.load()
+    for name, blocks in {**config.segments[SEGMENT], "dp_charge": config.dp_charge}.items():
+        for block in blocks:
+            assert block["verification"] in (
+                "calculator",
+                "calculator_combined",
+                "unverified",
+                "assumed",
+            ), (name, block["effective_from"])
+
+
+@pytest.mark.parametrize(
+    ("on_date", "expected"),
+    [
+        (date(2008, 1, 2), {"brokerage", "sebi_fee", "gst"}),
+        (date(2017, 6, 30), {"brokerage", "gst"}),
+        (date(2019, 9, 30), {"brokerage"}),
+        (date(2020, 6, 30), set()),
+        (date(2020, 7, 1), set()),
+    ],
+)
+def test_a_result_says_which_lines_used_an_assumed_rate(on_date: date, expected: set[str]) -> None:
+    result = share_charges("buy", 100, Decimal("1000"), SEGMENT, on_date)
+    assert set(result.assumed) == expected
+    status = rate_verification(SEGMENT, on_date, instrument="share")
+    lines = {name for name, value in status.items() if value == "assumed"} - {"dp_charge"}
+    assert lines == expected
+
+
+def test_dp_charge_says_when_it_is_assumed() -> None:
+    assert settlement_charges(1, date(2019, 9, 30)).assumed == ("dp_charge",)
+    assert settlement_charges(1, date(2019, 10, 1)).assumed == ()
+
+
+@pytest.mark.parametrize(
+    ("field", "on_date", "buy", "sell"),
+    [
+        # Rs 10 crore of turnover.
+        ("stamp_duty", date(2005, 9, 20), "10000.00", "10000.00"),  # Karnataka Re 1 per 10,000
+        ("stamp_duty", date(2017, 3, 31), "10000.00", "10000.00"),
+        ("stamp_duty", date(2017, 4, 1), "3000.00", "3000.00"),  # Act 17 of 2017
+        ("stamp_duty", date(2020, 6, 30), "3000.00", "3000.00"),
+        ("stamp_duty", date(2020, 7, 1), "15000.00", "0.00"),
+        ("sebi_fee", date(2009, 6, 30), "10000.00", "10000.00"),  # assumed 0.01% ceiling
+        ("sebi_fee", date(2009, 7, 1), "100.00", "100.00"),
+    ],
+)
+def test_rates_before_july_2020(field: str, on_date: date, buy: str, sell: str) -> None:
+    for side, expected in (("buy", buy), ("sell", sell)):
+        result = share_charges(side, BIG_QTY, BIG_PRICE, SEGMENT, on_date)
+        assert getattr(result, field) == Decimal(expected), (side, field)
+
+
+@pytest.mark.parametrize(
+    ("price", "rupees"),
+    [
+        ("100", "0.30"),
+        ("10000", "0.30"),
+        ("10000.05", "0.60"),
+        ("16660", "0.60"),
+        ("25000", "0.90"),
+    ],
+)
+def test_karnataka_stamp_is_a_rupee_per_ten_thousand_or_part(price: str, rupees: str) -> None:
+    """Article 37(b): a proportional rate would undercharge every small order."""
+    for side in ("buy", "sell"):
+        result = share_charges(side, 1, Decimal(price), SEGMENT, date(2020, 6, 30))
+        assert result.stamp_duty == Decimal(rupees), side
+
+
+def test_central_stamp_duty_is_proportional() -> None:
+    result = share_charges("buy", 1, Decimal("1000"), SEGMENT, date(2020, 7, 1))
+    assert result.stamp_duty == Decimal("0.15")
+
+
+@pytest.mark.parametrize("instrument", ["equity_fund_unit", "other_fund_unit"])
+def test_no_fund_rate_is_reported_as_observed(instrument: str) -> None:
+    """The calculator check priced shares only."""
+    day = date(2026, 12, 12)
+    status = rate_verification(SEGMENT, day, instrument=instrument)  # type: ignore[arg-type]
+    assert set(status.values()) <= {"unverified", "assumed"}
+
+
+def test_settlement_gst_says_when_it_is_assumed() -> None:
+    assert settlement_charges(1, date(2017, 6, 30)).assumed == ("dp_charge", "gst")
+    assert settlement_charges(0, date(2017, 7, 1)).assumed == ("dp_charge",)
+
+
+def test_ipft_and_service_tax_assumptions() -> None:
+    before = share_charges("buy", BIG_QTY, BIG_PRICE, SEGMENT, date(2006, 11, 30))
+    assert before.ipft_fee == Decimal("100.00")  # Rs 10 per crore, the highest rate seen
+    assert "ipft_fee" in before.assumed
+    old = share_charges("buy", 100, Decimal("1000"), SEGMENT, date(2017, 6, 30))
+    base = old.brokerage + old.exchange_fee + old.sebi_fee + old.ipft_fee
+    assert abs(old.gst - base * GST_RATE) <= Decimal("0.01")
+
+
+# ---------------------------- instruments -----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("on_date", "buy", "sell"),
+    [
+        (date(2005, 6, 1), None, None),  # exchange fee not yet sourced
+        (date(2006, 5, 31), "100000.00", "100000.00"),
+        (date(2006, 6, 1), "125000.00", "125000.00"),  # NSE/F&A/7526
+        (date(2012, 6, 30), "125000.00", "125000.00"),
+        (date(2012, 7, 1), "100000.00", "100000.00"),  # NSE/FATAX/20990
+        (date(2013, 5, 31), "100000.00", "100000.00"),
+        (date(2013, 6, 1), "0.00", "1000.00"),  # NSE/FATAX/23500: nil buy, 0.001% sale
+        (date(2026, 12, 12), "0.00", "1000.00"),
+    ],
+)
+def test_equity_fund_unit_stt(on_date: date, buy: str | None, sell: str | None) -> None:
+    for side, expected in (("buy", buy), ("sell", sell)):
+        if expected is None:
+            continue
+        result = charges(
+            side,  # type: ignore[arg-type]
+            BIG_QTY,
+            BIG_PRICE,
+            SEGMENT,
+            on_date,
+            instrument="equity_fund_unit",
+        )
+        assert result.stt == Decimal(expected)
+
+
+def test_fund_units_differ_from_shares_only_in_stt() -> None:
+    day = date(2026, 12, 12)
+    share = share_charges("sell", 100, Decimal("1000"), SEGMENT, day)
+    for instrument, stt in (("equity_fund_unit", "1.00"), ("other_fund_unit", "0.00")):
+        unit = charges("sell", 100, Decimal("1000"), SEGMENT, day, instrument=instrument)  # type: ignore[arg-type]
+        assert unit.stt == Decimal(stt)
+        assert unit.total == share.total - share.stt + unit.stt
+        assert unit.gst == share.gst
+
+
+def test_liquid_fund_stt_is_reported_as_assumed() -> None:
+    day = date(2026, 12, 12)
+    unit = charges("sell", 1, Decimal("1000"), SEGMENT, day, instrument="other_fund_unit")
+    assert unit.assumed == ("stt",)
+    assert rate_verification(SEGMENT, day, instrument="other_fund_unit")["stt"] == "assumed"
+
+
+def test_instrument_must_be_stated() -> None:
+    with pytest.raises(TypeError, match="instrument"):
+        charges("buy", 1, Decimal("1000"), SEGMENT, date(2026, 12, 12))  # type: ignore[call-arg]
+
+
+def test_unknown_instrument_raises() -> None:
+    with pytest.raises(CostsError, match="instrument"):
+        charges("buy", 1, Decimal("1000"), SEGMENT, date(2026, 12, 12), instrument="etf")  # type: ignore[arg-type]
+
+
+def test_every_allowed_etf_has_an_instrument_type() -> None:
+    limits = yaml.safe_load(
+        (Path(__file__).parents[1] / "config" / "risk_limits.yaml").read_text(encoding="utf-8")
+    )
+    allowed = limits["instruments"]["allowed_etfs"]
+    assert allowed
+    for symbol in allowed:
+        assert etf_instrument(symbol) in ("equity_fund_unit", "other_fund_unit")
+    assert etf_instrument("NIFTYBEES") == "equity_fund_unit"
+    assert etf_instrument("LIQUIDBEES") == "other_fund_unit"
+
+
+def test_charges_check_the_symbol_against_the_instrument() -> None:
+    """An ETF symbol priced as a share overstates STT; with symbol= it raises (item 7)."""
+    on_date = date(2026, 12, 12)
+    with pytest.raises(CostsError, match="NIFTYBEES"):
+        charges("sell", 10, "100", SEGMENT, on_date, instrument="share", symbol="NIFTYBEES")
+    with pytest.raises(CostsError, match="GOLDBEES"):
+        charges(
+            "sell", 10, "100", SEGMENT, on_date, instrument="equity_fund_unit", symbol="GOLDBEES"
+        )
+    with pytest.raises(CostsError, match="NIFTYBEES"):
+        charges(
+            "sell", 10, "100", SEGMENT, on_date, instrument="other_fund_unit", symbol="NIFTYBEES"
+        )
+    ok = charges(
+        "sell", 10, "100", SEGMENT, on_date, instrument="equity_fund_unit", symbol="NIFTYBEES"
+    )
+    assert ok == charges("sell", 10, "100", SEGMENT, on_date, instrument="equity_fund_unit")
+    assert charges(
+        "sell", 10, "100", SEGMENT, on_date, instrument="share", symbol="RELIANCE"
+    ) == charges("sell", 10, "100", SEGMENT, on_date, instrument="share")
+
+
+def test_unmapped_etf_raises() -> None:
+    with pytest.raises(CostsError, match="GOLDBEES"):
+        etf_instrument("GOLDBEES")
+
+
+def test_tax_refuses_a_non_equity_fund() -> None:
+    """Equity capital-gains rates do not apply to a liquid fund, and its rules are not modelled."""
+    trade = replace(
+        _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010"),
+        symbol="LIQUIDBEES",
+        instrument="other_fund_unit",
+    )
+    with pytest.raises(CostsError, match="LIQUIDBEES"):
+        tax([trade])
+
+
+def test_tax_refuses_an_unmapped_etf() -> None:
+    """An ETF missing from etf_instruments must not fall through to equity rates (review item 1)."""
+    base = _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010")
+    unmapped = replace(base, symbol="GOLDBEES", instrument="equity_fund_unit")
+    with pytest.raises(CostsError, match="GOLDBEES"):
+        tax([unmapped])
+
+
+def test_tax_refuses_a_mapped_etf_declared_a_share() -> None:
+    """Declaring NIFTYBEES a share would skip its fund-unit checks; the mapping disagrees."""
+    base = _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010")
+    with pytest.raises(CostsError, match="NIFTYBEES"):
+        tax([replace(base, symbol="NIFTYBEES", instrument="share")])
+
+
+def test_tax_accepts_a_mapped_equity_fund_unit() -> None:
+    base = _trade(date(2025, 10, 1), date(2026, 1, 1), 100, "1000", "1010")
+    result = tax([replace(base, symbol="NIFTYBEES", instrument="equity_fund_unit")])
+    assert result["2025-26"].stcg_gain == Decimal("1000.00")
 
 
 # ---------------------------- tax function ----------------------------------
@@ -484,6 +952,7 @@ def _trade(buy_date: date, sell_date: date, qty: int, buy_price: str, sell_price
         qty=qty,
         buy_price=Decimal(buy_price),
         sell_price=Decimal(sell_price),
+        instrument="share",
     )
 
 
@@ -613,5 +1082,5 @@ def test_config_loads_from_default_path() -> None:
 
 def test_charges_can_be_called_with_explicit_config() -> None:
     config = CostsConfig.load()
-    result = charges("buy", 100, Decimal("1500"), SEGMENT, date(2026, 11, 10), config=config)
+    result = share_charges("buy", 100, Decimal("1500"), SEGMENT, date(2026, 11, 10), config=config)
     assert isinstance(result, Charges)
