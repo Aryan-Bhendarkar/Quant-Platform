@@ -204,6 +204,27 @@ def is_nse(url: str) -> bool:
     return any(host == domain or host.endswith(f".{domain}") for domain in NSE_DOMAINS)
 
 
+# One flag for the daily run's NSE steps (the news step and the official bhavcopy step): once NSE
+# refuses us, no scheduled run sends NSE another request until the owner deletes this file. Nothing
+# deletes it automatically. The owner-run commands (`qp data fetch`, circular search) do not check
+# it yet: that is P0-19.
+BLOCK_FLAG: Final = "nse_blocked.txt"
+
+
+def block_reason(data_dir: Path) -> str | None:
+    """Why NSE is blocked for this data folder, or None if it is not."""
+    flag = data_dir / BLOCK_FLAG
+    if not flag.exists():
+        return None
+    return flag.read_text(encoding="utf-8", errors="replace").strip() or "NSE refused earlier"
+
+
+def record_block(data_dir: Path, reason: str, when: str) -> None:
+    """Remember a refusal so the next scheduled run does not send another request."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / BLOCK_FLAG).write_text(f"{when} {reason}\n", encoding="utf-8")
+
+
 def raw_dir(data_dir: Path) -> Path:
     """Where NSE downloads are cached (ADR 0017 clause 4)."""
     return data_dir / "raw" / RAW_SUBDIR

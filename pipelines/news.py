@@ -19,7 +19,7 @@ from qp.llm import claude, news
 
 log = logging.getLogger("qp.daily")
 
-BLOCK_FLAG: Final = "nse_blocked.txt"  # the owner deletes it once NSE answers by hand again
+BLOCK_FLAG: Final = nse_web.BLOCK_FLAG  # one flag for every NSE caller; the owner deletes it
 FEED_BLOCK: Final = "{name}_blocked.txt"  # the same, per regulator feed
 BATCH: Final = 100
 MAX_BATCHES: Final = 3

@@ -22,6 +22,7 @@ from qp.data import (
     nse_circulars,
     nse_files,
     nse_web,
+    official_bhavcopy,
     security_master,
     smartapi,
     third_party,
@@ -539,6 +540,9 @@ def daily(
             nse=lambda: NseMcp(Path(data_dir) / "cache" / "nse_mcp"),
             previous_session=calendar.previous_session,
             latest=lambda: latest,
+            official=official_bhavcopy.step(
+                Path(data_dir), previous_session=calendar.previous_session
+            ),
         ),
         max_pending=max_pending_sessions(),
         notify=notify.telegram,
