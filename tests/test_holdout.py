@@ -39,6 +39,10 @@ UNCAPPED = (
     "src/qp/data/universe_membership.py",
     "pipelines/daily.py",
     "pipelines/steps.py",
+    # News ingestion (ADR 0018): imports data helpers (calendar, nse_web), reads no prices.
+    "src/qp/data/announcements.py",
+    "src/qp/data/regulator_feeds.py",
+    "pipelines/news.py",
     "src/qp/cli.py",
     "src/qp/validation/holdout.py",
 )
