@@ -27,7 +27,8 @@ UNCAPPED = (
     "src/qp/data/third_party.py",
     # Ingestion modules that import those loaders, and the daily run. Named one by one so a file
     # added beside them is checked, not exempted by its folder. security_master.py and
-    # universe_membership.py read uncapped price data: confirm each use is not a research path.
+    # universe_membership.py are exempt as ingestion; checked on 2026-12-17:
+    # research/ does not import them (test_research_never_names_the_ingestion_modules).
     "src/qp/data/bhavcopy.py",
     "src/qp/data/broker_jobs.py",
     "src/qp/data/inbox.py",
@@ -79,6 +80,17 @@ def test_the_config_folder_comes_from_qp_config_dir(
     (tmp_path / "validation.yaml").write_text("holdout:\n  start: 2031-03-04\n", encoding="utf-8")
     monkeypatch.setenv("QP_CONFIG_DIR", str(tmp_path))
     assert holdout_start() == date(2031, 3, 4)
+
+
+@pytest.mark.leakage
+def test_qp_config_dir_is_ignored_outside_pytest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Outside a test run the repo config is the only one, so no process can move the cap."""
+    (tmp_path / "validation.yaml").write_text("holdout:\n  start: 2031-03-04\n", encoding="utf-8")
+    monkeypatch.setenv("QP_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    assert holdout_start() == date(2025, 1, 1)
 
 
 @pytest.mark.leakage
@@ -148,8 +160,12 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
             found.append("allow_holdout")
         elif isinstance(node, ast.Name) and node.id == "__import__":
             found.append("__import__")
-        elif isinstance(node, ast.Constant) and node.value in ("prices_daily", "QP_CONFIG_DIR"):
-            # QP_CONFIG_DIR moves the holdout start; only the owner's shell may set it
+        elif isinstance(node, ast.Constant) and node.value in (
+            "prices_daily",
+            "QP_CONFIG_DIR",
+            "PYTEST_CURRENT_TEST",
+        ):
+            # these two together move the holdout start inside a test run
             found.append(str(node.value))
     return found
 
@@ -179,6 +195,7 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "__import__('qp.data.store')",
         "pl.scan_parquet(folder / 'prices_daily')",
         "os.environ['QP_CONFIG_DIR'] = '/tmp/later'",
+        "os.environ['PYTEST_CURRENT_TEST'] = 'x'",
         "universe(day, allow_holdout=True)",
         "from qp.cli import scan_prices",
         "from qp import cli",
@@ -239,6 +256,21 @@ def test_the_bypass_check_reads_the_research_packages() -> None:
     for package in ("features", "strategies", "decision", "llm", "validation"):
         assert any(name.startswith(f"src/qp/{package}/") for name in names), package
     assert (ROOT / "research").is_dir()
+
+
+@pytest.mark.leakage
+def test_research_never_names_the_ingestion_modules() -> None:
+    """Nothing under research/ refers to the two exempt modules that read prices or the universe."""
+    named = [
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "research").rglob("*")
+        if path.is_file()
+        and any(
+            word in path.read_text(encoding="utf-8", errors="ignore")
+            for word in ("security_master", "universe_membership")
+        )
+    ]
+    assert not named
 
 
 @pytest.mark.leakage

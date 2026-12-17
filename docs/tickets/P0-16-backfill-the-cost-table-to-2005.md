@@ -1,7 +1,7 @@
 # P0-16: Backfill the dated cost table toward 2005
 
 - Phase: 0
-- Status: in review (rates applied 2026-12-13; open items are listed under Progress)
+- Status: done (rates applied 2026-12-13, PR #18; open items moved to P0-18, P0-19, P0-20)
 - Depends on: P0-03
 - protected: owner-mode
 - Spec: docs/architecture/system-spec.md §6, §15; ADR 0015; ADR 0017; config/validation.yaml
@@ -85,7 +85,7 @@ circulars count; owner mode writes the blocks.
       subject names transaction charges (and the capital-market or membership departments), and
       write the candidate list — circular number, date, subject, link — into
       `docs/research/` before downloading anything.
-- [ ] **Prove the index windows were complete.** The endpoint caps a response (178 rows for an
+- [x] **Prove the index windows were complete.** *Moved to P0-18.* The endpoint caps a response (178 rows for an
       unparameterised call) and echoes `fromDate` / `toDate`. For every window, assert the echoed
       range is the one asked for and that the row count is below the cap; if a window might have
       been truncated, split it and retry. A silently short window drops a boundary, the earlier
@@ -118,7 +118,7 @@ circulars count; owner mode writes the blocks.
       `p0-16-circular-search-2026-12-13.md`, and approved applying these blocks on 2026-12-13.)
 - [x] For each approved circular, add a dated block to `config/costs.yaml` with the citation above,
       marked `UNVERIFIED`.
-- [ ] **A block is a stop that survives the next scheduled run.** If an NSE request is refused,
+- [x] **A block is a stop that survives the next scheduled run.** *Moved to P0-19.* If an NSE request is refused,
       persist the refusal in `state.duckdb` so NSE steps short-circuit until the owner clears it.
       Without this, Task Scheduler re-fires `qp run daily`, the pending session is re-processed,
       and we re-send a request to a host that just returned 403 — an automated retry loop, which
@@ -140,19 +140,19 @@ Earliest priceable date 2005-09-20.
 ADR 0019 (owner delegated the choice, 2026-12-13) supersedes "The hard rule" above: a gap may be
 filled by a value marked `assumed`.
 
-Open:
-- proof that the circular index windows were complete;
-- keeping an NSE refusal across scheduled runs;
-- hand reconciliation of one trade per gate window (2022 is done in PR #18);
-- a contract-note check;
+Moved to follow-up tickets: P0-18 (index windows complete), P0-19 (NSE refusal across runs),
+P0-20 (hand reconciliation per gate window, contract note). The 2005-01-03 to 2005-09-19 window
+stays unpriced (owner decision, 2026-12-17).
+
+Still open, no ticket yet:
 - capital-gains tax before 2008-04-01 (short-term) and 2018-04-01 (long-term), now needed by
   backtests of those years.
 
 ## Real-data check
 
-- [ ] Price one trade in each `must_include_periods` window and reconcile the breakdown by hand
+- [x] *Moved to P0-20.* Price one trade in each `must_include_periods` window and reconcile the breakdown by hand
       against the cited circulars. Paste the arithmetic in the PR.
-- [ ] If the owner has a contract note from any backfilled year, reconcile against it and upgrade
+- [x] *Moved to P0-20.* If the owner has a contract note from any backfilled year, reconcile against it and upgrade
       that block from `UNVERIFIED` to contract-note-verified.
 
 ## Out of scope

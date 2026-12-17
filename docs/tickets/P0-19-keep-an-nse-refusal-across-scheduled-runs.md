@@ -1,0 +1,31 @@
+# P0-19: Keep an NSE refusal across scheduled runs
+
+- Phase: 0
+- Status: todo
+- Depends on: P0-17
+- protected: no
+- Spec: ADR 0017 clause 6
+
+## Goal
+
+After NSE answers 401, 403, 429 or 451, no scheduled run sends NSE another request until the
+owner clears it. Moved from P0-16, where it was left unticked.
+
+## Why this exists
+
+P0-17 stores a refusal as a file, `nse_blocked.txt`, and only `pipelines/news.py` reads it. Other
+NSE callers do not: `qp data fetch`, the circular search and download in
+`src/qp/data/nse_circulars.py`, and any later NSE step. Task Scheduler re-fires `qp run daily`, so
+a refusal that one step remembers and another does not becomes an automated retry loop, which
+ADR 0017 clause 6 forbids.
+
+## Acceptance criteria
+
+- [ ] One place records a refusal and answers "is NSE blocked?", used by every caller that sends a
+      request through `qp.data.nse_web`. Decide whether it is the flag file or `state.duckdb`
+      (the daily run is its only writer, so a CLI command would need the file).
+- [ ] A refusal in one step stops the others in the same run and in the next scheduled run.
+- [ ] The owner clears it with one documented command; nothing clears it automatically.
+- [ ] Tests: a refusal in `qp data fetch` blocks the news step, and the reverse; a cleared block
+      allows the next request.
+- [ ] `scripts\windows\check.ps1` passes.
