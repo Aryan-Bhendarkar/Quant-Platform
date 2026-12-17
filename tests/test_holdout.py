@@ -36,6 +36,8 @@ UNCAPPED = (
     "src/qp/data/nse_files.py",
     "src/qp/data/nse_mcp.py",
     "src/qp/data/nse_web.py",
+    # P0-22: downloads the official bhavcopy into the inbox and imports it (ADR 0020); ingestion.
+    "src/qp/data/official_bhavcopy.py",
     "src/qp/data/security_master.py",
     "src/qp/data/universe_membership.py",
     "pipelines/daily.py",

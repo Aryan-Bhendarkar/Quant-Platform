@@ -165,6 +165,7 @@ def default_steps(
     nse: Callable[[], NseMcp] | None = None,
     previous_session: Callable[[date], date] | None = None,
     latest: Callable[[], date] | None = None,
+    official: Callable[[date], None] | None = None,
 ) -> list[Step]:
     """`sessions_through(day)` gives `day` and every later completed session, so one SmartAPI
     request per symbol covers a whole catch-up."""
@@ -201,9 +202,15 @@ def default_steps(
             )
 
     checking = nse is not None and previous_session is not None
+    fetching = [Step("official_bhavcopy", official, needs=("health_check",))] if official else []
     return [
         Step("health_check", health_check),
-        Step("market_data", market_data, needs=("health_check",)),
+        *fetching,
+        Step(
+            "market_data",
+            market_data,
+            needs=("health_check", *(("official_bhavcopy",) if official else ())),
+        ),
         Step(
             "nse_check",
             nse_check_step(data_dir, nse, previous_session, etfs, latest) if checking else None,
