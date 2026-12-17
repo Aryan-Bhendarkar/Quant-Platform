@@ -68,6 +68,14 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Last session
 
+- 2026-12-17 (Claude Code, owner mode): **P0-21 done.** `tax()` now prices any sale from
+  2005-01-03: STCG 10% to 2008-03-31 then 15%, LTCG exempt to 2018-03-31 then 10% over Rs 1 lakh,
+  from saved sources (`docs/research/p0-21-tax-sources-2026-12-17.md`, files in
+  `QP_DATA_DIR/raw/tax/`). Owner decision: the 2018 grandfathering rule is modelled exactly
+  (ADR 0015 item 9), using the 2018-01-31 **close** where the Act says highest price.
+  Open for P1-03: something must supply `Trade.close_2018_01_31`, or `tax()` raises. The income
+  tax department's site answered 403 to an honest request and was not retried.
+
 - 2026-12-17: **nse_check was blocking every daily run.** SmartAPI's interim candles for 2026-12-11
   held last-traded prices, not official closes, for ASTRAMICRO (1794.0 vs 1784.4) and BALUFORGE
   (512.5 vs 513.4); about 4 of 250 stocks a day differ this way (also 4 on 12-16). Fixed by

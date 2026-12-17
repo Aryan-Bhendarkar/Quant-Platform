@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 import yaml
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from qp.validation.costs import (
@@ -679,8 +679,12 @@ money = st.decimals(
 qty = st.integers(min_value=1, max_value=1_000_000)
 side = st.sampled_from(["buy", "sell"])
 on = st.dates(min_value=date(2024, 10, 1), max_value=date(2030, 12, 31))
+# Each call re-reads the YAML, so the default 200 ms an example is a measure of how busy the laptop
+# is (16 GB, often 70-80% used), not of the model. test_security_master.py does the same.
+no_deadline = settings(deadline=None)
 
 
+@no_deadline
 @given(side=side, qty=qty, price=money, on_date=on)
 def test_charges_are_non_negative(side: str, qty: int, price: Decimal, on_date: date) -> None:
     result = share_charges(side, qty, price, SEGMENT, on_date)
@@ -688,6 +692,7 @@ def test_charges_are_non_negative(side: str, qty: int, price: Decimal, on_date: 
         assert getattr(result, field) >= 0
 
 
+@no_deadline
 @given(side=side, qty=qty, price=money, on_date=on)
 def test_charges_grow_with_quantity(side: str, qty: int, price: Decimal, on_date: date) -> None:
     small = share_charges(side, qty, price, SEGMENT, on_date)
@@ -695,6 +700,7 @@ def test_charges_grow_with_quantity(side: str, qty: int, price: Decimal, on_date
     assert big.total >= small.total
 
 
+@no_deadline
 @given(qty=qty, price=money, on_date=on)
 def test_round_trip_is_positive(qty: int, price: Decimal, on_date: date) -> None:
     # The Rs 5 brokerage floor alone makes every round trip cost at least Rs 10.
@@ -703,6 +709,7 @@ def test_round_trip_is_positive(qty: int, price: Decimal, on_date: date) -> None
     assert buy.total + sell.total >= Decimal("10")
 
 
+@no_deadline
 @given(side=side, qty=qty, price=money, on_date=on)
 def test_every_line_is_two_decimals(side: str, qty: int, price: Decimal, on_date: date) -> None:
     result = share_charges(side, qty, price, SEGMENT, on_date)

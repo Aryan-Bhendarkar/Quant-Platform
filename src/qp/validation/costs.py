@@ -120,6 +120,12 @@ class Trade:
     # No default, as in charges(): a trade must say whether it is a share or a fund unit, so an ETF
     # cannot be taxed as a share by omission.
     instrument: Instrument
+    # The close on 2018-01-31, the value section 55(2)(ac) grandfathers a long-term share bought
+    # before 2018-02-01 and sold from 2018-04-01. Read only for such a trade; it raises if missing.
+    # If the share did not trade on 2018-01-31, pass the last earlier trading day's close (the Act's
+    # own fallback). Give it in the same price basis as buy_price and sell_price: a split or bonus
+    # after 2018-01-31 means all three adjusted, or none.
+    close_2018_01_31: Decimal | None = None
 
     @property
     def holding_days(self) -> int:
@@ -158,6 +164,7 @@ class CostsConfig:
     calculator_checked_on: date | None = None
     fund_unit_stt: Mapping[str, list[Mapping[str, Any]]] = field(default_factory=dict)
     etf_instruments: Mapping[str, str] = field(default_factory=dict)
+    grandfathering: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path | None = None) -> Self:
@@ -184,6 +191,7 @@ class CostsConfig:
             calculator_checked_on=None if checked is None else _as_date(checked),
             fund_unit_stt=raw.get("fund_unit_stt") or {},
             etf_instruments=raw.get("etf_instruments") or {},
+            grandfathering=tax_cfg.get("grandfathering") or {},
         )
 
 
@@ -550,6 +558,12 @@ def tax(
 
     Not included: surcharge and cess (owner's slab income, computed outside this module).
 
+    From 2005-01-03: short-term 10% to 2008-03-31, then 15%; long-term exempt to 2018-03-31, then
+    10% above Rs 1 lakh a year (ADR 0015 item 9, sources in docs/research/p0-21-*). A long-term
+    sale on or after 2018-04-01 of a share bought before 2018-02-01 is grandfathered: its cost is
+    the higher of the actual cost and the lower of `Trade.close_2018_01_31` and the sale price,
+    and a trade the rule applies to without that close raises.
+
     A non-equity fund (LIQUIDBEES) is taxed on different rules that are not modelled, so a trade
     in one raises rather than being taxed at equity rates. So does a fund unit whose symbol is not
     mapped in `etf_instruments`, and a mapped ETF declared a share.
@@ -589,9 +603,10 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
         if _is_long_term(trade, cfg):
             block = _pick(cfg.ltcg, trade.sell_date, "ltcg")
             key = _as_date(block["effective_from"])
+            gain = _long_term_gain(trade, cfg)
             bucket = ltcg_buckets.setdefault(key, _RegimeBucket(block=block, gain=Decimal("0")))
-            ltcg_buckets[key] = _RegimeBucket(block=bucket.block, gain=bucket.gain + trade.gain)
-            ltcg_gain_total += trade.gain
+            ltcg_buckets[key] = _RegimeBucket(block=bucket.block, gain=bucket.gain + gain)
+            ltcg_gain_total += gain
         else:
             block = _pick(cfg.stcg, trade.sell_date, "stcg")
             key = _as_date(block["effective_from"])
@@ -616,6 +631,8 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
         reverse=True,
     )
     for bucket in highest_rate_first:
+        if bucket.block.get("exempt"):
+            continue  # section 10(38): not taxable, so nothing to report and no exemption used
         rate = Decimal(str(bucket.block["rate"]))
         gain = max(Decimal("0"), bucket.gain)
         exempt_here = min(gain, exemption_left)
@@ -633,6 +650,35 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
         ltcg_tax=_paisa(ltcg_tax),
         total_tax=_paisa(stcg_tax + ltcg_tax),
     )
+
+
+def _long_term_gain(trade: Trade, cfg: CostsConfig) -> Decimal:
+    """The gain on a long-term trade, after the 2018 grandfathering where it applies.
+
+    Section 55(2)(ac): a share bought before `acquired_before` and sold on or after
+    `sold_on_or_after` costs the higher of what was paid and the lower of the value on
+    `value_date` and the sale price. That can lower a gain to nil but never makes a loss or
+    turns a loss into a gain.
+    """
+    rule = cfg.grandfathering
+    if not rule:
+        return trade.gain
+    if not (
+        trade.buy_date < _as_date(rule["acquired_before"])
+        and trade.sell_date >= _as_date(rule["sold_on_or_after"])
+    ):
+        return trade.gain
+    value_date = _as_date(rule["value_date"])
+    close = trade.close_2018_01_31
+    if close is None:
+        raise CostsError(
+            f"{trade.symbol}: bought {trade.buy_date}, sold {trade.sell_date} needs the "
+            f"{value_date} close for the 2018 grandfathering rule (section 55(2)(ac))"
+        )
+    if close <= 0:
+        raise CostsError(f"{trade.symbol}: the {value_date} close must be positive, got {close}")
+    cost = max(trade.buy_price, min(close, trade.sell_price))
+    return (trade.sell_price - cost) * Decimal(trade.qty)
 
 
 @dataclass(frozen=True)

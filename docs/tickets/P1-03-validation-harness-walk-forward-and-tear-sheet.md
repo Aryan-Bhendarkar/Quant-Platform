@@ -13,9 +13,10 @@ One command decides whether a strategy may move on.
 ## Prerequisite: what the cost table covers
 
 `qp.validation.costs.charges()` prices from **2005-09-20** (not 2005-01-03) (P0-16, ADR 0019); some periods use
-assumed rates. `tax()` starts at 2008-04-01 (short-term) and 2018-04-01 (long-term), so sourced
-tax blocks are needed before an after-tax run covers the 2008 window. Tax on a non-equity fund
-(LIQUIDBEES) is not modelled.
+assumed rates. `tax()` prices a sale from 2005-01-03 (P0-21). A long-term sale on or after
+2018-04-01 of a share bought before 2018-02-01 needs that share's 2018-01-31 close in
+`Trade.close_2018_01_31`, or `tax()` raises (ADR 0015, item 9); the harness must supply it. Tax on
+a non-equity fund (LIQUIDBEES) is not modelled.
 
 ## Acceptance criteria
 
