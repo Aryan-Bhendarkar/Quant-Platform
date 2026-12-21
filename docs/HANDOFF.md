@@ -53,8 +53,7 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Blocked (waiting for the owner)
 
-- 2026-12-21: PR #23 exemption-order decision; owner mode yes/no; branch protection on `main`;
-  fix the scheduled task path and `QP_DATA_DIR` after the folder move.
+- 2026-12-21 late: edit `.env` QP_DATA_DIR to `A:\Quant Space\qp-data` and delete the stray `A:\qp-data`; merge PRs by hand (branch protection is on); start owner-mode sessions with `scripts\windows\owner_session.ps1`. Owner decisions made: owner mode option B; exemption order = 10% gains first (P0-23 code, protected).
 - **Owner mode:** apply the P0-16 rate proposal. Then choose whether to use upper-bound
   assumptions for stamp duty, service tax, SEBI fee and pre-2019 brokerage. Until then 2008 cannot
   be priced and P1-03 cannot pass its gate.

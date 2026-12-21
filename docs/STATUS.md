@@ -113,3 +113,11 @@ Those are phase 1, and most of phase 1 is in the protected zone (needs owner mod
 | Manual NSE downloads left in `docs/owner-downloads.md` section D: the two emails (NSE Data & Analytics for historical bhavcopy price and permission; college library for CMIE/NSE access), plus monthly reference-file top-ups and the bulk bhavcopy files that ADR 0017 keeps as owner downloads. `uv run qp data todo` lists what is outstanding (I did not run it) | Better history, cross-checks |
 | A real Angel One contract note | Confirms cost model fixtures (P0-20) |
 | healthchecks.io URL in `.env` | Missed-run alerts |
+
+
+## Update 2026-12-21 late
+- Merged: #23 (tax ticket and sources; owner decision recorded: 10% gains use the Rs 1.25 lakh limit first, code change waits for owner mode), #24, #25, #26, #27, #28.
+- Scheduled task re-pointed to `A:\Quant Space\Quant Platform`. `.env` still names `QP_DATA_DIR=A:\qp-data` (the daily script printed it; I never read `.env`). A manual test run before the fix created a stray empty `A:\qp-data` (stopped; the real data was not touched). `run_daily.ps1` now prefers the data folder next to the repo and logs a warning. **Owner to do:** edit `.env` to `QP_DATA_DIR=A:\Quant Space\qp-data`, and delete the stray `A:\qp-data` (the tooling blocks me from deleting that path).
+- Branch protection is now ON for `main` (see docs/OWNER-MODE.md). Item 6 above is resolved.
+- Four stale git worktree registrations (old paths) were pruned; no files were removed.
+- Tests: 860 passed, 3 skipped on main after the merges (825 + 35 new).
