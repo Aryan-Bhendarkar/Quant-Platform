@@ -17,24 +17,27 @@ from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_dai
 from pipelines.news import news_job
 from pipelines.steps import allowed_etfs, default_steps, smartapi_broker
 from qp import __version__
-from qp.data import inbox as inbox_import
 from qp.data import (
+    corporate_actions,
     nse_circulars,
     nse_files,
     nse_web,
     official_bhavcopy,
+    quality,
     security_master,
     smartapi,
     third_party,
     universe_membership,
     verify,
 )
+from qp.data import inbox as inbox_import
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.broker_jobs import daily_symbols
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
 from qp.data.store import ConflictError, import_file, scan_prices
 from qp.data.update import MissingDataError, update_day
+from qp.validation.holdout import HoldoutError, holdout_start, research_prices
 
 app = typer.Typer(help="Quant platform command-line tool.", no_args_is_help=True)
 run_app = typer.Typer(help="Scheduled jobs.", no_args_is_help=True)
@@ -407,6 +410,116 @@ def security_master_data() -> None:
             f"  {row['class']}: {row['n']} tickers, {row['share']:.2%} of that day's traded value"
         )
     typer.echo(f"wrote {folder}")
+
+
+def _research_prices_frame(data_dir: Path, columns: list[str]) -> pl.DataFrame:
+    """Price rows before the holdout (CLAUDE.md rule 5), through the sanctioned loader."""
+    try:
+        return research_prices(data_dir).select(columns).collect()
+    except (HoldoutError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+
+
+@data_app.command("actions")
+def actions_data() -> None:
+    """Build reference/corporate_actions.parquet from the NSE corporate-action CSVs in
+    raw/corporate_actions, add the clean-ratio price jumps with no action as `inferred` rows
+    (reported, never applied), and print what could not be parsed or matched."""
+    data_dir = _data_dir()
+    history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
+    history = pl.read_parquet(history_file) if history_file.exists() else None
+    try:
+        built = corporate_actions.build_actions(corporate_actions.read_nse_files(data_dir), history)
+    except (corporate_actions.ActionsError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    prices = _research_prices_frame(data_dir, ["date", "symbol", "series", "close"])
+    inferred = quality.inferred_actions(
+        quality.explain_moves(quality.big_moves(prices), built.frame, history)
+    )
+    table = pl.concat([built.frame, inferred.select(built.frame.columns)]).sort(
+        "ex_date", "symbol", "kind"
+    )
+    cutoff = holdout_start()
+    unmatched = corporate_actions.unmatched_actions(
+        table.filter(pl.col("status") != "inferred"),
+        prices["symbol"].unique().to_list(),
+        history,
+        cutoff,
+    )
+    file = corporate_actions.write_actions(table, data_dir)
+    for key, value in built.report.items():
+        typer.echo(f"{key}: {value}")
+    typer.echo(
+        f"inferred (clean ratio, no action; NOT applied, owner to confirm): {inferred.height}"
+    )
+    typer.echo(
+        f"actions before {cutoff} on a symbol that never traded (listed, not dropped): "
+        f"{unmatched.height}"
+    )
+    for row in unmatched.head(15).iter_rows(named=True):
+        typer.echo(f"  {row['symbol']} {row['ex_date']} {row['kind']} {row['ratio']}")
+    typer.echo(f"wrote {file} ({table.height} rows)")
+
+
+@data_app.command("check")
+def check_data() -> None:
+    """Quality report over the research prices: duplicate rows, zero or negative prices, missing
+    sessions (NSE calendar) and one-day moves over 40% with no applied action. Exits 1 on any
+    failure."""
+    data_dir = _data_dir()
+    try:
+        actions = corporate_actions.read_actions(data_dir)
+    except (corporate_actions.ActionsError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    prices = _research_prices_frame(
+        data_dir, ["date", "symbol", "series", "open", "high", "low", "close"]
+    )
+    if prices.is_empty():
+        typer.echo("FAILED: no research prices", err=True)
+        raise typer.Exit(1)
+    calendar = NseCalendar.load()
+    first: date = prices["date"].min()  # type: ignore[assignment]
+    last: date = prices["date"].max()  # type: ignore[assignment]
+    sessions: list[date] = []
+    unverified: list[int] = []
+    for year in range(first.year, last.year + 1):
+        try:
+            year_sessions = calendar.sessions_between(date(year - 1, 12, 31), date(year, 12, 31))
+        except CalendarError:
+            unverified.append(year)
+            continue
+        sessions += [day for day in year_sessions if first <= day <= last]
+    history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
+    history = pl.read_parquet(history_file) if history_file.exists() else None
+    report = quality.run_checks(prices, actions, sorted(set(sessions)), unverified, history)
+    typer.echo(f"rows checked: {report.rows} ({first} to {last})")
+    typer.echo(f"duplicate rows: {report.duplicates}")
+    typer.echo(f"zero, negative or missing prices: {report.bad_prices}")
+    typer.echo(f"sessions with no rows: {len(report.missing_sessions)}")
+    typer.echo(f"price dates that are not sessions: {len(report.extra_dates)}")
+    if report.unverified_years:
+        typer.echo(
+            f"UNVERIFIED: no NSE holiday list for {report.unverified_years[0]}-"
+            f"{report.unverified_years[-1]} ({len(report.unverified_years)} years): "
+            "missing days there cannot be certified (add the circulars to nse_holidays.toml)"
+        )
+    typer.echo(
+        f"moves over 40%: {report.moves}; explained by an applied action: {report.explained}; "
+        f"unexplained: {report.unexplained.height} ({report.inferred} look like a clean ratio)"
+    )
+    for row in report.unexplained.head(15).iter_rows(named=True):
+        guess = row["inferred_factor"]
+        typer.echo(
+            f"  {row['symbol']} {row['date']} {row['prev_close_row']:.2f} -> {row['close']:.2f} "
+            f"(x{row['ratio']:.3f})" + (f" looks like x{guess:.4g}" if guess else "")
+        )
+    if report.failures:
+        typer.echo("FAILED: " + "; ".join(report.failures), err=True)
+        raise typer.Exit(1)
+    typer.echo("OK")
 
 
 def _plain(text: str) -> str:
