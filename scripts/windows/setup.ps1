@@ -6,7 +6,7 @@
 #>
 $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$dataDir = Join-Path (Split-Path $repo -Qualifier) "qp-data"     # e.g. A:\qp-data, outside the repo
+$dataDir = Join-Path (Split-Path $repo -Parent) "qp-data"     # the folder next to the repo, outside it
 Write-Host "Repo: $repo"
 Write-Host "Data: $dataDir"
 

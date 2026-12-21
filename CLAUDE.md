@@ -85,8 +85,9 @@ proves a hot spot and an ADR approves it.
 ## Runs on the owner's daily laptop, natively on Windows (ADRs 0006, 0008, 0009)
 
 Windows 11, i5-12500H, 16 GB RAM (often 70–80% used by other work), RTX 3050 4 GB. Native Windows
-with uv and Python 3.12; no WSL2, no Docker. Repo at `A:\Quant Platform` (note the space: quote
-every path); data and state in `QP_DATA_DIR` (default `A:\qp-data`, outside the repo).
+with uv and Python 3.12; no WSL2, no Docker. Repo at `A:\Quant Space\Quant Platform` (note the spaces: quote
+every path); data and state in `QP_DATA_DIR` (default: the `qp-data` folder next to the repo folder,
+`A:\Quant Space\qp-data`, outside the repo).
 
 - **Cross-platform code.** Use `pathlib`, no shell-specific calls, no hard-coded drive letters.
   Scripts for the owner's machine are PowerShell in `scripts/windows/`. CI runs on Linux.
