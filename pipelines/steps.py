@@ -84,6 +84,8 @@ def nse_check_step(
     previous_session: Callable[[date], date] | None,
     etfs: Sequence[str] | None,
     latest: Callable[[], date] | None = None,
+    *,
+    now: Callable[[], datetime] = lambda: datetime.now(IST),
 ) -> Callable[[date], None]:
     clients: list[NseMcp] = []  # one client per run, so the rate limit holds across sessions
 
@@ -126,7 +128,14 @@ def nse_check_step(
                     priority=sorted(broker_rows),
                     accepted=accepted,
                 )
-                normal_night = latest is not None and session == latest()
+                # A normal night is the run on the session's own evening. NSE's bulk quotes move
+                # on at the next session, so a run on a later day (next morning, weekend) only
+                # sees a sample, which is expected, not a lag problem (P0-24).
+                normal_night = (
+                    latest is not None
+                    and session == latest()
+                    and now().astimezone(IST).date() == session
+                )
                 if normal_night and not report.bulk_current and report.status != "suspect":
                     # A normal night: NSE should still hold this session in its bulk quotes.
                     # Sampling here means the one-day lag assumption is wrong; do not pass.
@@ -213,7 +222,9 @@ def default_steps(
         ),
         Step(
             "nse_check",
-            nse_check_step(data_dir, nse, previous_session, etfs, latest) if checking else None,
+            nse_check_step(data_dir, nse, previous_session, etfs, latest, now=now)
+            if checking
+            else None,
             needs=("market_data",),
         ),
         Step("quality_checks", None, needs=("market_data",)),
