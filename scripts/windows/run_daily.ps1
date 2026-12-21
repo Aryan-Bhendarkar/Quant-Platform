@@ -15,7 +15,12 @@ if (Test-Path $envFile) {
         [Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim(), "Process")
     }
 }
-if (-not $env:QP_DATA_DIR) { $env:QP_DATA_DIR = Join-Path (Split-Path $repo -Parent) "qp-data" }
+$siblingData = Join-Path (Split-Path $repo -Parent) "qp-data"
+# The data folder next to the repo wins over a different QP_DATA_DIR in .env: after the 2026-12-21 move
+# a stale .env value made a run start a brand-new empty data folder. Logged below when it applies.
+$envOverridden = $env:QP_DATA_DIR -and (Test-Path $siblingData) -and ($env:QP_DATA_DIR.TrimEnd("\") -ne $siblingData.TrimEnd("\"))
+$ignoredValue = $env:QP_DATA_DIR
+if (-not $env:QP_DATA_DIR -or $envOverridden) { $env:QP_DATA_DIR = $siblingData }
 $logDir = Join-Path $env:QP_DATA_DIR "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $log = Join-Path $logDir ("daily-" + (Get-Date -Format "yyyy-MM-dd") + ".log")
@@ -36,6 +41,7 @@ function Ping-Health($suffix) {
 try { (Get-Process -Id $PID).PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal } catch { }
 
 Log "start"
+if ($envOverridden) { Log "WARNING: QP_DATA_DIR in .env ($ignoredValue) ignored; using $siblingData. Fix .env." }
 $p = Start-Process -FilePath "uv" -ArgumentList "run", "--frozen", "qp", "run", "daily" `
     -NoNewWindow -PassThru -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
 $null = $p.Handle   # makes ExitCode available after exit
