@@ -15,7 +15,7 @@ if (Test-Path $envFile) {
         [Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim(), "Process")
     }
 }
-if (-not $env:QP_DATA_DIR) { $env:QP_DATA_DIR = Join-Path (Split-Path $repo -Qualifier) "qp-data" }
+if (-not $env:QP_DATA_DIR) { $env:QP_DATA_DIR = Join-Path (Split-Path $repo -Parent) "qp-data" }
 $logDir = Join-Path $env:QP_DATA_DIR "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $log = Join-Path $logDir ("daily-" + (Get-Date -Format "yyyy-MM-dd") + ".log")
