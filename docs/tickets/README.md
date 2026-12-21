@@ -17,7 +17,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-12](P0-12-import-third-party-bhavcopy-history-data-only.md) | Import third-party bhavcopy history (data only) | P0-04 | – | done |
 | [P0-11](P0-11-security-master-permanent-ids-across-renames-and.md) | Security master: permanent IDs across renames and delistings | P0-10 | – | review (partial) |
 | [P0-13](P0-13-verification-against-official-files-and-nse-mcp.md) | Verification against official files and NSE MCP | P0-12, P0-14 | – | review (partial) |
-| [P0-15](P0-15-liquidity-universe-and-the-survivor-only-stamp.md) | Liquidity universe and the SURVIVOR_ONLY stamp | P0-11, P0-13 | – | todo |
+| [P0-15](P0-15-liquidity-universe-and-the-survivor-only-stamp.md) | Liquidity universe and the SURVIVOR_ONLY stamp | P0-11, P0-13 | – | review (partial) |
 | [P0-05](P0-05-corporate-actions-adjusted-prices-data-quality.md) | Corporate actions, adjusted prices, data quality | P0-04, P0-11 | – | todo |
 | [P0-06](P0-06-point-in-time-index-membership.md) | Point-in-time index membership (reduced: cross-check for P0-15) | P0-04 | – | review |
 | [P0-07](P0-07-news-and-filings-logger-start-early.md) | News and filings logger (start early) | P0-09 | – | review (ADR 0016 proposed) |

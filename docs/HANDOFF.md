@@ -68,6 +68,8 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Last session
 
+- 2026-12-21 (lead, later): PR #25 P0-24 (late-run NSE check, verifier PASS); PR #26 P0-15 partial (liquidity universe + coverage stamp; verifier PASS WITH FINDINGS, fixed). Open: Nifty 200 overlap (no data), monthly table not written, gate refusal needs owner mode (proposal 2026-12-21-survivor-only-gate), HANDOFF's 17.67% unlinked figure did not reproduce (0.0 tested at 5 dates). Next: P0-05 corporate actions.
+
 - 2026-12-17 (Claude Code, owner mode): **P0-21 done.** `tax()` now prices any sale from
   2005-01-03: STCG 10% to 2008-03-31 then 15%, LTCG exempt to 2018-03-31 then 10% over Rs 1 lakh,
   from saved sources (`docs/research/p0-21-tax-sources-2026-12-17.md`, files in
