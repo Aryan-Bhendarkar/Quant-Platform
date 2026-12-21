@@ -1,0 +1,53 @@
+# Owner mode and the protected-zone guard
+
+Nothing in this file changes the guard or its setting. It explains them, and says what the lead
+recommends. Aryan decides.
+
+## How the guard works (verified by reading `.claude/hooks/protect_paths.py` and `.claude/settings.json`)
+
+1. `.claude/settings.json` registers a **PreToolUse hook** that runs before every Edit, Write,
+   Read, Bash and PowerShell call.
+2. The hook blocks (exit code 2) any edit of: `src/qp/risk/`, `src/qp/validation/`, `config/`,
+   `.claude/hooks/`, `docs/research/trial_ledger.csv`, `.claude/settings.json`, and any `.env` file.
+   It also blocks shell commands that look like a write to those paths, and any read of `.env`.
+3. **The only switch is the environment variable `QP_OWNER_MODE=1`.** If the hook sees it, it
+   allows everything and does not look at paths at all.
+4. The hook reads the variable from Claude Code's own process environment, not from the Bash tool.
+   So an agent cannot turn it on from inside a session. Only the person who starts Claude Code can
+   (`$env:QP_OWNER_MODE=1; claude` in PowerShell).
+5. A second layer is meant to exist on GitHub: `.github/CODEOWNERS` lists the same paths with
+   `@Aryan-Bhendarkar`. **That layer is currently not active**: `main` has no branch protection
+   (GitHub API answered 404 "Branch not protected"), so a code-owner review is not required to merge.
+
+### What the guard does not cover (honest limits)
+
+- In owner mode the hook allows everything, including editing the hook itself and the trial ledger.
+- The shell check is a text pattern. A cleverly written command could slip past it. The hook's own
+  header calls it "a guard rail, not a vault".
+- Branch protection is the real second lock, and it is off.
+
+## What "owner mode" costs us today
+
+Protected tickets cannot be built without it: P0-20, P0-23 (code half), P1-03 validation harness,
+P1-04 trial ledger and deflated Sharpe, P1-05 holdout, P1-08 risk engine. That is the entire money
+path. Without owner mode the autonomous run can build data, features, strategies and portfolio
+construction, then must stop and write proposals.
+
+## The options
+
+| Option | What it is | Pros | Cons |
+| --- | --- | --- | --- |
+| **A. Keep the guard on, always** | Agents write proposals for protected code; Aryan applies them in owner mode when awake | Safest; nothing changes | Slow. Overnight runs stall at P1-03. Every protected change waits for Aryan |
+| **B. Owner mode only in a fenced build session (recommended)** | Aryan starts one session with `QP_OWNER_MODE=1` on a dedicated branch or worktree for protected tickets only. First he turns on branch protection (PR + code-owner review required, no force-push). Every protected diff must carry the independent verifier's and the risk reviewer's sign-off in the PR before he clicks merge | Fast overnight. Nothing reaches `main` without his click, so a wrong edit to costs, tax or risk is caught by a second pair of eyes and by git history. Leaves the guard file untouched | He must start the session himself. He must still read the sign-offs before merging. Owner mode removes path protection inside that session, so the agent could in theory edit the hook or the ledger; the fence is the PR review, CODEOWNERS and tests that fail if the ledger loses rows |
+| **C. Remove the guard for the build** | Delete or neuter the hook, or set `QP_OWNER_MODE=1` in his permanent shell | Fastest, no restarts | Every session, including the weekly research agent that must never touch the holdout or the ledger, can edit money logic. One bad edit could quietly make results look better. Hard to notice and hard to undo; not recommended |
+
+## Pick
+
+**Option B**, with two prerequisites that only Aryan can do: (1) switch on branch protection for
+`main` (Settings, Branches, require a pull request and a code-owner review); (2) start the session
+with `$env:QP_OWNER_MODE=1; claude`. The team's rule (docs/TEAM.md) already says no change to
+costs, tax, risk or orders merges without the verifier's and the risk reviewer's written sign-off,
+so he reads two short verdicts instead of every line.
+
+Until he says yes, the guard and the setting stay exactly as they are, and the lead works only the
+tickets that are not protected.
