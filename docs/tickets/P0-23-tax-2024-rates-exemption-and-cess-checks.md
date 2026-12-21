@@ -34,8 +34,9 @@ year to all long-term gains together, and includes the 4% health and education c
 2. **Exemption order is the low-tax order.** The Act does not say which gains the exempt Rs 1.25 lakh
    comes off. The code uses the 12.5% gains first, which gives less tax by up to Rs 3,125 a year.
    An existing test (`test_fy_2024_25_splits_ltcg_by_sell_date_and_shares_fy_exemption`)
-   asserts that order. **Owner decision needed:** keep it, or use the 10% gains first (never
-   understates tax). Changing it means updating that one test, so it is not done without a yes.
+   asserts that order. **DECIDED by the owner, 2026-12-21: use the 10% gains first** (never
+   understates tax). The code change is protected-zone (owner mode): update that one test and write
+   the order into ADR 0015 in the same change.
 
 ## Acceptance criteria
 
@@ -52,7 +53,7 @@ year to all long-term gains together, and includes the 4% health and education c
       and before any rate is applied. Long-term is netted across the 2024-07-23 line; the rate on
       the net is the sell-date rate of the gains it nets (state the rule in the docstring). Decide
       and test the short-term / long-term cross-set-off.
-- [ ] Exemption order decided by the owner (see defect 2) and written in ADR 0015.
+- [ ] Exemption order: the owner decided on 2026-12-21 (10% gains first). Implement it, update the one test and write it in ADR 0015.
 - [ ] Tests, each failing first: (a) a sale on 2024-07-22 and one on 2024-07-23 take 15%/20% and
       10%/12.5%; (b) one financial-year total with gains on both sides uses one Rs 1.25 lakh limit, in
       both orders of trade; (c) the exemption is not per trade: many small trades in one year use

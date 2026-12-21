@@ -3,34 +3,29 @@
 Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "Status" and
 "Last session" sections at the end of every session (`/continue` does this).
 
-## Status (2026-12-13)
+## Status (2026-12-21)
 
-- Phase 0 data work is combined on `integration/phase0` (one PR, replaces #10-#16).
-- **Price history is verified:** 71 official bhavcopy files match the stored rows exactly; all 24
-  source-years carry a `verified` flag (a sample of about 1.3% of sessions).
-- **Index membership:** Nifty 50, Next 50 and 100 match NSE Indices releases on three rebalances.
-  Nifty 500 has three unexplained differences and unlisted swaps (P0-06 ticket).
-- **Cost rates applied (P0-16, PR #18):** priced from **2005-09-20**, so 2008, 2020 and 2022 all
-  price. Unsourced periods use assumed rates (ADR 0019): any report built on them must say so.
-  `charges()` needs `instrument=` (share, equity or other fund unit).
-- **Holdout:** research loads prices only through `qp.validation.holdout.research_prices`.
-- **Security master:** built; 17.67% of 2005-01-03 traded value is still `unknown` (mergers).
-- `prices_daily`: 2005-01-03 to 2026-12-10, 8.74 M rows.
+Full picture in `docs/STATUS.md`; plan in `docs/ROADMAP.md`; team and ticket flow in `docs/TEAM.md`;
+owner-mode explainer in `docs/OWNER-MODE.md`. Short form:
+
+- Phase 0 data work is merged to `main` (PRs 1-22). PR #23 (P0-23 ticket + sources) is open, waiting
+  on the owner's tax-exemption-order decision.
+- Nothing trades yet. No feature store, strategy, backtester, risk engine or paper engine exist
+  (empty packages). 823 tests pass (2026-12-21).
+- **Repo moved** to `A:\Quant Space\Quant Platform`, data to `A:\Quant Space\qp-data` on 2026-12-21
+  21:28. The venv was rebuilt (`uv sync --all-groups`). The scheduled task still points at the old
+  path and `run_daily.ps1` defaults the data dir to `A:\qp-data`: **fix before the 07:30 run.**
+- Price data to 2026-12-21; cost model prices from 2005-09-20; tax from 2005-01-03.
 - NSE website access: ADR 0017, at most 4 requests a minute through `qp.data.nse_web`.
 
 ## Next tickets, in order
 
-1. **P0-16** follow-up, needed before an after-tax backtest holds LIQUIDBEES: tax on a
-   non-equity fund is not modelled (`tax()` raises); it depends on the owner's tax slab.
-2. **P0-11**, close the `unknown` share with sourced merger rows, and give securities an id that
-   does not change when history is extended (needed before anything stores one).
-- **P0-17** built, in review: check it over five sessions, add a free news source, and confirm
-  Task Scheduler's account finds the `claude` command and its login.
-3. **P0-15** liquidity universe (dependencies are now met).
-4. **P0-05** corporate actions and adjusted prices.
-5. **P0-08** Nifty 200 Momentum 30. NSE Indices releases list Nifty 200 changes; that is the
-   missing membership source.
-6. P1 in index order; P1-11 before P1-08.
+Unprotected (the autonomous run can do these without owner mode):
+1. P0-24 (new): nightly run must not fail on a morning "NSE MCP incomplete" (see STATUS item 2).
+2. P0-15 liquidity universe. 3. P0-05 corporate actions and adjusted prices.
+4. P0-08 Nifty 200 Momentum 30 reproduction. 5. P1-01 feature store, P1-02 strategy interface.
+6. P1-06, P1-07, P1-11, P1-10, P1-09 as dependencies allow.
+Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Owner-only tasks (Claude cannot do these)
 
@@ -58,7 +53,8 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 
 ## Blocked (waiting for the owner)
 
-- Merge the `integration/phase0` PR.
+- 2026-12-21: PR #23 exemption-order decision; owner mode yes/no; branch protection on `main`;
+  fix the scheduled task path and `QP_DATA_DIR` after the folder move.
 - **Owner mode:** apply the P0-16 rate proposal. Then choose whether to use upper-bound
   assumptions for stamp duty, service tax, SEBI fee and pre-2019 brokerage. Until then 2008 cannot
   be priced and P1-03 cannot pass its gate.
@@ -67,6 +63,10 @@ Read this first in every new Claude Code session, then `CLAUDE.md`. Update the "
 - Optional: India VIX before 2010-07-19; TejHQ as primary daily source (needs an ADR).
 
 ## Last session
+
+- 2026-12-21 (lead, no owner mode): read the whole repo; wrote STATUS, ROADMAP, TEAM, OWNER-MODE;
+  added seven subagents in `.claude/agents/`; rebuilt the venv broken by the folder move;
+  `check.ps1` green (823 passed, 3 skipped). Protected zone untouched.
 
 - 2026-12-17 (Claude Code, owner mode): **P0-21 done.** `tax()` now prices any sale from
   2005-01-03: STCG 10% to 2008-03-31 then 15%, LTCG exempt to 2018-03-31 then 10% over Rs 1 lakh,

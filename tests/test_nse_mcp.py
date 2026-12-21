@@ -485,6 +485,59 @@ def test_sampling_on_a_normal_night_does_not_pass(tmp_path: Path) -> None:
     assert (report["status"], report["lag_problem"]) == ("incomplete", True)
 
 
+def test_a_run_after_the_session_day_is_not_a_normal_night(tmp_path: Path) -> None:
+    """P0-24: NSE's bulk quotes move on at the next session, so a run on a later day (the next
+    morning, a weekend) sees a sample and must pass (ok or sampled), not fail as a lag problem."""
+    seed(tmp_path, "102.40")
+    steps = default_steps(
+        tmp_path,
+        nse=lambda: client(
+            Transport(
+                {
+                    "get_bulk_quote": envelope({"quotes": []}),
+                    "get_stock_history": recorded("stock_history"),
+                }
+            ),
+            tmp_path / "cache",
+        ),
+        previous_session=lambda day: SESSION,
+        latest=lambda: TODAY,  # TODAY is still the latest completed session...
+        etfs=[],
+        now=lambda: datetime(2030, 1, 7, 9, 30, tzinfo=IST),  # ...but it is the next morning
+    )
+    run = next(s for s in steps if s.name == "nse_check").run
+    assert run is not None
+    run(TODAY)
+    report = json.loads((tmp_path / "checks" / "nse_mcp" / "2030-01-03.json").read_text())
+    assert report["status"] in {"ok", "sampled"}  # a pass, as the evening run would be
+    assert report["lag_problem"] is False
+
+
+def test_a_wrong_close_on_a_later_day_run_is_still_suspect(tmp_path: Path) -> None:
+    """P0-24 must not hide a bad close: the relaxed lag rule only applies to a passing check."""
+    seed(tmp_path, "103.00")  # NSE's recorded close is 102.40
+    steps = default_steps(
+        tmp_path,
+        nse=lambda: client(
+            Transport(
+                {
+                    "get_bulk_quote": envelope({"quotes": []}),
+                    "get_stock_history": recorded("stock_history"),
+                }
+            ),
+            tmp_path / "cache",
+        ),
+        previous_session=lambda day: SESSION,
+        latest=lambda: TODAY,
+        etfs=[],
+        now=lambda: datetime(2030, 1, 7, 9, 30, tzinfo=IST),
+    )
+    run = next(s for s in steps if s.name == "nse_check").run
+    assert run is not None
+    with pytest.raises(RuntimeError, match="differ from NSE"):
+        run(TODAY)
+
+
 def test_earlier_mismatches_are_all_rechecked_beyond_the_cap() -> None:
     frame = pl.DataFrame(
         {"symbol": [f"S{n:02}" for n in range(40)], "close": [102.4] * 40, "volume": [1500] * 40}

@@ -28,6 +28,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-21](P0-21-capital-gains-tax-history-before-2008-and-2018.md) | Capital-gains tax history before 2008 and 2018 | P0-16 | yes | done |
 | [P0-22](P0-22-daily-run-fetches-the-official-bhavcopy.md) | The daily run fetches the official bhavcopy itself | P0-04, P0-14 | – | review |
 | [P0-23](P0-23-tax-2024-rates-exemption-and-cess-checks.md) | Tax: check the 2024 rates and the exemption, add the 4% cess | P0-21 | yes | todo (sources done; code needs owner mode) |
+| [P0-24](P0-24-nightly-incomplete-check-is-not-a-failure.md) | A late run is not a lag problem | P0-14, P0-22 | – | review |
 | [P0-08](P0-08-reproduce-the-nifty-200-momentum-30-index.md) | Reproduce the Nifty 200 Momentum 30 index | P0-03, P0-05, P0-06, P0-15 | – | todo |
 | [P1-01](P1-01-feature-store-with-as-of-and-leakage-tests.md) | Feature store with as_of and leakage tests | P0-05, P0-06 | – | todo |
 | [P1-02](P1-02-strategy-interface-and-index-trend-filter.md) | Strategy interface and index trend filter | P1-01 | – | todo |
