@@ -7,10 +7,14 @@ feature_name, value, version, as_of (UTC timestamp, see `qp.features.compute`).
 `date` means 00:00 IST of that day, i.e. the decision taken before that day's open, so the close
 of the previous session is visible and that day's own close is not. Rows are returned only when
 `as_of <= asof`. When unsure, pass the date: it lags by a day.
+
+The full store is tens of millions of rows: pass `symbols` and `feature_names` when only some are
+needed. They are applied to the scan before anything is loaded (`None` means no filter).
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 
@@ -78,19 +82,41 @@ class FeatureView:
             )
         return cls(pl.scan_parquet(files))
 
-    def _known(self, asof: date | datetime) -> pl.LazyFrame:
-        return self._frame.filter(
+    def _known(
+        self,
+        asof: date | datetime,
+        symbols: Collection[str] | None,
+        feature_names: Collection[str] | None,
+    ) -> pl.LazyFrame:
+        rows = self._frame.filter(
             pl.col("as_of") <= pl.lit(_bound(asof), dtype=pl.Datetime("us", "UTC"))
         )
+        if symbols is not None:
+            rows = rows.filter(pl.col("symbol").is_in(list(symbols)))
+        if feature_names is not None:
+            rows = rows.filter(pl.col("feature_name").is_in(list(feature_names)))
+        return rows
 
-    def at(self, asof: date | datetime) -> pl.DataFrame:
+    def at(
+        self,
+        asof: date | datetime,
+        *,
+        symbols: Collection[str] | None = None,
+        feature_names: Collection[str] | None = None,
+    ) -> pl.DataFrame:
         """Every row with `as_of <= asof` (see the module docstring for what a date means)."""
-        return self._known(asof).collect()
+        return self._known(asof, symbols, feature_names).collect()
 
-    def latest(self, asof: date | datetime) -> pl.DataFrame:
+    def latest(
+        self,
+        asof: date | datetime,
+        *,
+        symbols: Collection[str] | None = None,
+        feature_names: Collection[str] | None = None,
+    ) -> pl.DataFrame:
         """The newest known row per symbol and feature."""
         return (
-            self._known(asof)
+            self._known(asof, symbols, feature_names)
             .sort("date")
             .group_by("symbol", "feature_name", maintain_order=True)
             .last()
