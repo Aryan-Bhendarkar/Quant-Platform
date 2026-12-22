@@ -95,8 +95,9 @@ REQUIRED_COLUMNS: Final = frozenset({"symbol", "status", "series", "gsm"})
 
 
 def check_reg_ind(path: Path) -> None:
-    """Raise unless `path` is a whole REG_IND file. A body that is not this CSV at all is a
-    refusal (ADR 0017: treat a change of shape as one); a damaged one is only rejected."""
+    """Raise unless `path` is a whole REG_IND file that the parser reads. A body that is not this
+    CSV at all is a refusal (ADR 0017: treat a change of shape as one); a damaged one, or one
+    the parser would not read, is only rejected."""
     text = path.read_bytes().decode("utf-8-sig", errors="replace")
     try:
         rows = [row for row in csv.reader(io.StringIO(text)) if row]
@@ -111,6 +112,7 @@ def check_reg_ind(path: Path) -> None:
         raise risk_flags.RiskFlagError("a row has the wrong number of fields (cut off?)")
     if len(rows) - 1 < MIN_SECURITIES:
         raise risk_flags.RiskFlagError(f"only {len(rows) - 1} securities (cut off?)")
+    risk_flags.read_cells(path)  # never store what `build` could not read
 
 
 def _record_miss(data_dir: Path, name: str, day: date) -> None:
@@ -154,11 +156,9 @@ def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
         shutil.copyfile(cached, partial)
         os.replace(partial, target)
     except nse_web.NseBlockedError as error:
-        try:
-            nse_web.record_block(data_dir, str(error), moment.isoformat(), error=error)
-        except OSError as write_error:  # failing to write the record must not hide the refusal
-            log.error("%s: could not record the refusal: %s", name, write_error)
         log.warning("%s: NSE refused us, nothing more is sent: %s", name, error)
+        if warning := nse_web.remember_refusal(data_dir, error, moment):
+            raise nse_web.NseRecordError(f"{warning} Refusal: {error}") from error
         return "blocked"
     except risk_flags.RiskFlagError as error:
         log.warning("%s rejected, not stored: %s", name, error)

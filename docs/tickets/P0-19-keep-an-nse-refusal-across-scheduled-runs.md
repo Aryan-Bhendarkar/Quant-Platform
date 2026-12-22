@@ -8,8 +8,8 @@
 
 ## Goal
 
-After NSE answers 401, 403, 429 or 451, no scheduled run sends NSE another request until the
-owner clears it. Moved from P0-16, where it was left unticked.
+After an NSE website answers 401, 403, 429 or 451, no scheduled run sends the NSE websites another
+request until the owner clears it. The MCP server (`mcp.nseindia.in`) is not covered (P0-25). Moved from P0-16, where it was left unticked.
 
 ## Why this exists
 
@@ -36,4 +36,7 @@ ADR 0017 clause 6 forbids.
   need the owner's approval.
 - The shared transport also refuses to send while the record exists (uses `QP_DATA_DIR`).
 - Known gap, not in scope: the nightly `nse_check` step uses `mcp.nseindia.in`, which ADR 0017
-  treats separately; it does not read the refusal record.
+  treats separately; it does not read the refusal record and retries refusals (ticket P0-25).
+- Review fixes: the transport records refusals itself; a process-wide latch; a flag-file fallback
+  and a loud `NOT recorded` failure; a re-check after the pacing wait; `nse-clear` works on an
+  unreadable record.

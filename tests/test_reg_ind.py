@@ -18,7 +18,18 @@ from qp.data.calendar import IST
 
 PREV, DAY = date(2026, 12, 7), date(2026, 12, 8)  # a Monday and a Tuesday
 NOW = datetime(2026, 12, 8, 19, 30, tzinfo=IST)
-HEADER = "ScripCode,Symbol,Nse Exclusive,Status,Series,GSM,Filler4"
+# The header of the real file (REG_IND211226.csv): the parser requires every flag column.
+HEADER = (
+    "ScripCode,Symbol,Nse Exclusive,Status,Series,GSM,"
+    "Long_Term_Additional_Surveillance_Measure (Long Term ASM),Unsolicited_SMS,"
+    "Insolvency_Resolution_Process(IRP),"
+    "Short_Term_Additional_Surveillance_Measure (Short Term ASM),Default,ICA,Filler4,Filler5,"
+    "Pledge,Add-on_PB,Total Pledge,Social Media Platforms,ESM,Loss making,"
+    "The Overall encumbered share in the scrip is more than 50 Percent.,Under BZ/SZ Series,"
+    "Company has failed to pay Annual listing fee,Filler12,"
+    "Derivative contracts in the scrip to be moved out of F and O,"
+    "Filler13,Filler14,Filler15,Filler16"
+)
 
 
 def next_session(day: date) -> date:
@@ -35,9 +46,18 @@ def previous_session(day: date) -> date:
     return day
 
 
+def _line(symbol: str, gsm: str = "100") -> str:
+    plain = {"ScripCode": "NA", "Symbol": symbol, "Nse Exclusive": "N", "Status": "A"}
+    plain |= {"Series": "EQ", "GSM": gsm}
+    return ",".join(
+        plain.get(column, "" if column.startswith("Filler") else "100")
+        for column in HEADER.split(",")
+    )
+
+
 def csv_body(rows: int = 1200) -> bytes:
-    lines = [HEADER, "NA,AAA,N,A,EQ,1,"]
-    lines += [f"NA,S{i:04d},N,A,EQ,100," for i in range(rows)]
+    lines = [HEADER, _line("AAA", gsm="1")]
+    lines += [_line(f"S{i:04d}") for i in range(rows)]
     return "\n".join(lines).encode()  # the real file has no final newline
 
 
@@ -203,6 +223,47 @@ def test_a_damaged_file_is_rejected_not_stored_and_asked_again(tmp_path: Path, b
     assert web.block_reason(tmp_path) is None
     run(tmp_path, Archive())
     assert len(held(tmp_path)) == 2
+
+
+def _swap(old: str, new: str) -> bytes:
+    body = csv_body()
+    assert old.encode() in body
+    return body.replace(old.encode(), new.encode(), 1)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _swap(",Pledge,", ",Pledge (new),"),  # a required column renamed
+        _swap(",Filler5,", ",ESM,"),  # a duplicate column
+        _swap(_line("S0007"), _line("")),  # a row with no symbol
+        _swap(_line("S0007"), _line("S0007").replace(",,", ",1,", 1)),  # a filler holds a value
+        _swap(_line("S0007"), _line("S0007") + ",1"),  # a row with too many fields
+    ],
+    ids=["renamed", "duplicate", "no_symbol", "filler", "extra_field"],
+)
+def test_a_file_the_parser_would_reject_is_never_stored(tmp_path: Path, body: bytes) -> None:
+    bad = tmp_path / "REG_IND081226.csv"
+    bad.write_bytes(body)
+    with pytest.raises(rf.RiskFlagError):
+        rf.parse_reg_ind(bad, next_session=next_session)
+    run(tmp_path, Archive(body=body))
+    assert held(tmp_path) == []
+    assert not list(web.raw_dir(tmp_path).glob("REG_IND*"))
+    assert web.block_reason(tmp_path) is None
+    run(tmp_path, Archive())
+    assert len(held(tmp_path)) == 2
+
+
+def test_a_refusal_that_cannot_be_recorded_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def cannot(*_: object, **__: object) -> None:
+        raise web.NseRecordError("not recorded")
+
+    monkeypatch.setattr(web, "record_block", cannot)
+    with pytest.raises(web.NseRecordError):
+        run(tmp_path, Archive(status={"REG_IND071226.csv": 403}))
 
 
 def test_a_network_fault_does_not_fail_the_run(tmp_path: Path) -> None:

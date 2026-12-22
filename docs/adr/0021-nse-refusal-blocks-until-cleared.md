@@ -1,4 +1,4 @@
-# ADR 0021: An NSE refusal blocks every caller until the owner clears it
+# ADR 0021: An NSE website refusal blocks every website caller until the owner clears it
 
 - Status: proposed (the owner reviews it with the P0-19 branch)
 - Date: 2026-12-22
@@ -14,16 +14,23 @@ search did not.
 
 ## Decision
 
-1. Every caller that sends NSE requests asks `qp.data.nse_web.block_reason()` first (the daily steps,
-   `qp data fetch`, `qp data circulars search`) and records a refusal with `record_block()`. The
-   shared transport (`nse_transport()`) also checks the record on every NSE request, using
-   `QP_DATA_DIR`, so a future caller that forgets still sends nothing.
+Scope: NSE and NSE Indices **website** requests made through `qp.data.nse_web`. The MCP server
+(`mcp.nseindia.in`) is **not** covered (see the known gap below).
+
+1. Every caller that sends NSE website requests asks `qp.data.nse_web.block_reason()` first (the daily steps,
+   `qp data fetch`, `qp data circulars search`) and records a refusal with `remember_refusal()`.
+   The shared transport (`nse_transport()`) also checks the record on every NSE request, using
+   `QP_DATA_DIR`, and records a refusal itself when it raises one, so a future caller that forgets
+   still sends nothing. It checks again after the pacing wait, just before sending.
 2. The record is `QP_DATA_DIR/state/nse_refusal.json`: host, HTTP status, time, run id, reason. It is
    written to a uniquely named temp file and renamed (retrying briefly if Windows holds the file).
-   `nse_blocked.txt` is still written beside it. If writing the record fails, the step still
-   reports the refusal as blocked.
+   `nse_blocked.txt` is still written beside it. A process-wide latch is set before any write, so
+   the same run sends nothing more whatever happens on disk. If the record cannot be written, the
+   flag is written instead. If neither can be written, the run says so loudly (`NOT recorded`;
+   the daily bhavcopy step fails). **In that one case the next run does not know about the
+   refusal**: the owner must stop the scheduled task and fix the data folder.
 3. **The block does not expire.** No time passing, no later run and no retry clears it. Only the
-   owner does, with `qp data nse-clear`, after checking why NSE refused. A newer refusal replaces
+   owner does, with `qp data nse-clear`, after checking why NSE refused. It also works when the record is unreadable. A newer refusal replaces
    the record but changes nothing about who may clear it.
 4. **Fail safe:** a state file that is missing fields or cannot be parsed counts as blocked. A
    legacy `nse_blocked.txt` found alone blocks too.
@@ -37,5 +44,6 @@ search did not.
 - A timed cool-down (for example one polite request a day after a refusal) is a possible later
   change. It would soften ADR 0017 clause 6 and CLAUDE.md, so it needs the owner's approval first.
 - Known gap: the nightly `nse_check` step talks to `mcp.nseindia.in`, which ADR 0017 treats
-  separately; it does not read this record.
+  separately. It does not read this record, retries a 401, 403, 429 or 451, and persists no stop.
+  Follow-up: ticket P0-25.
 - The record lives in a file, not `state.duckdb`, because CLI commands are not its writer.

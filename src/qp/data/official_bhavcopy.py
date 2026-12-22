@@ -56,11 +56,9 @@ def _download(
     try:
         result = fetch_all(transport(), [NAME.format(day=day)], data_dir, data_dir / INBOX)
     except nse_web.NseBlockedError as error:
-        try:
-            nse_web.record_block(data_dir, str(error), now().isoformat(), error=error)
-        except OSError as write_error:  # failing to write the record must not hide the refusal
-            log.error("official bhavcopy %s: could not record the refusal: %s", day, write_error)
         log.warning("official bhavcopy %s: NSE refused us, nothing more is sent: %s", day, error)
+        if warning := nse_web.remember_refusal(data_dir, error, now()):
+            raise nse_web.NseRecordError(f"{warning} Refusal: {error}") from error
         return "blocked"
     except (
         urllib.error.URLError,  # includes HTTP errors other than the 404 handled by fetch_all

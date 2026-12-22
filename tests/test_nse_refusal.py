@@ -384,3 +384,192 @@ def test_a_failure_to_write_the_record_does_not_hide_the_refusal(
     outcome = official._download(tmp_path, date(2026, 12, 19), lambda: transport, lambda: T0)
     assert outcome == "blocked" and transport.calls == 1
     assert not list((tmp_path / "state").glob("*.tmp"))  # temp files are cleaned up
+
+
+# --- a refusal is never sent again, even when recording it fails ---------------------------------
+
+
+def _write_denied(*args: object, **kwargs: object) -> None:
+    raise PermissionError("denied")
+
+
+def _break_state_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(web.os, "replace", _write_denied)
+    monkeypatch.setattr(web, "_sleep", lambda _: None)
+
+
+def _break_all_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _break_state_file(monkeypatch)
+    monkeypatch.setattr(Path, "write_text", _write_denied)
+
+
+@pytest.fixture
+def paced(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[float]:
+    """A private throttle folder and a fake clock: nothing really sleeps."""
+    folder = tmp_path / "throttle"
+    folder.mkdir()
+    clock = [1000.0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    monkeypatch.setattr(web, "_state_dir", lambda: folder)
+    monkeypatch.setattr(web, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(web, "_wall", lambda: clock[0])
+    monkeypatch.setattr(web, "_sleep", sleep)
+    web.reset_run_budget()
+    return clock
+
+
+@pytest.mark.parametrize("method", ["get_json", "download"])
+def test_the_transport_records_the_refusal_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float], method: str
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    transport = web.ThrottledTransport(_Refusing())
+    args = (FILE_URL,) if method == "get_json" else (FILE_URL, tmp_path / "x.pdf")
+    with pytest.raises(NseBlockedError):
+        getattr(transport, method)(*args)
+    record = json.loads((tmp_path / STATE).read_text(encoding="utf-8"))
+    assert record["status"] == 403 and record["host"] == "www.example-nse.test"
+
+
+def test_every_transport_stops_after_a_refusal_even_with_no_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float]
+) -> None:
+    monkeypatch.delenv("QP_DATA_DIR", raising=False)
+    with pytest.raises(NseBlockedError):
+        web.ThrottledTransport(_Refusing()).get_json(FILE_URL)
+    other = _Refusing()
+    with pytest.raises(NseBlockedError, match="Blocked"):
+        web.ThrottledTransport(other).get_json(FILE_URL)
+    assert other.calls == 0
+    assert web.block_reason(tmp_path) is not None  # daily steps and commands see it too
+
+
+def test_the_latch_is_set_before_the_write_is_attempted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _break_all_writes(monkeypatch)
+    with pytest.raises(web.NseRecordError):
+        _refuse(tmp_path)
+    assert web.block_reason(tmp_path) is not None
+
+
+def test_a_failed_state_write_falls_back_to_the_flag_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _break_state_file(monkeypatch)
+    _refuse(tmp_path)
+    assert not (tmp_path / STATE).exists()
+    assert (tmp_path / web.BLOCK_FLAG).exists()
+    web.forget_refusal_in_memory()  # the next run is a new process
+    assert web.block_reason(tmp_path) is not None
+
+
+def test_the_daily_step_fails_loudly_when_nothing_can_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _break_all_writes(monkeypatch)
+    transport = _Refusing()
+    with pytest.raises(web.NseRecordError, match="NOT recorded"):
+        official._download(tmp_path, date(2026, 12, 19), lambda: transport, lambda: T0)
+    assert official._download(tmp_path, date(2026, 12, 19), lambda: transport, lambda: T0) == (
+        "blocked"
+    )
+    assert transport.calls == 1
+
+
+def test_data_fetch_keeps_the_refusal_when_nothing_can_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float]
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    listing = tmp_path / "list.txt"
+    listing.write_text(FILE_URL + "\n", encoding="utf-8")
+    monkeypatch.setattr(web, "nse_transport", _Refusing)
+    _break_all_writes(monkeypatch)
+    result = CliRunner().invoke(app, ["data", "fetch", str(listing)])
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert "STOPPED: 403" in result.output and "NOT recorded" in result.output
+
+
+def test_the_news_step_reports_the_refusal_when_nothing_can_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = web.record_block
+
+    def unwritable(*args: object, **kwargs: object) -> None:
+        with monkeypatch.context() as broken:
+            _break_all_writes(broken)
+            real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(web, "record_block", unwritable)
+    troubles = _run_news(tmp_path, _RefusingNews())
+    assert "collect failed (NseBlockedError" in troubles and "NOT recorded" in troubles
+
+
+def test_a_locked_part_file_does_not_replace_the_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "unlink", _write_denied)
+    with pytest.raises(NseBlockedError):
+        web.fetch(_Refusing(), FILE_URL, tmp_path)
+
+
+@pytest.mark.parametrize("method", ["get_json", "download"])
+def test_a_block_that_appears_during_the_pacing_wait_stops_the_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float], method: str
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+
+    class Fine:
+        calls = 0
+
+        def get_json(self, url: str) -> object:
+            self.calls += 1
+            return {}
+
+        def download(self, url: str, destination: Path) -> tuple[str, int]:
+            self.calls += 1
+            destination.write_bytes(b"%PDF" + b"x" * 4000)
+            return "digest", 4004
+
+    inner = Fine()
+    transport = web.ThrottledTransport(inner)
+    transport.get_json(FILE_URL)
+
+    def refused_elsewhere(seconds: float) -> None:  # another command is refused while we wait
+        (tmp_path / web.BLOCK_FLAG).write_text("refused\n", encoding="utf-8")
+        paced[0] += seconds
+
+    monkeypatch.setattr(web, "_sleep", refused_elsewhere)
+    args = (FILE_URL,) if method == "get_json" else (FILE_URL, tmp_path / "x.pdf")
+    with pytest.raises(NseBlockedError, match="Blocked"):
+        getattr(transport, method)(*args)
+    assert inner.calls == 1
+    assert web.requests_made() == 1
+
+
+def test_a_deeply_nested_state_file_blocks_and_can_be_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "state").mkdir()
+    (tmp_path / STATE).write_text("[" * 200_000, encoding="utf-8")
+    reason = web.block_reason(tmp_path)
+    assert reason is not None and "unreadable" in reason
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    result = CliRunner().invoke(app, ["data", "nse-clear"])
+    assert result.exit_code == 0 and "cleared" in result.output
+    assert web.block_reason(tmp_path) is None
+
+
+@pytest.mark.parametrize("name", [STATE, web.BLOCK_FLAG])
+def test_nse_clear_works_when_a_record_is_a_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    (tmp_path / name).mkdir(parents=True)
+    assert web.block_reason(tmp_path) is not None
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    result = CliRunner().invoke(app, ["data", "nse-clear"])
+    assert result.exit_code == 0 and "cleared" in result.output
+    assert web.block_reason(tmp_path) is None
