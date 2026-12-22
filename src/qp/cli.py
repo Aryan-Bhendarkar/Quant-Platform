@@ -679,8 +679,9 @@ def flags_data(
     from qp.data import risk_flags  # noqa: PLC0415
 
     data_dir = _data_dir()
+    calendar = NseCalendar.load()
     try:
-        built = risk_flags.build(data_dir, next_session=NseCalendar.load().next_session)
+        built = risk_flags.build(data_dir, next_session=calendar.next_session)
     except (risk_flags.FlagsUnavailable, risk_flags.RiskFlagError, CalendarError) as error:
         typer.echo(f"failed: {error}", err=True)
         raise typer.Exit(1) from error
@@ -692,8 +693,13 @@ def flags_data(
     if asof:
         day = date.fromisoformat(asof)
         try:
-            in_force = risk_flags.flags_at(built, day)
-        except risk_flags.FlagsUnavailable as error:
+            in_force = risk_flags.flags_at(
+                built,
+                day,
+                next_session=calendar.next_session,
+                previous_session=calendar.previous_session,
+            )
+        except (risk_flags.FlagsUnavailable, CalendarError) as error:
             typer.echo(f"unknown on {day}: {error}", err=True)
             raise typer.Exit(1) from error
         typer.echo(f"{in_force.height} flag rows in force on {day}")

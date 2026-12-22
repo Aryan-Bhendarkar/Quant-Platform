@@ -3,21 +3,25 @@
 One REG_IND file is one full snapshot of every security's surveillance state, published on day
 D. A flag read from it is *known* on D (`as_of`) and usable from the next session (`valid_from`),
 the same close-to-next-open rule as prices (ADR 0006). Each file replaces the one before, so a
-flag absent from a later snapshot is cleared; that is why the snapshot dates are kept as well as
-the flagged rows.
+flag absent from a later snapshot is cleared; that is why the snapshot dates and the full symbol
+list of each snapshot are kept as well as the flagged rows: a symbol that is not in the snapshot
+at all (new, renamed, delisted) is *unknown*, never clear (`UnknownSymbols`).
 
 Values are the file's own: `100` means "not applicable" and is dropped; anything else (a GSM
-stage, an ASM stage, `0`/`1` marks) is kept verbatim as text. Nothing here is guessed: a day with
-no file is "unknown", never "clear" (`FlagsUnavailable`).
+stage, an ASM stage, `0`/`1` marks) is kept verbatim as text. `Status` other than `A` (the file
+holds `S`) is a flag named `status`. Nothing here is guessed: a day with no file is "unknown",
+never "clear" (`FlagsUnavailable`). Staleness: for a query day, the newest snapshot must have been
+published on or after the NSE session before the last session on or before that day, i.e. at most
+the one file for the previous session; a weekend or holiday gap is fine, a missed session is not.
 
 Not sourced here, and not held as of 2026-12-22: price bands, pledge percentages, the results
 (board meeting) calendar. See docs/tickets/P1-11.
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Final
 
@@ -29,7 +33,6 @@ ROWS_FILE: Final = Path("reference") / "risk_flags.parquet"
 SNAPSHOTS_FILE: Final = Path("reference") / "risk_flag_snapshots.parquet"
 NAME: Final = re.compile(r"^REG_IND(\d{6})\.csv$", re.I)
 NORMAL_SERIES: Final = "EQ"
-MAX_AGE_DAYS: Final = 7  # a snapshot older than this (calendar days) is not trusted as "today"
 
 ROW_SCHEMA: Final = {
     "symbol": pl.Utf8,
@@ -39,7 +42,12 @@ ROW_SCHEMA: Final = {
     "as_of": pl.Date,
     "source": pl.Utf8,
 }
-SNAPSHOT_SCHEMA: Final = {"as_of": pl.Date, "valid_from": pl.Date, "source": pl.Utf8}
+SNAPSHOT_SCHEMA: Final = {
+    "as_of": pl.Date,
+    "valid_from": pl.Date,
+    "source": pl.Utf8,
+    "symbols": pl.List(pl.Utf8),  # every symbol in the file, flagged or not
+}
 
 # REG_IND column (lower case) -> flag name. Columns not listed and not "filler*" get a slug.
 FLAG_NAMES: Final = {
@@ -62,6 +70,7 @@ FLAG_NAMES: Final = {
     "derivative contracts in the scrip to be moved out of f and o": "out_of_fo",
 }
 IDENTITY: Final = {"scripcode", "symbol", "nse exclusive", "status", "series"}
+ACTIVE_STATUS: Final = "A"
 
 
 class RiskFlagError(Exception):
@@ -72,12 +81,21 @@ class FlagsUnavailable(Exception):  # noqa: N818 - "unknown", not a fault of the
     """No usable snapshot for the date asked: the flags are unknown, not clear."""
 
 
+class UnknownSymbols(FlagsUnavailable):
+    """Symbols asked about that are not in the snapshot in force: unknown, not clear."""
+
+    def __init__(self, symbols: set[str], asof: date) -> None:
+        super().__init__(f"not in the REG_IND snapshot in force on {asof}: {sorted(symbols)}")
+        self.symbols = symbols
+
+
 @dataclass(frozen=True)
 class Snapshot:
     as_of: date
     valid_from: date
     source: str
     rows: pl.DataFrame
+    symbols: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -116,6 +134,14 @@ def parse_reg_ind(path: Path, *, next_session: Callable[[date], date]) -> Snapsh
                 pl.col(column).str.strip_chars().alias("value"),
             ).filter(pl.col("value").is_not_null() & (pl.col("value") != NOT_APPLICABLE))
         )
+    if "status" in by_lower:
+        parts.append(
+            frame.select(
+                pl.col(symbol).str.strip_chars().alias("symbol"),
+                pl.lit("status").alias("flag"),
+                pl.col(by_lower["status"]).str.strip_chars().fill_null("unknown").alias("value"),
+            ).filter(pl.col("value") != ACTIVE_STATUS)
+        )
     parts.append(
         frame.select(
             pl.col(symbol).str.strip_chars().alias("symbol"),
@@ -134,7 +160,8 @@ def parse_reg_ind(path: Path, *, next_session: Callable[[date], date]) -> Snapsh
         .cast(ROW_SCHEMA)  # type: ignore[arg-type]
         .sort(["symbol", "flag"])
     )
-    return Snapshot(as_of=day, valid_from=valid_from, source=path.name, rows=rows)
+    symbols = frozenset(frame[symbol].str.strip_chars().drop_nulls().to_list())
+    return Snapshot(as_of=day, valid_from=valid_from, source=path.name, rows=rows, symbols=symbols)
 
 
 def build(data_dir: Path, *, next_session: Callable[[date], date]) -> RiskFlags:
@@ -155,8 +182,9 @@ def build(data_dir: Path, *, next_session: Callable[[date], date]) -> RiskFlags:
                 "as_of": [s.as_of for s in snaps],
                 "valid_from": [s.valid_from for s in snaps],
                 "source": [s.source for s in snaps],
+                "symbols": [sorted(s.symbols) for s in snaps],
             },
-            schema=SNAPSHOT_SCHEMA,
+            schema=SNAPSHOT_SCHEMA,  # type: ignore[arg-type]
         ),
     )
 
@@ -177,26 +205,68 @@ def load(data_dir: Path) -> RiskFlags:
         raise FlagsUnavailable("risk flags not built: run `qp data flags`") from error
 
 
-def flags_at(flags: RiskFlags, asof: date, *, max_age_days: int = MAX_AGE_DAYS) -> pl.DataFrame:
-    """Flags in force on `asof`: the latest snapshot usable by then (valid_from <= asof).
-
-    A snapshot published on D is invisible on D and earlier. Raises `FlagsUnavailable` if there is
-    none, or the newest is more than `max_age_days` calendar days old: unknown is not clear.
-    """
+def _newest(
+    flags: RiskFlags,
+    asof: date,
+    *,
+    next_session: Callable[[date], date],
+    previous_session: Callable[[date], date],
+) -> pl.DataFrame:
+    """The newest snapshot row usable on `asof`, if it is fresh enough; else `FlagsUnavailable`."""
     usable = flags.snapshots.filter(pl.col("valid_from") <= asof)
     if usable.is_empty():
         raise FlagsUnavailable(f"no REG_IND snapshot usable on {asof}")
-    newest = usable["as_of"].max()
-    if not isinstance(newest, date):
-        raise FlagsUnavailable(f"no REG_IND snapshot usable on {asof}")
-    if asof - newest > timedelta(days=max_age_days):
-        raise FlagsUnavailable(f"newest REG_IND snapshot ({newest}) is too old for {asof}")
-    return flags.rows.filter(pl.col("as_of") == newest)
+    newest = usable.sort("as_of").tail(1)
+    published = newest["as_of"][0]
+    last_session = previous_session(next_session(asof))  # last session on or before asof
+    needed = previous_session(last_session)  # the file published on the session before it
+    if published < needed:
+        raise FlagsUnavailable(
+            f"newest REG_IND snapshot ({published}) is older than the previous session "
+            f"({needed}) for {asof}"
+        )
+    return newest
+
+
+def flags_at(
+    flags: RiskFlags,
+    asof: date,
+    *,
+    next_session: Callable[[date], date],
+    previous_session: Callable[[date], date],
+) -> pl.DataFrame:
+    """Flagged rows in force on `asof`: the latest snapshot usable by then (valid_from <= asof).
+
+    A snapshot published on D is invisible on D and earlier. Raises `FlagsUnavailable` if there is
+    none, or if it was published before the session preceding the last session on or before
+    `asof` (staleness is measured from `as_of`, using the NSE calendar's two callables).
+    Only flagged rows are returned: a symbol missing here is clear *only if* it is in the
+    snapshot's symbol list; use `flagged_symbols`, which checks that.
+    """
+    newest = _newest(flags, asof, next_session=next_session, previous_session=previous_session)
+    return flags.rows.filter(pl.col("as_of") == newest["as_of"][0])
 
 
 def flagged_symbols(
-    flags: RiskFlags, asof: date, names: set[str], *, max_age_days: int = MAX_AGE_DAYS
+    flags: RiskFlags,
+    asof: date,
+    names: set[str],
+    *,
+    universe: Iterable[str],
+    next_session: Callable[[date], date],
+    previous_session: Callable[[date], date],
 ) -> set[str]:
-    """Symbols carrying any of the named flags on `asof`."""
-    frame = flags_at(flags, asof, max_age_days=max_age_days)
-    return set(frame.filter(pl.col("flag").is_in(sorted(names)))["symbol"].to_list())
+    """Those of `universe` carrying any of the named flags on `asof`.
+
+    Raises `UnknownSymbols` (a `FlagsUnavailable`) if any symbol of `universe` is not in the
+    snapshot in force: unknown is never treated as clear.
+    """
+    newest = _newest(flags, asof, next_session=next_session, previous_session=previous_session)
+    known = set(newest["symbols"][0].to_list())
+    wanted = set(universe)
+    if wanted - known:
+        raise UnknownSymbols(wanted - known, asof)
+    frame = flags.rows.filter(
+        (pl.col("as_of") == newest["as_of"][0]) & pl.col("flag").is_in(sorted(names))
+    )
+    return set(frame["symbol"].to_list()) & wanted
