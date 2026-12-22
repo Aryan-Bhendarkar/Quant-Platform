@@ -11,6 +11,9 @@ portfolio:
   cov_window_days: 252
   min_observations: 60     # fewer returns: no new buy
   min_resize_weight: 0.005 # no-trade band for resizes without an expected-gain estimate
+  trim_tolerance: 0.001    # weight: smaller partial sells skipped; drifted caps trimmed this far under
+  vol_tolerance: 0.0025    # a held book over the vol target is trimmed this far under it
+  max_price_stale_days: 10 # calendar days; older prices mean no trades
 ```
 
 Also for the owner to decide:
@@ -22,3 +25,8 @@ Also for the owner to decide:
    takes four rebalance days or more.
 3. The builder reads `risk_limits.yaml` directly, without the 24-hour delay that
    `qp.risk.config.load()` is to enforce. Switch to it when P1-08 lands.
+
+The tolerances are code constants (`TRIM_TOLERANCE`, `VOL_TOLERANCE`, `MAX_STALE_DAYS`). They never
+let a book exceed a limit: a skipped sell must leave every limit satisfied, and a drift trim goes
+below the limit, not up to a looser one. A pro-rata sector or volatility trim can still make small
+sells in each name; what the margin stops is their repeating every session.

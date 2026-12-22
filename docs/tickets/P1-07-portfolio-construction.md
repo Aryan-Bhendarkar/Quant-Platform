@@ -34,3 +34,20 @@ Turn sleeve signals into target weights the risk engine will accept.
 - Real-data check: not run. It needs the momentum signals (P1-06) and point-in-time sectors,
   which no dataset holds. Without sectors the stock book is held to 30% of the portfolio.
 - Not built: combining this sleeve with the index trend ETF sleeve.
+
+## Review follow-up (2026-12-22)
+
+Added defensive mode (signals exactly `kill_switch.safe_etf`), input checks (bad or stale prices,
+non-finite estimates) and dust-trim tolerances.
+
+Owner to confirm:
+
+1. Defensive mode overrides the 30-day tax hold (and the no-trade band).
+2. Defensive mode stays within the 25% turnover limit: stocks are sold first, so a full book takes
+   four sessions to leave and four more to reach the safe ETF, in cash meanwhile.
+3. `safe_etf` is exempt from the stock and sector caps, unknown-sector pool, minimum count,
+   averaging-down, tax hold and volatility history. P1-08 must apply the same exemptions.
+
+Known limitation (rule left as is, owner's decision): no averaging down. A book built over several
+sessions can stall: a name that falls below its average cost before reaching its target weight is
+not bought further, so the target may never be reached and the rest stays in cash.

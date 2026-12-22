@@ -24,6 +24,7 @@ from qp.decision.portfolio import (
 )
 from qp.features.compute import known_after
 from qp.strategies.base import SIGNAL_SCHEMA
+from qp.strategies.index_trend_filter import IndexTrendFilter
 from qp.validation import costs
 
 START = date(2023, 1, 2)
@@ -94,6 +95,29 @@ def _sector_totals(weights: Mapping[str, float], sectors: Mapping[str, str | Non
 
 
 FREE = PortfolioConfig(max_turnover=10.0)
+SAFE = "LIQUIDBEES"
+
+
+def _with_safe(prices: pl.DataFrame, days: int = DAYS) -> pl.DataFrame:
+    """`prices` plus a safe ETF whose price never moves."""
+    flat = pl.DataFrame(
+        {
+            "symbol": [SAFE] * days,
+            "date": [START + timedelta(days=i) for i in range(days)],
+            "adj_close": [1000.0] * days,
+        }
+    )
+    return pl.concat([prices, flat])
+
+
+def _after(out: Portfolio) -> dict[str, Holding]:
+    """The book once `out`'s trades have filled."""
+    return {s: _held(w) for s, w in out.weights.items()}
+
+
+def _defensive(holdings: Mapping[str, Holding] | None, **kwargs: Any) -> Portfolio:
+    kwargs.setdefault("prices", _with_safe(_prices(NAMES)))
+    return _build(_signals([SAFE]), holdings=holdings, **kwargs)
 
 
 def _held(weight: float, days_ago: int = 100, ret: float = 0.1) -> Holding:
@@ -130,22 +154,29 @@ def test_weights_never_break_a_cap(data: st.DataObject) -> None:
         )
         for s, w in held.items()
     }
+    safe = data.draw(st.floats(0, 1))
+    if safe > 0:
+        holdings = {
+            s: _held(h.weight * (1 - safe), ret=h.unrealised_return) for s, h in holdings.items()
+        }
+        holdings[SAFE] = _held(safe)
     budget = data.draw(st.sampled_from([0.3, 0.6, 1.0]))
     vol = data.draw(st.sampled_from([0.002, 0.02, 0.06]))
     exits = data.draw(st.frozensets(st.sampled_from(NAMES), max_size=3))
 
     out = _build(
         signals,
-        _prices(NAMES, vol),
+        _with_safe(_prices(NAMES, vol)),
         sectors,
         holdings,
         budget=budget,
         hard_exits=exits,
     )
 
-    assert all(0 < w <= 0.10 + EPS for w in out.weights.values())
+    stocks = {s: w for s, w in out.weights.items() if s != SAFE}
+    assert all(0 < w <= 0.10 + EPS for w in stocks.values())
     assert sum(out.weights.values()) <= budget + EPS
-    assert _sector_totals(out.weights, sectors) <= 0.30 + EPS
+    assert _sector_totals(stocks, sectors) <= 0.30 + EPS
     assert out.ex_ante_vol <= 0.15 + EPS
     assert not set(out.weights) & exits
 
@@ -249,8 +280,9 @@ def test_tiny_resize_without_a_gain_estimate_is_skipped() -> None:
 
 
 def test_cost_fraction_includes_slippage_and_punishes_small_trades() -> None:
-    small = round_trip_cost_fraction(Decimal("2000"), Decimal("100"), date(2024, 6, 3))
-    large = round_trip_cost_fraction(Decimal("100000"), Decimal("100"), date(2024, 6, 3))
+    day = date(2024, 6, 3)
+    small = round_trip_cost_fraction("INFY", Decimal("2000"), Decimal("100"), day)
+    large = round_trip_cost_fraction("INFY", Decimal("100000"), Decimal("100"), day)
     assert small > large > 2 * 0.0015
 
 
@@ -360,3 +392,182 @@ def test_todays_close_is_unseen_before_it_is_known() -> None:
     a = _build(prices=full, asof=early, trade_date=LAST, config=FREE)
     b = _build(prices=moved, asof=early, trade_date=LAST, config=FREE)
     assert a == b
+
+
+# -- defensive mode -----------------------------------------------------------
+
+
+def test_safe_etf_is_the_strategies_defensive_symbol() -> None:
+    assert PortfolioConfig.load().safe_etf == "LIQUIDBEES"
+    assert PortfolioConfig.load().safe_etf == IndexTrendFilter().risk_off
+
+
+def test_defensive_ends_in_the_safe_etf_within_the_turnover_limit() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    stocks = 1.0
+    for _ in range(8):
+        out = _defensive(holdings)
+        assert out.turnover <= 0.25 + EPS
+        assert "defensive" in out.warnings
+        now = sum(w for s, w in out.weights.items() if s != SAFE)
+        assert now <= stocks + EPS
+        stocks, holdings = now, _after(out)
+    assert out.weights == pytest.approx({SAFE: 1.0})
+    assert _defensive(holdings).trades == {}
+
+
+def test_defensive_sells_stocks_before_buying_the_safe_etf() -> None:
+    out = _defensive({s: _held(0.04) for s in NAMES})
+    assert SAFE not in out.weights
+    assert sum(out.weights.values()) == pytest.approx(0.75)
+
+
+def test_defensive_overrides_tax_hold_and_no_trade_band() -> None:
+    holdings = {NAMES[0]: _held(0.05, 340, 0.3)}
+    gain = {NAMES[0]: 0.0}
+    out = _defensive(holdings, expected_gain=gain, round_trip_cost=0.01)
+    assert out.weights == pytest.approx({SAFE: 0.20})  # 5% sold, 20% left of the limit
+    assert "tax_hold" not in out.reasons[NAMES[0]]
+
+
+def test_defensive_needs_a_fresh_safe_etf_price() -> None:
+    stale = _with_safe(_prices(NAMES), days=DAYS - 1)
+    out = _defensive({NAMES[0]: _held(0.05)}, prices=stale)
+    assert out.weights == {}
+
+
+def test_defensive_hard_exits_are_not_held_back() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    out = _defensive(holdings, hard_exits=frozenset(NAMES[:10]))
+    assert not set(NAMES[:10]) & set(out.weights)
+    assert out.turnover == pytest.approx(0.40)
+
+
+def test_no_signal_keeps_a_safe_etf_book() -> None:
+    for signals in (_signals([]), _signals(NAMES[:10])):
+        out = _build(signals, _with_safe(_prices(NAMES)), holdings={SAFE: _held(1.0)})
+        assert out.trades == {}
+        assert out.weights == {SAFE: 1.0}
+
+
+def test_leaving_defensive_uses_the_turnover_limit() -> None:
+    prices = _with_safe(_prices(NAMES))
+    holdings = {SAFE: _held(1.0)}
+    for _ in range(8):
+        out = _build(prices=prices, holdings=holdings)
+        assert out.turnover <= 0.25 + EPS
+        holdings = _after(out)
+    assert SAFE not in holdings
+    assert len(holdings) >= 15
+
+
+def test_safe_etf_is_not_averaged_down_protected() -> None:
+    out = _defensive({SAFE: _held(0.5, ret=-0.1)})
+    assert out.weights == pytest.approx({SAFE: 0.75})
+
+
+# -- bad inputs ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf"), None])
+def test_bad_prices_are_rejected(bad: float | None) -> None:
+    prices = _prices(NAMES).with_columns(
+        pl.when((pl.col("symbol") == NAMES[0]) & (pl.col("date") == LAST))
+        .then(pl.lit(bad, dtype=pl.Float64))
+        .otherwise(pl.col("adj_close"))
+        .alias("adj_close")
+    )
+    with pytest.raises(ValueError, match="price"):
+        _build(prices=prices, holdings={NAMES[0]: _held(0.05)})
+
+
+def test_non_finite_covariance_raises() -> None:
+    prices = _prices(["A"]).with_columns(
+        pl.when(pl.col("date") == LAST)
+        .then(1e300)
+        .when(pl.col("date") == LAST - timedelta(days=1))
+        .then(1e-300)
+        .otherwise(pl.col("adj_close"))
+        .alias("adj_close")
+    )
+    with pytest.raises(ValueError, match="covariance"):
+        ewma_covariance(prices, ["A"], ASOF, PortfolioConfig())
+
+
+def test_stale_prices_make_no_trades() -> None:
+    holdings = {NAMES[0]: _held(0.5)}
+    late = ASOF + timedelta(days=11)
+    out = _build(holdings=holdings, asof=late, hard_exits=frozenset([NAMES[0]]))
+    assert out.trades == {}
+    assert out.weights == {NAMES[0]: 0.5}
+    assert "stale_prices" in out.warnings
+    assert "stale_prices" not in _build(asof=ASOF + timedelta(days=10)).warnings
+
+
+def test_non_finite_estimates_raise() -> None:
+    nan = float("nan")
+    with pytest.raises(ValueError, match="unrealised_return"):
+        _build(holdings={NAMES[0]: _held(0.05, ret=nan)})
+    with pytest.raises(ValueError, match="expected_gain"):
+        _build(expected_gain={NAMES[0]: nan}, round_trip_cost=0.01)
+    with pytest.raises(ValueError, match="round_trip_cost"):
+        _build(expected_gain={NAMES[0]: 0.1}, round_trip_cost=nan)
+    with pytest.raises(ValueError, match="round_trip_cost"):
+        _build(expected_gain={NAMES[0]: 0.1}, round_trip_cost={NAMES[0]: nan})
+
+
+def test_expected_gain_needs_a_round_trip_cost() -> None:
+    with pytest.raises(ValueError, match="round_trip_cost"):
+        _build(expected_gain={NAMES[0]: 0.1})
+    with pytest.raises(ValueError, match="round_trip_cost"):
+        _build(expected_gain={NAMES[0]: 0.1}, round_trip_cost={})
+
+
+def test_default_config_is_loaded_from_the_risk_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    tight = PortfolioConfig(max_turnover=0.10)
+    monkeypatch.setattr(PortfolioConfig, "load", classmethod(lambda cls: tight))
+    assert _build().turnover == pytest.approx(0.10)
+
+
+def test_etf_round_trip_is_priced_as_a_fund_unit() -> None:
+    day, value, price = date(2024, 6, 3), Decimal("100000"), Decimal("100")
+    etf = round_trip_cost_fraction(SAFE, value, price, day)
+    assert etf < round_trip_cost_fraction("INFY", value, price, day)
+
+
+# -- dust trims ---------------------------------------------------------------
+
+
+def test_a_tiny_resize_down_is_not_traded() -> None:
+    target = _build(config=FREE).weights
+    holdings = {s: _held(w) for s, w in target.items()}
+    holdings[NAMES[0]] = _held(target[NAMES[0]] + 0.0005)
+    holdings[NAMES[1]] = _held(target[NAMES[1]] - 0.0005, ret=-0.1)  # not bought back
+    gain = {s: 1.0 for s in NAMES}
+    out = _build(holdings=holdings, expected_gain=gain, round_trip_cost=0.0, config=FREE)
+    assert NAMES[0] not in out.trades
+
+
+def test_a_volatility_trim_of_a_held_book_leaves_room_to_drift() -> None:
+    prices = _prices(NAMES, 0.02)
+    holdings = {s: _held(0.04) for s in NAMES}
+    loose = PortfolioConfig(target_vol=9)
+    vol = _build(_signals([]), prices, holdings=holdings, config=loose).ex_ante_vol
+    config = PortfolioConfig(target_vol=vol - 0.0002)
+    out = _build(_signals([]), prices, holdings=holdings, config=config)
+    assert out.ex_ante_vol == pytest.approx(config.target_vol - 0.0025, abs=1e-6)
+    drifted = {s: _held(w * 1.01) for s, w in out.weights.items()}
+    assert _build(_signals([]), prices, holdings=drifted, config=config).trades == {}
+
+
+def test_a_drifted_stock_is_trimmed_below_the_cap_once() -> None:
+    out = _build(_signals([]), holdings={NAMES[0]: _held(0.1002)})
+    assert out.weights[NAMES[0]] == pytest.approx(0.099)
+    again = _build(_signals([]), holdings={NAMES[0]: _held(0.0998)})
+    assert again.trades == {}
+
+
+def test_a_drifted_sector_is_trimmed_below_the_cap() -> None:
+    same = [s for s in NAMES if SPREAD[s] == "IT"][:4]
+    out = _build(_signals([]), holdings={s: _held(0.0752) for s in same})
+    assert sum(out.weights.values()) == pytest.approx(0.299)
