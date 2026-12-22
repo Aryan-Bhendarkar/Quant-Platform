@@ -152,3 +152,9 @@ only within one.
 - **Drive a real browser with Playwright instead.** Heavier, slower, harder to rate-limit, and it
   works by looking like a human rather than by being modest — which is the thing the terms object
   to. Rejected; clause 3 forbids it for NSE hosts.
+
+## Amendment 2026-12-22: the refusal is remembered across runs
+
+Clause 6 now has a mechanism: `state/nse_refusal.json` under `QP_DATA_DIR` (host, status, time, run
+id; written atomically), checked by every NSE caller. The cool-down and the owner command are in
+ADR 0021. The budget in clause 2 is unchanged.

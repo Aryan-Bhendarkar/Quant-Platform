@@ -46,7 +46,7 @@ def _download(
     data_dir: Path, day: date, transport: Callable[[], Any], now: Callable[[], datetime]
 ) -> Outcome | None:
     """Put `day`'s file in the inbox. Returns why there is none, or None when it is there."""
-    if reason := nse_web.block_reason(data_dir):
+    if reason := nse_web.block_reason(data_dir, now()):
         log.warning("official bhavcopy %s not asked: NSE refused us earlier (%s)", day, reason)
         return "blocked"
     moment = now()
@@ -55,7 +55,7 @@ def _download(
     try:
         result = fetch_all(transport(), [NAME.format(day=day)], data_dir, data_dir / INBOX)
     except nse_web.NseBlockedError as error:
-        nse_web.record_block(data_dir, str(error), now().isoformat())
+        nse_web.record_block(data_dir, str(error), now().isoformat(), error=error)
         log.warning("official bhavcopy %s: NSE refused us, nothing more is sent: %s", day, error)
         return "blocked"
     except (

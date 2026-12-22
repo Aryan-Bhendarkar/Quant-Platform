@@ -1,7 +1,7 @@
 # P0-19: Keep an NSE refusal across scheduled runs
 
 - Phase: 0
-- Status: todo
+- Status: review (check passes; owner to review ADR 0021)
 - Depends on: P0-17
 - protected: no
 - Spec: ADR 0017 clause 6
@@ -21,11 +21,11 @@ ADR 0017 clause 6 forbids.
 
 ## Acceptance criteria
 
-- [ ] One place records a refusal and answers "is NSE blocked?", used by every caller that sends a
+- [x] One place records a refusal and answers "is NSE blocked?", used by every caller that sends a
       request through `qp.data.nse_web`. Decide whether it is the flag file or `state.duckdb`
       (the daily run is its only writer, so a CLI command would need the file).
-- [ ] A refusal in one step stops the others in the same run and in the next scheduled run.
-- [ ] The owner clears it with one documented command; nothing clears it automatically.
-- [ ] Tests: a refusal in `qp data fetch` blocks the news step, and the reverse; a cleared block
+- [x] A refusal in one step stops the others in the same run and in the next scheduled run.
+- [x] The owner clears it with one documented command; nothing clears it automatically.
+- [x] Tests: a refusal in `qp data fetch` blocks the news step, and the reverse; a cleared block
       allows the next request.
-- [ ] `scripts\windows\check.ps1` passes.
+- [x] `scripts\windows\check.ps1` passes.

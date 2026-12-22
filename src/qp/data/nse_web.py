@@ -40,8 +40,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, ClassVar, Final
@@ -118,6 +119,11 @@ class NseBlockedError(Exception):
     what was asked for (ADR 0017 clause 6). Callers may add context, but must never treat it as
     transient.
     """
+
+    def __init__(self, message: str = "", *, host: str = "", status: int | None = None) -> None:
+        super().__init__(message)
+        self.host = host
+        self.status = status
 
 
 class NseBudgetError(Exception):
@@ -204,25 +210,96 @@ def is_nse(url: str) -> bool:
     return any(host == domain or host.endswith(f".{domain}") for domain in NSE_DOMAINS)
 
 
-# One flag for the daily run's NSE steps (the news step and the official bhavcopy step): once NSE
-# refuses us, no scheduled run sends NSE another request until the owner deletes this file. Nothing
-# deletes it automatically. The owner-run commands (`qp data fetch`, circular search) do not check
-# it yet: that is P0-19.
+# A refusal is remembered on disk so the next scheduled run (a new process) does not ask again
+# (ADR 0017 clause 6, P0-19, ADR 0021). The record is `state/nse_refusal.json`: host, status, time
+# and run id, written atomically. It blocks every NSE caller for `REFUSAL_COOL_DOWN`, or until the
+# owner runs `qp data nse-clear`. An unreadable record counts as blocked, never as clear.
+# `nse_blocked.txt` is the older one-line flag the news and bhavcopy steps used; it is
+# still written alongside, and a flag found alone still blocks (and never expires by itself).
 BLOCK_FLAG: Final = "nse_blocked.txt"
+REFUSAL_STATE: Final = Path("state") / "nse_refusal.json"
+REFUSAL_COOL_DOWN: Final = timedelta(hours=24)
+_RUN_ID: Final = uuid.uuid4().hex  # one id per process, i.e. per command run
 
 
-def block_reason(data_dir: Path) -> str | None:
-    """Why NSE is blocked for this data folder, or None if it is not."""
+def _refusal_file(data_dir: Path) -> Path:
+    return data_dir / REFUSAL_STATE
+
+
+def _as_utc(moment: datetime) -> datetime:
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
+def block_reason(data_dir: Path, now: datetime | None = None) -> str | None:
+    """Why NSE is blocked for this data folder, or None if it is not (cool-down passed or never
+    refused). Fails safe: a state file that cannot be read or understood is a block."""
+    moment = _as_utc(now or datetime.now(UTC))
+    state = _refusal_file(data_dir)
+    if state.exists():
+        try:
+            record = json.loads(state.read_text(encoding="utf-8"))
+            refused_at = _as_utc(datetime.fromisoformat(record["refused_at"]))
+            host, status, run_id = record["host"], record["status"], record["run_id"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return (
+                f"{REFUSAL_STATE.as_posix()} is unreadable, so NSE is treated as blocked "
+                "(run `qp data nse-clear` after checking it)"
+            )
+        until = refused_at + REFUSAL_COOL_DOWN
+        if moment >= until:
+            return None
+        return (
+            f"NSE refused us (host {host}, HTTP {status}, run {run_id}) at "
+            f"{refused_at.isoformat()}; no request is sent before {until.isoformat()} "
+            "or `qp data nse-clear`"
+        )
     flag = data_dir / BLOCK_FLAG
     if not flag.exists():
         return None
     return flag.read_text(encoding="utf-8", errors="replace").strip() or "NSE refused earlier"
 
 
-def record_block(data_dir: Path, reason: str, when: str) -> None:
-    """Remember a refusal so the next scheduled run does not send another request."""
-    data_dir.mkdir(parents=True, exist_ok=True)
-    (data_dir / BLOCK_FLAG).write_text(f"{when} {reason}\n", encoding="utf-8")
+def require_not_blocked(data_dir: Path, now: datetime | None = None) -> None:
+    """Raise `NseBlockedError` before any request is made if a refusal is still in force."""
+    if reason := block_reason(data_dir, now):
+        raise NseBlockedError(f"Blocked: {reason}. Nothing was sent (ADR 0017 clause 6).")
+
+
+def _write_atomic(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    partial.write_text(text, encoding="utf-8")
+    os.replace(partial, target)
+
+
+def record_block(
+    data_dir: Path,
+    reason: str,
+    when: str,
+    *,
+    error: NseBlockedError | None = None,
+    run_id: str | None = None,
+) -> None:
+    """Remember a refusal so no later run sends another request until the cool-down passes."""
+    record = {
+        "host": error.host if error else "",
+        "status": error.status if error else None,
+        "refused_at": when,
+        "run_id": run_id or _RUN_ID,
+        "reason": reason,
+    }
+    _write_atomic(_refusal_file(data_dir), json.dumps(record, indent=2) + "\n")
+    _write_atomic(data_dir / BLOCK_FLAG, f"{when} {reason}\n")
+
+
+def clear_block(data_dir: Path) -> bool:
+    """The owner's way out (`qp data nse-clear`). True if there was anything to clear."""
+    found = False
+    for path in (_refusal_file(data_dir), data_dir / BLOCK_FLAG):
+        if path.exists():
+            path.unlink()
+            found = True
+    return found
 
 
 def raw_dir(data_dir: Path) -> Path:
@@ -284,11 +361,13 @@ class _Turn:
         _guard.release()
 
 
-def _blocked(url: str, why: str) -> NseBlockedError:
+def _blocked(url: str, why: str, status: int | None = None) -> NseBlockedError:
     return NseBlockedError(
         f"NSE refused {url}: {why}. Stop: do not retry, back off or change headers (ADR 0017 "
         "clause 6). Write it under 'Blocked' in docs/HANDOFF.md and let the owner fetch the file "
-        "by hand."
+        "by hand.",
+        host=(urlsplit(url).hostname or "").lower(),
+        status=status,
     )
 
 
@@ -326,7 +405,7 @@ class ThrottledTransport:
                 return self._inner.get_json(url)
             except urllib.error.HTTPError as error:
                 if error.code in BLOCKED_STATUSES:
-                    raise _blocked(url, f"HTTP {error.code} {error.reason}") from error
+                    raise _blocked(url, f"HTTP {error.code} {error.reason}", error.code) from error
                 raise
             except json.JSONDecodeError as error:
                 raise _blocked(url, "the body is not JSON (a block page?)") from error
@@ -339,7 +418,7 @@ class ThrottledTransport:
                 digest, size = self._inner.download(url, destination)
             except urllib.error.HTTPError as error:
                 if error.code in BLOCKED_STATUSES:
-                    raise _blocked(url, f"HTTP {error.code} {error.reason}") from error
+                    raise _blocked(url, f"HTTP {error.code} {error.reason}", error.code) from error
                 raise
             _check_body(url, destination, size)
             return digest, size

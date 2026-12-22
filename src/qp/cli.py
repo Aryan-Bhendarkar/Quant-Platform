@@ -62,6 +62,22 @@ def _data_dir() -> Path:
     return Path(data_dir)
 
 
+def _stop_if_nse_blocked(data_dir: Path) -> None:
+    """ADR 0017 clause 6 / ADR 0021: no NSE request while a refusal is in force."""
+    if reason := nse_web.block_reason(data_dir):
+        typer.echo(f"Blocked: {reason}", err=True)
+        typer.echo("Nothing was sent. To allow NSE requests again: qp data nse-clear", err=True)
+        raise typer.Exit(1)
+
+
+def _remember_nse_refusal(data_dir: Path, error: BaseException) -> None:
+    """A refusal (also one wrapped by the circular search) is stored for the next run."""
+    refusal = error if isinstance(error, nse_web.NseBlockedError) else error.__cause__
+    if isinstance(refusal, nse_web.NseBlockedError):
+        nse_web.record_block(data_dir, str(refusal), datetime.now(UTC).isoformat(), error=refusal)
+        typer.echo("Blocked: recorded; clear with `qp data nse-clear`.", err=True)
+
+
 @history_app.command("download")
 def history_download() -> None:
     """Download TejHQ and NSEDATA4ME data files, pinned and hashed, into raw/third_party/.
@@ -116,6 +132,8 @@ def circulars_search(
     One request per year, paced at 4 a minute. Stops cleanly when the run's budget is spent
     (ADR 0017 allows 60): re-run with a later `--from-year` to continue.
     """
+    data_dir = _data_dir()
+    _stop_if_nse_blocked(data_dir)
     today = datetime.now(IST).date()
     last = to_year or today.year
     transport = nse_web.nse_transport()
@@ -154,6 +172,7 @@ def circulars_search(
         nse_web.NseMovedError,
         nse_web.NseBudgetError,
     ) as error:
+        _remember_nse_refusal(data_dir, error)
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     target = out or Path("docs/research") / f"p0-16-circular-candidates-{today.isoformat()}.md"
@@ -172,12 +191,14 @@ def fetch_files(
 ) -> None:
     """Fetch a short list of NSE files, one at a time (ADR 0017). Safe to run again."""
     data_dir = _data_dir()
+    _stop_if_nse_blocked(data_dir)
     entries = [
         s for line in listing.read_text(encoding="utf-8").splitlines() if (s := line.strip())
     ]
     try:
         result = nse_files.fetch_all(nse_web.nse_transport(), entries, data_dir, data_dir / into)
     except (nse_web.NseBlockedError, nse_web.NseMovedError, ValueError, OSError) as error:
+        _remember_nse_refusal(data_dir, error)
         typer.echo(f"STOPPED: {error}", err=True)
         raise typer.Exit(1) from error
     typer.echo(f"{len(result.saved)} held, {nse_web.requests_made()} requests")
@@ -669,6 +690,18 @@ def daily(
     outcome = run_daily(context)
     typer.echo(f"{outcome.status}: {outcome.detail}")
     raise typer.Exit(outcome.exit_code)
+
+
+@data_app.command("nse-clear")
+def nse_clear() -> None:
+    """Owner only: allow NSE requests again after a refusal (ADR 0021). Nothing else clears it."""
+    data_dir = _data_dir()
+    if reason := nse_web.block_reason(data_dir):
+        typer.echo(f"was blocked: {reason}")
+    if nse_web.clear_block(data_dir):
+        typer.echo("cleared: NSE requests are allowed again")
+    else:
+        typer.echo("NSE was not blocked; nothing to clear")
 
 
 if __name__ == "__main__":

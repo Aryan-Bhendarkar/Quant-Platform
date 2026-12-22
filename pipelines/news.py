@@ -42,12 +42,10 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     feed_get: Callable[[str], bytes] = regulator_feeds.download,
     clock: Callable[[], float] = time.monotonic,
 ) -> Callable[..., str]:
-    flag = data_dir / BLOCK_FLAG
-
     def collect(store: announcements.NewsStore, _: float) -> str:
-        if flag.exists():
+        if reason := nse_web.block_reason(data_dir, now()):
             raise announcements.AnnouncementError(
-                f"not asked: NSE refused us earlier (delete {flag.name} to retry)"
+                f"not asked: {reason} (`qp data nse-clear` to retry)"
             )
         end = now().date()
         through = store.collected_through()
@@ -62,7 +60,7 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
                 transport(), start, end, now=now, keep=data_dir / "raw" / "nse" / "announcements"
             )
         except nse_web.NseBlockedError as error:
-            flag.write_text(f"{now().isoformat()} {error}\n", encoding="utf-8")
+            nse_web.record_block(data_dir, str(error), now().isoformat(), error=error)
             raise
         added = store.add(rows)
         store.mark_collected(end, now())
