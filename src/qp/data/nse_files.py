@@ -12,7 +12,8 @@ Its URL is the one NSE's own "All Reports" listing gives for "Surveillance Indic
   as usable earlier than the last time we saw it was not there.
 - A refusal (401, 403, 429, 451, or a page where the CSV should be) is recorded and stops every NSE
   request until the owner runs `qp data nse-clear` (ADR 0017 clause 6, ADR 0021).
-- A damaged file (cut off, far too few rows) is not stored.
+- A damaged file (cut off, far too few rows, or one the parser cannot read) is not stored, and
+  counts as a miss like a 404.
 """
 
 import csv
@@ -162,6 +163,7 @@ def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
         return "blocked"
     except risk_flags.RiskFlagError as error:
         log.warning("%s rejected, not stored: %s", name, error)
+        _record_miss(data_dir, name, moment.date())  # no usable file yet, as for a 404
         return "rejected"
     except urllib.error.HTTPError as error:
         if error.code != 404:  # noqa: PLR2004

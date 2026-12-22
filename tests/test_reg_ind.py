@@ -306,3 +306,21 @@ def test_the_step_is_wired_after_the_bhavcopy_and_nothing_waits_for_it(tmp_path:
     assert steps[names.index("risk_flags")].needs == ("health_check",)
     assert all("risk_flags" not in s.needs for s in steps)
     assert "risk_flags" not in [s.name for s in default_steps(tmp_path)]
+
+
+@pytest.mark.leakage
+def test_a_rejected_file_is_not_usable_before_the_evening_it_was_rejected(tmp_path: Path) -> None:
+    """A damaged file on 9 December, a good one a day later: 9 December had nothing to use."""
+    wed = datetime(2026, 12, 9, 19, 30, tzinfo=IST)
+    run(tmp_path, Archive(body=csv_body(rows=300)), DAY, wed)
+    run(tmp_path, Archive(), DAY, wed + timedelta(days=1))
+    snaps = rf.load(tmp_path).snapshots.filter(rf.pl.col("as_of") == DAY)
+    assert snaps["valid_from"].to_list() == [date(2026, 12, 10)]
+
+
+@pytest.mark.leakage
+def test_a_same_evening_rejection_keeps_the_next_session(tmp_path: Path) -> None:
+    run(tmp_path, Archive(body=csv_body(rows=300)))
+    run(tmp_path, Archive(), DAY, NOW + timedelta(hours=2))
+    snaps = rf.load(tmp_path).snapshots.filter(rf.pl.col("as_of") == DAY)
+    assert snaps["valid_from"].to_list() == [date(2026, 12, 9)]
