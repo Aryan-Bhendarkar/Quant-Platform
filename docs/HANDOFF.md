@@ -251,3 +251,34 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 ## Update 2026-12-22 (parallel work)
 Three PRs wait for Aryan's merge click, each built by a sonnet builder, checked by an independent opus verifier, findings fixed: #34 P1-11 risk flags (partial; REG_IND history, price bands, results calendar not held), #35 P1-01 feature store (after merge run `qp features build` to refresh), #36 P0-19 NSE refusal (ADR 0021 proposed: block never expires until `qp data nse-clear`). Still open for Aryan: 2005-2025 holiday files (only 2026 found), owner-mode tickets P1-03/04/05/08, P0-20.
 
+
+## Update 2026-12-22 (lead, second run)
+
+**Nothing merged.** The session's safety check blocked the admin merge, so every PR waits for Aryan.
+
+**Merge order** (all CI green, reviews match the current head):
+1. #32 (handoff), then this PR.
+2. #34 P1-11 flags, then #35 P1-01 features. Then, on an updated main: `uv run qp features build`.
+3. #36 P0-19 NSE refusal, then #39 nightly REG_IND download. Then `uv run qp data flags`.
+4. #37 P1-02 strategy, then #38 P1-06 momentum (partial) and #40 P1-07 portfolio (partial).
+
+#37 to #40 are stacked: after its base merges, check the next PR's base says `main` before merging
+it (delete the merged branch and GitHub retargets it). #33 belongs to the owner-mode session and was
+not reviewed here.
+
+**Urgent: NSE 2027 holiday list.** Only 2026 is loaded. The nightly run needs 2027 from 1 January
+(with #39, the flags step logs a warning from 31 December). Put the circular in
+`src/qp/data/nse_holidays.toml`. No 2005-2025 holiday files were found in `A:\Quant Space` or
+Downloads, so the data check was not rerun.
+
+**Data fault:** the NIFTYBEES 10:1 split of 2019-12-19 is only `inferred`, so it is not applied.
+The trend signal is wrong on 111 sessions (to 2020-10-01) and stored features until 2020-12-18.
+Report no performance number that uses it until fixed and rebuilt.
+
+**Owner decisions:** ADR 0021 (a refusal never expires); P1-07: defensive mode overrides the tax
+hold and stays within 25% turnover, LIQUIDBEES exempt from caps, does finishing a planned entry
+count as averaging down; a sector data source (without it the stock book is capped at 30%).
+
+**Follow-ups:** P0-25 (NSE MCP retries a 403/429); flags fetched after a 503 or network fault are
+dated from publication; feature windows ignore long gaps and unadjusted restructurings; P1-07
+hedge branch untested.
