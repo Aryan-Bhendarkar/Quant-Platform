@@ -73,10 +73,17 @@ broker-, exchange- and depository-controlled components.
    **rate per trade** using `sell_date`. This handles the Finance Act 2024 mid-FY transition
    (2024-07-23): pre-cutoff FY 2024-25 sells pay STCG 15% / LTCG 10%; post-cutoff pay STCG 20% /
    LTCG 12.5%. The FY-wide LTCG exemption uses the FY-end block (₹1.25L for FY 2024-25 and
-   later; ₹1L before) and is applied to the highest-rate regime first — both choices are the
-   taxpayer-favourable reading of the Section 112A proviso added by Finance Act 2024, and the only
-   two places this model leans optimistic (worth at most the exemption times the rate gap, about
-   ₹3,125 in an FY).
+   later; ₹1L before), one limit for the year's gains on both sides of 2024-07-23 (the Act's
+   "aggregate"). Inside a financial year, losses and then the exemption come off the gains
+   **lowest rate first** (P0-23). For the exemption this is the owner's decision of 2026-12-21
+   (10% gains before 12.5%): the Act does not fix the order and this one never understates tax.
+   Losses follow the same rule for the same reason. A long-term loss is set off against long-term
+   gains and a short-term loss against short-term gains, across a rate change; each rupee left is
+   taxed at its own sell date's rate. Exempt (pre-2018-04-01) long-term gains and losses are
+   outside the computation.
+   A short-term loss is **not** set off against a long-term gain. Section 70 allows it as far as we
+   know, but no official text has been read (only a third-party copy of 70(2), 2026-12-22), and
+   leaving it out can only overstate tax, by at most the loss times the long-term rate.
    The threshold is counted in **calendar months, not 365 days**. Days got it wrong across a leap
    year: buy 2024-01-01 and sell 2025-01-01 is exactly 12 months but 366 days, so it was called
    long-term and taxed at 12.5% inside the ₹1.25 lakh exemption — ₹0 instead of ₹4,000 on a
@@ -88,11 +95,14 @@ broker-, exchange- and depository-controlled components.
    optional**: at 30 bps a round trip it is larger than every statutory charge here combined
    (~27 bps), so a cost total that omits it is roughly half the real figure. P1-03 and P1-09 each
    carry an acceptance criterion that the tear sheet's cost total includes it. The module docstring
-   lists this and the other exclusions (demat AMC, CGT surcharge and cess, charges as a deduction
-   from gains, loss set-off and carry-forward).
-8. **No surcharge or cess in `tax()`.** Surcharge and cess depend on the owner's total income and
-   are computed outside the strategy. The function returns the base CGT only; the daily report
-   can add the owner's slab-dependent surcharge separately.
+   lists this and the other exclusions (demat AMC, CGT surcharge, charges as a deduction from
+   gains, short-term loss against long-term gain, carry-forward).
+8. **Cess in `tax()`, surcharge not (changed by P0-23).** The 4% Health and Education Cess does
+   not depend on income, so `TaxResult` carries `cess` and `total_tax_with_cess`; `total_tax` stays
+   the tax before cess. An after-tax return uses `total_tax_with_cess`. Surcharge depends on the
+   owner's total income and stays out, so the cess is on the tax alone. The cess is picked by sell
+   date from `tax.cess_percent`: read in the enacted Acts for FY 2023-24 to 2025-26, and
+   `assumed` before and from 2026-04-01, which `TaxResult.assumed` reports (ADR 0019).
 
 9. **Tax history from 2005, and the 2018 grandfathering rule is modelled exactly (owner decision,
    2026-12-17).** `tax()` works for any sale from 2005-01-03. Short-term gains on shares with STT
@@ -145,8 +155,8 @@ broker-, exchange- and depository-controlled components.
   factor and breaks contract-note reconciliation in Phase 3. Rejected.
 - Make the code bug-compatible with the calculator's buy-leg-only ₹5 floor: contradicts Angel
   One's published pricing and would undercharge real sell orders below ₹5,000. Rejected.
-- Model surcharge and cess in `tax()`: needs the owner's slab income and other-capital-gain
-  totals, which the system does not and should not know. Rejected.
+- Model surcharge in `tax()`: needs the owner's slab income and other-capital-gain totals,
+  which the system does not and should not know. Rejected.
 - **The 2018 rule uses the close, the Act uses the day's highest price.** Section 55(2)(ac)'s
   Explanation takes "the highest price of the capital asset quoted" on 31 January 2018 (or the last
   earlier trading day). The owner chose the close on 2026-12-17. A close is never above that day's

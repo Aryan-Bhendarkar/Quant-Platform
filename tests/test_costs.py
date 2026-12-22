@@ -1038,19 +1038,18 @@ def test_leap_day_purchase_marks_twelve_months_at_the_end_of_february() -> None:
 
 
 def test_fy_2024_25_splits_ltcg_by_sell_date_and_shares_fy_exemption() -> None:
-    # One pre-2024-07-23 LT sell (old regime: 10%, exemption 1L), one post (new: 12.5%, 1.25L).
-    # Rate per trade is picked by sell_date; FY-end (2025-03-31) exemption of 1.25L is applied to
-    # the higher-rate regime first, then to the leftover regime.
+    # One pre-2024-07-23 LT sell (10%) and one post (12.5%). Rate per trade is picked by
+    # sell_date; the FY-end (2025-03-31) exemption of 1.25L comes off the 10% gain first, so that
+    # tax is never understated (owner decision 2026-12-21, ADR 0015).
     trades = [
         _trade(date(2023, 1, 1), date(2024, 6, 1), 100, "1000", "1800"),  # LT, gain 80000, OLD
         _trade(date(2023, 1, 1), date(2024, 9, 1), 100, "1000", "1700"),  # LT, gain 70000, NEW
     ]
     result = tax(trades)["2024-25"]
     assert result.ltcg_gain == Decimal("150000.00")
-    # NEW regime gain 70000 fully exempted (new rate higher). OLD regime gain 80000, exemption left
-    # = 125000 - 70000 = 55000 → taxable = 25000. Tax = 25000 * 10% = 2500.
+    # OLD gain 80000 fully exempted, 45000 of the NEW gain too; 25000 * 12.5% = 3125.
     assert result.ltcg_taxable_after_exemption == Decimal("25000.00")
-    assert result.ltcg_tax == Decimal("2500.00")
+    assert result.ltcg_tax == Decimal("3125.00")
 
 
 def test_fy_2024_25_stcg_pre_cutoff_at_15_percent() -> None:

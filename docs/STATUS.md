@@ -113,3 +113,7 @@ Those are phase 1, and most of phase 1 is in the protected zone (needs owner mod
 | Manual NSE downloads left in `docs/owner-downloads.md` section D: the two emails (NSE Data & Analytics for historical bhavcopy price and permission; college library for CMIE/NSE access), plus monthly reference-file top-ups and the bulk bhavcopy files that ADR 0017 keeps as owner downloads. `uv run qp data todo` lists what is outstanding (I did not run it) | Better history, cross-checks |
 | A real Angel One contract note | Confirms cost model fixtures (P0-20) |
 | healthchecks.io URL in `.env` | Missed-run alerts |
+
+
+## Update 2026-12-22: P0-23 in review
+- Item 4 above (tax): 4% cess and loss netting across 2024-07-23 are built, awaiting merge. Still not modelled: surcharge, carry-forward, short-term loss against long-term gain, non-equity funds. Sales from 2026-04-01 use 2024 rates (unverified).

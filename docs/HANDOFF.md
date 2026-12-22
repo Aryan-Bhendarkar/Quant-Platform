@@ -64,6 +64,11 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
+- 2026-12-22 (owner mode): **P0-23 to review.** `tax()` adds the 4% cess (`total_tax_with_cess`),
+  nets losses across 2024-07-23 and uses the exemption on 10% gains first. Owner to decide: a
+  short-term loss is not set off against a long-term gain (overstates tax). Sales from 2026-04-01
+  use 2024 rates, unverified.
+
 - 2026-12-21 (lead, later): PR #25 P0-24 (late-run NSE check, verifier PASS); PR #26 P0-15 partial (liquidity universe + coverage stamp; verifier PASS WITH FINDINGS, fixed). Open: Nifty 200 overlap (no data), monthly table not written, gate refusal needs owner mode (proposal 2026-12-21-survivor-only-gate), HANDOFF's 17.67% unlinked figure did not reproduce (0.0 tested at 5 dates). Next: P0-05 corporate actions.
 
 - 2026-12-21 (lead, no owner mode): read the whole repo; wrote STATUS, ROADMAP, TEAM, OWNER-MODE;
