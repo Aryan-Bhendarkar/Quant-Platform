@@ -11,7 +11,9 @@ Order of work:
 2. Weights proportional to confidence / volatility, filling `budget`, then capped and scaled
    down to the volatility target. Never scaled up, so no leverage. Clipped weight stays in cash.
 3. Trading rules on the difference from the current book: tax-aware hold, no averaging down,
-   no-trade band, turnover limit. Hard exits skip all of them.
+   no-trade band. Buys are then shrunk to what the allowed sells make room for, and the turnover
+   limit applies. Hard exits skip all of them. A book inside every limit, with no hard exit, never
+   trades more than the turnover limit.
 4. Caps and the volatility target are applied again, last, so they always hold. Those cuts
    reduce risk and are not held back by the turnover limit or the tax hold.
 
@@ -368,6 +370,79 @@ def _skip_dust_sells(
         final[symbol] = now
 
 
+def _bisect(fits: Callable[[float], bool]) -> float:
+    """The largest share in [0, 1] that fits, for a `fits` that holds at 0 and is convex."""
+    if fits(1.0):
+        return 1.0
+    low, high = 0.0, 1.0
+    for _ in range(50):
+        middle = (low + high) / 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+def _make_affordable(
+    desired: dict[str, float],
+    current: Mapping[str, float],
+    *,
+    hard_exits: frozenset[str],
+    sectors: Mapping[str, str | None],
+    budget: float,
+    risk: tuple[list[str], Matrix],
+    config: PortfolioConfig,
+    note: Callable[[str, str], None],
+) -> None:
+    """Shrink, in place, buys that the sells the rules allow cannot make room for.
+
+    Without this the last limit pass would sell kept names to pay for them, beyond the turnover
+    limit. Increases only: what is held after the sells is the floor.
+    """
+    safe = config.safe_etf
+    floor = {s: min(w, current.get(s, 0.0)) for s, w in desired.items()}
+    extra = {s: w - floor[s] for s, w in desired.items() if w > floor[s]}
+    stocks = [s for s in desired if s != safe]
+    unknown = [s for s in stocks if not sectors.get(s)]
+    groups = [(unknown, config.max_sector_weight)]
+    for name in sorted({x for s in stocks if (x := sectors.get(s))}):
+        members = [s for s in stocks if sectors.get(s) == name]
+        groups.append(([*members, *unknown], config.max_sector_weight))
+    groups.append((list(desired), budget))
+    for members, limit in groups:
+        asked = sum(extra.get(s, 0.0) for s in members)
+        room = limit - sum(floor[s] for s in members)
+        if asked > max(room, 0.0):
+            for symbol in set(members) & set(extra):
+                extra[symbol] *= max(room, 0.0) / asked
+
+    def fits(weights: Mapping[str, float]) -> bool:
+        return _volatility(weights, *risk, safe) <= config.target_vol + _DUST
+
+    def bought(share: float) -> dict[str, float]:
+        return {s: w + share * extra.get(s, 0.0) for s, w in floor.items()}
+
+    # Selling a hedge can raise volatility: then sell less, if the book as it stands fits.
+    now = {s: w for s, w in current.items() if s not in hard_exits}
+    if not fits(floor) and fits(now):
+
+        def sold(share: float) -> dict[str, float]:
+            names = set(now) | set(floor)
+            return {
+                s: now.get(s, 0.0) + share * (floor.get(s, 0.0) - now.get(s, 0.0)) for s in names
+            }
+
+        result = sold(_bisect(lambda share: fits(sold(share))))
+    else:
+        result = bought(_bisect(lambda share: fits(bought(share))) if fits(floor) else 0.0)
+    for symbol, weight in desired.items():
+        if result.get(symbol, 0.0) < weight - _DUST:
+            note(symbol, "limit_cut")
+    desired.clear()
+    desired.update(result)
+
+
 def _check_inputs(signals: pl.DataFrame, holdings: Mapping[str, Holding], budget: float) -> None:
     if not 0 < budget <= 1:
         raise ValueError(f"budget must be in (0, 1], got {budget!r}")
@@ -405,8 +480,17 @@ def _check_estimates(
             raise ValueError(f"{symbol}: round_trip_cost must be finite")
 
 
-def _no_trades(current: Mapping[str, float], vol: float, warning: str) -> Portfolio:
-    return Portfolio(dict(sorted(current.items())), {}, {}, vol, 0.0, (warning,))
+def _days_old(day: date, asof: datetime) -> int:
+    """Calendar days from `day` to the IST date of `asof`."""
+    return ((asof.astimezone(UTC) + IST_OFFSET).date() - day).days
+
+
+def _stale_book(current: Mapping[str, float], vol: float, hard_exits: frozenset[str]) -> Portfolio:
+    """No trades on stale prices; a hard exit held back by this is recorded."""
+    blocked: dict[str, tuple[str, ...]] = {
+        s: ("hard_exit_blocked_stale_prices",) for s in sorted(set(current) & hard_exits)
+    }
+    return Portfolio(dict(sorted(current.items())), {}, blocked, vol, 0.0, ("stale_prices",))
 
 
 def _signal_target(
@@ -487,9 +571,8 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
     latest = known.group_by("symbol").agg(pl.col("date").max())
     last_seen: dict[str, date] = dict(latest.iter_rows())
     newest = max(last_seen.values(), default=None)
-    today = (asof.astimezone(UTC) + IST_OFFSET).date()
-    if symbols and (newest is None or (today - newest).days > MAX_STALE_DAYS):
-        return _no_trades(current, _volatility(current, *risk, safe), "stale_prices")
+    if symbols and (newest is None or _days_old(newest, asof) > MAX_STALE_DAYS):
+        return _stale_book(current, _volatility(current, *risk, safe), hard_exits)
     safe_fresh = safe in last_seen and last_seen[safe] == newest
 
     reasons: dict[str, list[str]] = {}
@@ -531,6 +614,16 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
         )
         if safe in current and not safe_fresh and safe not in hard_exits:
             desired[safe] = current[safe]  # no fresh price: no trade
+        _make_affordable(
+            desired,
+            current,
+            hard_exits=hard_exits,
+            sectors=sectors,
+            budget=budget,
+            risk=risk,
+            config=config,
+            note=note,
+        )
         limited = _limit_turnover(desired, current, hard_exits, config.max_turnover)
     if limited:
         warnings.append("turnover_limited")

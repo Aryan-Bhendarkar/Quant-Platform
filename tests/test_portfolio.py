@@ -571,3 +571,109 @@ def test_a_drifted_sector_is_trimmed_below_the_cap() -> None:
     same = [s for s in NAMES if SPREAD[s] == "IT"][:4]
     out = _build(_signals([]), holdings={s: _held(0.0752) for s in same})
     assert sum(out.weights.values()) == pytest.approx(0.299)
+
+
+# -- the turnover limit when rules block sells --------------------------------
+
+MANY = [f"S{i:02d}" for i in range(40)]
+MANY_SECTORS = {name: SECTORS[i % 5] for i, name in enumerate(MANY)}
+
+
+def _many(holdings: Mapping[str, Holding], signals: pl.DataFrame, **kwargs: Any) -> Portfolio:
+    kwargs.setdefault("prices", _with_safe(_prices(MANY)))
+    return _build(signals, sectors=MANY_SECTORS, holdings=holdings, **kwargs)
+
+
+def test_tax_held_names_do_not_push_turnover_over_the_limit() -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    holdings.update({s: _held(0.04, 340, 0.3) for s in MANY[:10]})
+    out = _many(holdings, _signals(MANY[10:35]))
+    assert out.turnover <= 0.25 + EPS
+    for symbol in MANY[:10]:
+        assert out.weights[symbol] == pytest.approx(0.04, abs=EPS)
+
+
+def test_names_not_worth_selling_are_not_sold_to_fund_new_ones() -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    gain = {**{s: 0.0 for s in MANY[:25]}, **{s: 0.05 for s in MANY[25:]}}
+    out = _many(holdings, _signals(MANY[25:]), expected_gain=gain, round_trip_cost=0.01)
+    assert out.trades == {}
+
+
+def test_a_safe_etf_not_worth_selling_is_not_sold() -> None:
+    out = _many(
+        {SAFE: _held(1.0)}, _signals(MANY[:25]), expected_gain={SAFE: 0.0}, round_trip_cost=0.01
+    )
+    assert out.trades == {}
+
+
+def _legal_book(
+    raw: Mapping[str, float], budget: float, prices: pl.DataFrame
+) -> dict[str, Holding]:
+    """`raw` scaled until it is inside the stock, sector, budget and volatility limits."""
+    stocks = {s: w for s, w in raw.items() if s != SAFE}
+    scale = min(
+        1.0,
+        0.30 / max(_sector_totals(stocks, MANY_SECTORS), 0.30),
+        budget / max(sum(raw.values()), budget),
+    )
+    book = {s: _held(w * scale) for s, w in raw.items() if w * scale > 1e-6}
+    loose = PortfolioConfig(target_vol=9)
+    seen = _many(book, _signals([]), prices=prices, budget=budget, config=loose)
+    assert seen.trades == {}
+    scale = min(1.0, 0.15 / max(seen.ex_ante_vol, 0.15)) * (1 - 1e-9)
+    return {s: _held(h.weight * scale) for s, h in book.items()}
+
+
+@settings(max_examples=60, deadline=None)
+@given(data=st.data())
+def test_a_legal_book_never_trades_more_than_the_turnover_limit(data: st.DataObject) -> None:
+    budget = data.draw(st.sampled_from([0.6, 1.0]))
+    prices = _with_safe(_prices(MANY, data.draw(st.sampled_from([0.005, 0.02, 0.05]))))
+    raw = data.draw(
+        st.dictionaries(st.sampled_from(MANY), st.floats(0.01, 0.10), min_size=0, max_size=30)
+    )
+    safe = data.draw(st.sampled_from([0.0, 0.0, 0.2, 1.0]))
+    if safe:
+        raw = {**{s: w * (1 - safe) for s, w in raw.items()}, SAFE: safe}
+    holdings = {
+        s: _held(
+            h.weight,
+            days_ago=data.draw(st.sampled_from([10, 340, 500])),
+            ret=data.draw(st.sampled_from([-0.2, 0.2])),
+        )
+        for s, h in _legal_book(raw, budget, prices).items()
+    }
+    if data.draw(st.booleans()):
+        first = data.draw(st.integers(0, 20))
+        signals = _signals(MANY[first : first + data.draw(st.integers(10, 25))])
+    else:
+        signals = _signals([SAFE])
+    gain = None
+    if data.draw(st.booleans()):
+        gain = {s: data.draw(st.sampled_from([0.0, 0.05])) for s in [*MANY, SAFE]}
+    config = PortfolioConfig(max_turnover=data.draw(st.sampled_from([0.05, 0.25, 1.0])))
+
+    out = _many(
+        holdings,
+        signals,
+        prices=prices,
+        budget=budget,
+        config=config,
+        expected_gain=gain,
+        round_trip_cost=None if gain is None else 0.01,
+    )
+
+    assert out.turnover <= config.max_turnover + EPS
+    for symbol, held in holdings.items():
+        if {"tax_hold", "no_trade_band"} & set(out.reasons.get(symbol, ())):
+            assert out.weights.get(symbol, 0.0) >= held.weight - EPS
+
+
+def test_a_hard_exit_blocked_by_stale_prices_is_recorded() -> None:
+    out = _build(
+        holdings={NAMES[0]: _held(0.05)},
+        asof=ASOF + timedelta(days=11),
+        hard_exits=frozenset([NAMES[0]]),
+    )
+    assert out.reasons == {NAMES[0]: ("hard_exit_blocked_stale_prices",)}
