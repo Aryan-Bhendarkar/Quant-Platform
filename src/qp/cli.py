@@ -692,6 +692,68 @@ def daily(
     raise typer.Exit(outcome.exit_code)
 
 
+@data_app.command("flags")
+def flags_data(
+    asof: Annotated[str, typer.Option(help="Show the flags in force on this date.")] = "",
+) -> None:
+    """Build the point-in-time risk flags from the held REG_IND files (P1-11)."""
+    from qp.data import risk_flags  # noqa: PLC0415
+
+    data_dir = _data_dir()
+    calendar = NseCalendar.load()
+    try:
+        built = risk_flags.build(data_dir, next_session=calendar.next_session)
+    except (risk_flags.FlagsUnavailable, risk_flags.RiskFlagError, CalendarError) as error:
+        typer.echo(f"failed: {error}", err=True)
+        raise typer.Exit(1) from error
+    risk_flags.save(built, data_dir)
+    first, last = built.snapshots["as_of"].min(), built.snapshots["as_of"].max()
+    typer.echo(f"{built.snapshots.height} snapshot(s), {first!s} to {last!s}")
+    for flag, count in built.rows.group_by("flag").len().sort("flag").iter_rows():
+        typer.echo(f"  {flag}: {count}")
+    if asof:
+        day = date.fromisoformat(asof)
+        try:
+            in_force = risk_flags.flags_at(
+                built,
+                day,
+                next_session=calendar.next_session,
+                previous_session=calendar.previous_session,
+            )
+        except (risk_flags.FlagsUnavailable, CalendarError) as error:
+            typer.echo(f"unknown on {day}: {error}", err=True)
+            raise typer.Exit(1) from error
+        typer.echo(f"{in_force.height} flag rows in force on {day}")
+
+
+features_app = typer.Typer(help="Feature store (P1-01).", no_args_is_help=True)
+app.add_typer(features_app, name="features")
+
+
+@features_app.command("build")
+def features_build() -> None:
+    """Build the feature table for all research history (before the holdout)."""
+    import time  # noqa: PLC0415
+
+    from qp.data.corporate_actions import adjusted_prices, read_actions  # noqa: PLC0415
+    from qp.features.build import build_features  # noqa: PLC0415
+
+    data_dir = _data_dir()
+    history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
+    history = pl.read_parquet(history_file) if history_file.exists() else None
+    actions = read_actions(data_dir)
+    started = time.perf_counter()
+
+    def adjust(prices: pl.DataFrame) -> pl.DataFrame:
+        return adjusted_prices(prices, actions, prices["date"].max(), history, keep_key=True)  # type: ignore[arg-type]
+
+    report = build_features(data_dir, adjust)
+    typer.echo(
+        f"{report.rows} rows, {report.symbols} symbols, {report.first_date}..{report.last_date}, "
+        f"{time.perf_counter() - started:.1f}s"
+    )
+
+
 @data_app.command("nse-clear")
 def nse_clear() -> None:
     """Owner only: allow NSE requests again after a refusal (ADR 0021). Nothing else clears it."""

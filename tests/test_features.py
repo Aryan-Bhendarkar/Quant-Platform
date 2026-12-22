@@ -1,0 +1,547 @@
+"""Feature store (P1-01): windows, warm-up, as_of convention and leakage."""
+
+from __future__ import annotations
+
+import math
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+import qp.features.build as build_module
+from qp.data.bhavcopy import SCHEMA
+from qp.data.store import write_year
+from qp.features.build import build_features
+from qp.features.compute import FEATURE_NAMES, FEATURE_VERSION, compute_features, known_after
+from qp.features.store import AsOfError, FeatureView, check_as_of, write_features
+
+START = date(2020, 1, 1)
+
+
+def _days(n: int) -> list[date]:
+    """n consecutive calendar days stand in for sessions: the windows count rows, not weekdays."""
+    return [START + timedelta(days=i) for i in range(n)]
+
+
+def _frame(closes: dict[str, list[float]], turnover: float = 1e6) -> pl.DataFrame:
+    rows = []
+    for symbol, series in closes.items():
+        for day, close in zip(_days(len(series)), series, strict=True):
+            rows.append({"symbol": symbol, "date": day, "adj_close": close, "turnover": turnover})
+    return pl.DataFrame(rows)
+
+
+def _value(table: pl.DataFrame, symbol: str, day: date, name: str) -> float | None:
+    hit = table.filter(
+        (pl.col("symbol") == symbol) & (pl.col("date") == day) & (pl.col("feature_name") == name)
+    )
+    assert hit.height <= 1
+    return None if hit.is_empty() else float(hit["value"][0])
+
+
+def _random_closes(n: int, seed: int, symbols: int = 1) -> dict[str, list[float]]:
+    rng = np.random.default_rng(seed)
+    out = {}
+    for s in range(symbols):
+        steps = rng.normal(0.0003, 0.015, n)
+        out[f"S{s}"] = [float(x) for x in 100 * np.exp(np.cumsum(steps))]
+    return out
+
+
+# ---------------------------------------------------------------- definitions
+
+
+def test_table_columns_and_version() -> None:
+    table = compute_features(_frame(_random_closes(300, 1)))
+    assert table.columns == ["symbol", "date", "feature_name", "value", "version", "as_of"]
+    assert set(table["version"]) == {FEATURE_VERSION}
+    assert set(table["feature_name"]) == set(FEATURE_NAMES)
+    assert table["value"].null_count() == 0
+    assert table["value"].is_nan().sum() == 0
+
+
+def test_returns_follow_the_trading_day_windows() -> None:
+    closes = _random_closes(300, 2)["S0"]
+    table = compute_features(_frame({"S0": closes}))
+    t = 280
+    day = _days(300)[t]
+    assert _value(table, "S0", day, "ret_1m") == pytest.approx(closes[t] / closes[t - 21] - 1)
+    assert _value(table, "S0", day, "ret_3m") == pytest.approx(closes[t] / closes[t - 63] - 1)
+    assert _value(table, "S0", day, "ret_6m") == pytest.approx(closes[t] / closes[t - 126] - 1)
+    assert _value(table, "S0", day, "ret_12m") == pytest.approx(closes[t] / closes[t - 252] - 1)
+    # skip-month: the same start, but the end is one month earlier (12-1 momentum)
+    assert _value(table, "S0", day, "ret_12m_skip1") == pytest.approx(
+        closes[t - 21] / closes[t - 252] - 1
+    )
+    assert _value(table, "S0", day, "ret_6m_skip1") == pytest.approx(
+        closes[t - 21] / closes[t - 126] - 1
+    )
+    assert _value(table, "S0", day, "ret_3m_skip1") == pytest.approx(
+        closes[t - 21] / closes[t - 63] - 1
+    )
+
+
+def test_vol_ma_and_adv() -> None:
+    closes = _random_closes(300, 3)["S0"]
+    table = compute_features(_frame({"S0": closes}, turnover=2e7))
+    t = 250
+    day = _days(300)[t]
+    log_ret = np.diff(np.log(closes))
+    window = log_ret[t - 20 : t]  # the 20 returns ending at t
+    assert _value(table, "S0", day, "vol_20d") == pytest.approx(
+        float(np.std(window, ddof=1) * math.sqrt(252))
+    )
+    window60 = log_ret[t - 60 : t]
+    assert _value(table, "S0", day, "vol_60d") == pytest.approx(
+        float(np.std(window60, ddof=1) * math.sqrt(252))
+    )
+    assert _value(table, "S0", day, "ma200_dist") == pytest.approx(
+        closes[t] / float(np.mean(closes[t - 199 : t + 1])) - 1
+    )
+    assert _value(table, "S0", day, "adv_20d") == pytest.approx(2e7)
+
+
+def test_warm_up_rows_are_absent_not_filled() -> None:
+    table = compute_features(_frame(_random_closes(300, 4)))
+    days = _days(300)
+    first = {
+        name: table.filter(pl.col("feature_name") == name)["date"].min() for name in FEATURE_NAMES
+    }
+    assert first["ret_1m"] == days[21]
+    assert first["ret_12m"] == days[252]
+    assert first["ret_12m_skip1"] == days[252]
+    assert first["vol_20d"] == days[20]
+    assert first["vol_60d"] == days[60]
+    assert first["ma200_dist"] == days[199]
+    assert first["adv_20d"] == days[19]
+
+
+def test_a_gap_in_a_symbol_does_not_borrow_from_another() -> None:
+    """B sorts second, so without a per-symbol window its first rows would read A's last rows.
+    B also has a real gap: windows count B's own stored rows, never calendar days."""
+    a = _random_closes(300, 5)["S0"]
+    b_days = [d for i, d in enumerate(_days(300)) if not 100 <= i < 110]
+    b_closes = [x * 7 for x in _random_closes(len(b_days), 6)["S0"]]
+    b = pl.DataFrame({"symbol": "B", "date": b_days, "adj_close": b_closes, "turnover": 1e6})
+    both = compute_features(pl.concat([_frame({"A": a}), b]))
+    alone = compute_features(b)
+    assert both.filter(pl.col("symbol") == "B").equals(alone)
+    first = alone.filter(pl.col("feature_name") == "ret_12m")["date"].min()
+    assert first == b_days[252]  # the 252nd stored row of B, not 252 calendar days
+    assert first == b_days[0] + timedelta(days=262)  # the 10-day gap is not counted
+
+
+@settings(max_examples=25, deadline=None)
+@given(
+    scale=st.floats(min_value=0.01, max_value=1000.0),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+def test_scale_free_features_do_not_change_when_prices_are_rescaled(
+    scale: float, seed: int
+) -> None:
+    """A split rescales price levels; returns, vol and the MA ratio must not notice."""
+    closes = _random_closes(280, seed)["S0"]
+    base = compute_features(_frame({"S0": closes}))
+    scaled = compute_features(_frame({"S0": [c * scale for c in closes]}))
+    joined = base.join(scaled, on=["symbol", "date", "feature_name"], suffix="_s")
+    assert joined.height == base.height == scaled.height
+    for left, right in zip(joined["value"], joined["value_s"], strict=True):
+        assert right == pytest.approx(left, rel=1e-9, abs=1e-9)
+
+
+@settings(max_examples=25, deadline=None)
+@given(length=st.integers(min_value=1, max_value=260), seed=st.integers(0, 1000))
+def test_window_alignment_and_nan_at_warm_up(length: int, seed: int) -> None:
+    closes = _random_closes(length, seed)["S0"]
+    table = compute_features(_frame({"S0": closes}))
+    ret = table.filter(pl.col("feature_name") == "ret_3m")
+    # exactly the rows with a full 63-day lookback exist, and no others
+    assert ret.height == max(0, length - 63)
+    for day, value in zip(ret["date"], ret["value"], strict=True):
+        i = (day - START).days
+        assert value == pytest.approx(closes[i] / closes[i - 63] - 1)
+
+
+# ----------------------------------------------------------------- as_of rule
+
+
+def test_as_of_is_the_close_of_the_day_plus_16_30_ist() -> None:
+    table = compute_features(_frame(_random_closes(80, 7)))
+    for day, as_of in zip(table["date"], table["as_of"], strict=True):
+        assert as_of == known_after(day)
+    assert known_after(date(2024, 3, 4)) == datetime(2024, 3, 4, 11, 0, tzinfo=UTC)
+
+
+def test_view_at_a_date_means_before_that_days_session() -> None:
+    """A date means 00:00 IST that day: the decision is taken before the open, so the close of
+    the previous session is in and the same day's close is not."""
+    table = compute_features(_frame(_random_closes(100, 8)))
+    view = FeatureView(table)
+    cut = _days(100)[90]
+    seen = view.at(cut)
+    assert seen["date"].max() == cut - timedelta(days=1)
+    assert (seen["as_of"] <= datetime(2020, 1, 1, tzinfo=UTC) + timedelta(days=90)).all()
+
+
+@pytest.mark.leakage
+def test_view_at_excludes_rows_with_later_as_of() -> None:
+    table = compute_features(_frame(_random_closes(300, 9, symbols=3)))
+    view = FeatureView(table)
+    for asof in (
+        datetime(2020, 5, 1, 10, 59, tzinfo=UTC),  # one minute before the close is knowable
+        datetime(2020, 5, 1, 11, 0, tzinfo=UTC),  # exactly when it becomes knowable
+        datetime(2020, 9, 9, 3, 0, tzinfo=UTC),
+        date(2020, 6, 1),
+    ):
+        seen = view.at(asof)
+        bound = (
+            asof
+            if isinstance(asof, datetime)
+            else datetime(asof.year, asof.month, asof.day, tzinfo=UTC)
+            - timedelta(hours=5, minutes=30)
+        )
+        assert (seen["as_of"] <= bound).all()
+        # nothing knowable was withheld
+        assert seen.height == table.filter(pl.col("as_of") <= bound).height
+    on_the_dot = view.at(datetime(2020, 5, 1, 11, 0, tzinfo=UTC))
+    just_before = view.at(datetime(2020, 5, 1, 10, 59, tzinfo=UTC))
+    assert on_the_dot["date"].max() == date(2020, 5, 1)
+    assert just_before["date"].max() == date(2020, 4, 30)
+
+
+def test_naive_datetimes_are_refused() -> None:
+    view = FeatureView(compute_features(_frame(_random_closes(80, 10))))
+    with pytest.raises(AsOfError):
+        view.at(datetime(2020, 3, 1, 12, 0))  # noqa: DTZ001
+
+
+def test_latest_gives_one_row_per_symbol_and_feature() -> None:
+    table = compute_features(_frame(_random_closes(300, 11, symbols=2)))
+    latest = FeatureView(table).latest(date(2020, 10, 15))
+    assert latest.height == 2 * len(FEATURE_NAMES)
+    assert latest["date"].max() == date(2020, 10, 14)
+
+
+@pytest.mark.leakage
+def test_check_as_of_rejects_rows_stamped_before_the_close() -> None:
+    table = compute_features(_frame(_random_closes(80, 12)))
+    check_as_of(table)  # the honest table passes
+    early = table.with_columns(
+        (pl.col("as_of") - pl.duration(hours=12)).alias("as_of")  # known "at the open of the day"
+    )
+    with pytest.raises(AsOfError):
+        check_as_of(early)
+
+
+def test_write_and_reopen_round_trip(tmp_path: Path) -> None:
+    table = compute_features(_frame(_random_closes(300, 13, symbols=2)))
+    write_features(table, tmp_path)
+    reopened = FeatureView.open(tmp_path)
+    assert (
+        reopened.at(datetime(2030, 1, 1, tzinfo=UTC))
+        .sort("symbol", "date", "feature_name")
+        .equals(table.sort("symbol", "date", "feature_name"))
+    )
+
+
+# -------------------------------------------------------------------- leakage
+
+
+@pytest.mark.leakage
+def test_truncating_prices_at_t_gives_identical_features_at_t() -> None:
+    data = _random_closes(320, 14, symbols=3)
+    full = compute_features(_frame(data))
+    for t in (150, 260, 319):
+        cut = _frame({s: v[: t + 1] for s, v in data.items()})
+        truncated = compute_features(cut)
+        day = _days(320)[t]
+        left = full.filter(pl.col("date") == day).sort("symbol", "feature_name")
+        right = truncated.filter(pl.col("date") == day).sort("symbol", "feature_name")
+        assert left.height > 0
+        assert left.equals(right)
+        # and in fact every row up to t is unchanged
+        assert (
+            full.filter(pl.col("date") <= day)
+            .sort("symbol", "date", "feature_name")
+            .equals(truncated.sort("symbol", "date", "feature_name"))
+        )
+
+
+@pytest.mark.leakage
+def test_a_planted_spike_after_asof_changes_nothing_at_asof() -> None:
+    data = _random_closes(320, 15, symbols=2)
+    t = 250
+    base = compute_features(_frame(data))
+    spiked = {s: [*v[: t + 1], *[x * 50 for x in v[t + 1 :]]] for s, v in data.items()}
+    after = compute_features(
+        _frame(spiked).with_columns(
+            pl.when(pl.col("date") > _days(320)[t])
+            .then(pl.col("turnover") * 1000)
+            .otherwise(pl.col("turnover"))
+            .alias("turnover")
+        )
+    )
+    cutoff = known_after(_days(320)[t])
+    view_base, view_after = FeatureView(base), FeatureView(after)
+    left = view_base.at(cutoff).sort("symbol", "date", "feature_name")
+    right = view_after.at(cutoff).sort("symbol", "date", "feature_name")
+    assert left.height > 0
+    assert left.equals(right)
+    assert not view_base.at(datetime(2030, 1, 1, tzinfo=UTC)).equals(
+        view_after.at(datetime(2030, 1, 1, tzinfo=UTC))
+    )  # the spike is visible once it is knowable
+
+
+def _rank_ic(wide: pl.DataFrame, feature: str, forward: str) -> float:
+    """Mean over days of the Spearman correlation between a feature and the next-day return."""
+    per_day = (
+        wide.drop_nulls([feature, forward])
+        .group_by("date")
+        .agg(
+            pl.corr(pl.col(feature).rank(), pl.col(forward).rank()).alias("ic"),
+            pl.len().alias("n"),
+        )
+        .filter(pl.col("n") >= 10)
+    )
+    return float(per_day["ic"].drop_nans().mean())  # type: ignore[arg-type]
+
+
+def _panel(seed: int, symbols: int = 40, days: int = 400) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Noise returns (no true edge), the features built from them, and the next-day return.
+
+    The next-day return of D is what a close-to-next-open decision at D is paid; here it is
+    close(D+1)/close(D)-1, the conservative stand-in for the open-to-open return.
+    """
+    closes = _random_closes(days, seed, symbols=symbols)
+    prices = _frame(closes)
+    feats = compute_features(prices)
+    wide = feats.pivot(on="feature_name", index=["symbol", "date"], values="value")
+    forward = prices.sort("symbol", "date").with_columns(
+        (pl.col("adj_close").shift(-1).over("symbol") / pl.col("adj_close") - 1).alias("fwd")
+    )
+    return wide.join(forward.select("symbol", "date", "fwd"), on=["symbol", "date"]), feats
+
+
+def _shift_forward(wide: pl.DataFrame, feature: str) -> pl.DataFrame:
+    """The simulated leak: the value of day D+1 is read at day D."""
+    return wide.sort("symbol", "date").with_columns(
+        pl.col(feature).shift(-1).over("symbol").alias(feature)
+    )
+
+
+@pytest.mark.leakage
+def test_shifting_features_one_day_forward_is_caught_by_the_reference_backtest() -> None:
+    """The ticket's canary. With noise returns an honest ret_1m has no edge (rank-IC near 0). The
+    same feature read one day early contains the very return it is paid on, so its rank-IC jumps.
+    A pipeline whose features were secretly shifted like that would show the jump; this asserts
+    the detector sees it."""
+    wide, _ = _panel(seed=21)
+    honest = _rank_ic(wide, "ret_1m", "fwd")
+    leaky = _rank_ic(_shift_forward(wide, "ret_1m"), "ret_1m", "fwd")
+    assert abs(honest) < 0.05
+    assert leaky - honest > 0.1  # about 1/sqrt(21) = 0.22 in theory
+
+
+@pytest.mark.leakage
+def test_lagging_the_honest_features_one_day_does_not_cost_or_win_anything_real() -> None:
+    """The other side of the canary: delaying honest features by a day must not change the edge
+    by more than noise (a big drop would mean the edge was leaked in the first place)."""
+    wide, _ = _panel(seed=22)
+    lagged = wide.sort("symbol", "date").with_columns(
+        pl.col("ret_1m").shift(1).over("symbol").alias("ret_1m")
+    )
+    assert abs(_rank_ic(lagged, "ret_1m", "fwd") - _rank_ic(wide, "ret_1m", "fwd")) < 0.05
+
+
+@pytest.mark.leakage
+def test_a_toy_long_only_backtest_wins_on_leaky_features_and_not_on_honest_ones() -> None:
+    """Top-decile long-only on next-day return: honest features earn about the average stock,
+    the shifted ones earn a clearly higher daily return."""
+    wide, _ = _panel(seed=23)
+
+    def top_decile_edge(frame: pl.DataFrame) -> float:
+        picked = (
+            frame.drop_nulls(["ret_1m", "fwd"])
+            .with_columns(
+                pl.col("ret_1m").rank().over("date").alias("r"), pl.len().over("date").alias("n")
+            )
+            .filter(pl.col("r") > pl.col("n") * 0.9)
+            .group_by("date")
+            .agg(pl.col("fwd").mean().alias("pick"))
+        )
+        market = frame.drop_nulls("fwd").group_by("date").agg(pl.col("fwd").mean().alias("mkt"))
+        joined = picked.join(market, on="date")
+        return float((joined["pick"] - joined["mkt"]).mean())  # type: ignore[arg-type]
+
+    honest = top_decile_edge(wide)
+    leaky = top_decile_edge(_shift_forward(wide, "ret_1m"))
+    assert abs(honest) < 0.002
+    assert leaky > 0.004
+
+
+# --------------------------------------------------------- the real build path
+
+
+def _store(data_dir: Path, rows: pl.DataFrame) -> None:
+    """Lay `rows` (date, symbol, series, close, turnover) out as the price store expects."""
+    full = rows.with_columns(
+        *(pl.lit(None, dtype=t).alias(n) for n, t in SCHEMA.items() if n not in rows.columns)
+    ).select(list(SCHEMA))
+    for year in sorted(rows["date"].dt.year().unique().to_list()):
+        write_year(data_dir, year, full.filter(pl.col("date").dt.year() == year))
+
+
+def _true_prices(n: int, start: date, seed: int) -> tuple[list[date], list[float]]:
+    days = [start + timedelta(days=i) for i in range(n)]
+    return days, _random_closes(n, seed)["S0"]
+
+
+def _split_adjuster(split_day: date) -> object:
+    """A fake `adjust` that halves every price before `split_day` once the split is inside the
+    frame (a point-in-time call: a frame that ends earlier has not seen the split)."""
+
+    def adjust(prices: pl.DataFrame) -> pl.DataFrame:
+        seen = prices["date"].max() >= split_day  # type: ignore[operator]
+        factor = pl.when((pl.col("date") < split_day) & seen).then(0.5).otherwise(1.0)
+        return prices.with_columns((pl.col("close") * factor).alias("adj_close"))
+
+    return adjust
+
+
+def _split_prices(days: list[date], closes: list[float], split_day: date) -> pl.DataFrame:
+    """Raw prices: the true level halves on `split_day` (a 2:1 split)."""
+    raw = [c if d < split_day else c / 2 for d, c in zip(days, closes, strict=True)]
+    return pl.DataFrame(
+        {"date": days, "symbol": "AAA", "series": "EQ", "close": raw, "turnover": 1e6}
+    )
+
+
+@pytest.mark.leakage
+def test_build_features_end_to_end_with_a_later_split(tmp_path: Path) -> None:
+    n = 900  # 2023-01-01 .. 2025-06-09: crosses the holdout start
+    days, closes = _true_prices(n, date(2023, 1, 1), seed=31)
+    split_day = days[500]
+    eq = _split_prices(days, closes, split_day)
+    other = eq.with_columns(
+        pl.lit("BE").alias("series"), pl.lit("BBB").alias("symbol"), pl.col("close") * 3
+    )
+    _store(tmp_path / "full", pl.concat([eq, other]))
+    report = build_features(tmp_path / "full", _split_adjuster(split_day))  # type: ignore[arg-type]
+
+    table = FeatureView.open(tmp_path / "full").at(datetime(2030, 1, 1, tzinfo=UTC))
+    assert set(table["symbol"]) == {"AAA"}  # only EQ
+    assert table["date"].max() < date(2025, 1, 1)  # nothing from the holdout
+    assert report.last_date == date(2024, 12, 31)
+    assert [p.name for p in report.files] == ["features_2023.parquet", "features_2024.parquet"]
+    assert all(p.exists() for p in report.files)
+    assert report.rows == table.height
+
+    # the split rescaled earlier levels, yet the stored features equal those of the true series
+    research = [(d, c) for d, c in zip(days, closes, strict=True) if d < date(2025, 1, 1)]
+    truth = compute_features(
+        pl.DataFrame(
+            {
+                "symbol": "AAA",
+                "date": [d for d, _ in research],
+                "adj_close": [c for _, c in research],
+                "turnover": 1e6,
+            }
+        )
+    )
+    key = ["symbol", "date", "feature_name"]
+    joined = table.join(truth, on=key, suffix="_t")
+    assert joined.height == table.height == truth.height
+    for left, right in zip(joined["value"], joined["value_t"], strict=True):
+        assert left == pytest.approx(right, rel=1e-9, abs=1e-9)
+
+    # features at D equal a build that only had data up to D (before and after the split)
+    for t in (400, 520, 700):
+        cut_dir = tmp_path / f"cut{t}"
+        _store(cut_dir, pl.concat([eq, other]).filter(pl.col("date") <= days[t]))
+        build_features(cut_dir, _split_adjuster(split_day))  # type: ignore[arg-type]
+        cut = FeatureView.open(cut_dir).at(datetime(2030, 1, 1, tzinfo=UTC))
+        day = days[t]
+        left = table.filter(pl.col("date") == day).sort(key)
+        right = cut.filter(pl.col("date") == day).sort(key)
+        assert left.height > 0
+        for a, b in zip(left["value"], right["value"], strict=True):
+            assert a == pytest.approx(b, rel=1e-9, abs=1e-9)
+
+
+# ------------------------------------------------------------------- renames
+
+
+def _two_spells(split: int, n: int, seed: int) -> pl.DataFrame:
+    closes = _random_closes(n, seed)["S0"]
+    return pl.DataFrame(
+        {
+            "symbol": ["OLD" if i < split else "NEW" for i in range(n)],
+            "security_key": "SEC1",
+            "date": _days(n),
+            "adj_close": closes,
+            "turnover": 1e6,
+        }
+    )
+
+
+def test_a_renamed_company_keeps_its_history_across_the_rename() -> None:
+    frame = _two_spells(split=200, n=400, seed=41)
+    table = compute_features(frame)
+    closes = frame["adj_close"].to_list()
+    t = 300  # 100 rows after the rename: only the old name's rows can fill a 12-month window
+    assert _value(table, "NEW", _days(400)[t], "ret_12m") == pytest.approx(
+        closes[t] / closes[t - 252] - 1
+    )
+    first = table.filter(pl.col("feature_name") == "ret_12m")["date"].min()
+    assert first == _days(400)[252]
+    assert set(table["symbol"]) == {"OLD", "NEW"}  # the label stays the name of the day
+    assert not table.select("symbol", "date", "feature_name").is_duplicated().any()
+
+
+def test_without_a_security_key_a_rename_still_splits_the_series() -> None:
+    """No key given (no security master): the symbol is the key, as before."""
+    frame = _two_spells(split=200, n=400, seed=41).drop("security_key")
+    table = compute_features(frame)
+    assert _value(table, "NEW", _days(400)[300], "ret_12m") is None
+
+
+def test_two_symbols_of_one_company_on_the_same_day_give_one_row() -> None:
+    """A company listed under two symbols at once (overlap): one series, the busier row wins."""
+    base = _two_spells(split=0, n=300, seed=42)
+    twin = base.with_columns(pl.lit("TWIN").alias("symbol"), pl.col("turnover") / 10)
+    table = compute_features(pl.concat([base, twin]))
+    assert not table.select("symbol", "date", "feature_name").is_duplicated().any()
+    assert set(table["symbol"]) == {"NEW"}
+    assert table.equals(compute_features(base))
+
+
+# ------------------------------------------------------------- crash safety
+
+
+def test_a_failed_build_leaves_the_previous_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days, closes = _true_prices(400, date(2023, 1, 1), seed=51)
+    _store(tmp_path, _split_prices(days, closes, date(2030, 1, 1)))
+    build_features(tmp_path, _split_adjuster(date(2030, 1, 1)))  # type: ignore[arg-type]
+    before = {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")}
+    assert before
+
+    calls = {"n": 0}
+    real = build_module.write_features
+
+    def flaky(*args: object, **kwargs: object) -> list[Path]:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(build_module, "write_features", flaky)
+    with pytest.raises(OSError, match="disk full"):
+        build_features(tmp_path, _split_adjuster(date(2030, 1, 1)))  # type: ignore[arg-type]
+    after = {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")}
+    assert after == before

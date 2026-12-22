@@ -317,6 +317,27 @@ def test_volume_moves_the_other_way() -> None:
     assert out["adj_volume"][0] == pytest.approx(10_000.0)
 
 
+def test_keep_key_returns_one_key_for_a_renamed_company() -> None:
+    old, new = (
+        _prices("OLD", 5),
+        _prices("NEW", 5).with_columns((pl.col("date") + pl.duration(days=5)).alias("date")),
+    )
+    history = pl.DataFrame(
+        {
+            "security_id": ["S1", "S1"],
+            "symbol": ["OLD", "NEW"],
+            "valid_from": [DAY0, DAY0 + timedelta(days=5)],
+            "valid_to": [DAY0 + timedelta(days=4), None],
+            "as_of": [DAY0, DAY0],
+        },
+        schema_overrides={"valid_to": pl.Date},
+    )
+    asof = DAY0 + timedelta(days=9)
+    out = ca.adjusted_prices(pl.concat([old, new]), _actions(), asof, history, keep_key=True)
+    assert out["security_key"].to_list() == ["S1"] * 10
+    assert "security_key" not in ca.adjusted_prices(old, _actions(), asof, history).columns
+
+
 def test_rows_after_asof_are_not_returned() -> None:
     out = ca.adjusted_prices(_prices(), _actions(), DAY0 + timedelta(days=4))
     assert out.height == 5

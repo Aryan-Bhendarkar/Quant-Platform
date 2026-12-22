@@ -775,6 +775,7 @@ def adjusted_prices(
     actions: pl.DataFrame,
     asof: date,
     history: pl.DataFrame | None = None,
+    keep_key: bool = False,
 ) -> pl.DataFrame:
     """`prices` up to `asof`, with the factors a backtest standing at `asof` may use.
 
@@ -782,7 +783,9 @@ def adjusted_prices(
     `adj_volume` (volume divided by the factor), `tr_factor` (price factor times the dividend
     factor) and `tr_close`. Only applied actions with `ex_date <= asof` and `as_of <= asof` count;
     the factor applies to rows strictly before the ex-date. Rows keep their order. With `history`
-    (the security master's symbol spells) a renamed company is one series.
+    (the security master's symbol spells) a renamed company is one series. `keep_key` also returns
+    that series' key as `security_key` (the security id, else the symbol): a company's rows under
+    its old and new names share one key.
 
     Point in time ONLY when called with the backtest's own `asof` (the decision day). One call at
     a late `asof` divides every earlier price LEVEL by the splits that came later: returns are
@@ -810,6 +813,8 @@ def adjusted_prices(
     out = out.with_columns(
         (pl.col("close").cast(pl.Float64) * pl.col("tr_factor")).alias("tr_close")
     )
+    if keep_key:
+        out = out.with_columns(pl.col("_key").alias("security_key"))
     return out.drop("_i", "_key", "_div")
 
 
