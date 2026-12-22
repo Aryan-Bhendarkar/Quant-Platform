@@ -227,6 +227,30 @@ def test_latest_gives_one_row_per_symbol_and_feature() -> None:
 
 
 @pytest.mark.leakage
+@pytest.mark.parametrize("method", ["at", "latest"])
+def test_symbol_and_feature_filters_only_narrow_the_point_in_time_result(method: str) -> None:
+    view = FeatureView(compute_features(_frame(_random_closes(300, 13, symbols=3))))
+    asof = date(2020, 10, 15)
+    query = getattr(view, method)
+    everything = query(asof)
+    symbol = everything["symbol"].min()
+    names = list(FEATURE_NAMES[:2])
+    keys = ["symbol", "date", "feature_name"]
+    for symbols, features in [([symbol], None), (None, names), ([symbol], names)]:
+        expected = everything
+        if symbols is not None:
+            expected = expected.filter(pl.col("symbol").is_in(symbols))
+        if features is not None:
+            expected = expected.filter(pl.col("feature_name").is_in(features))
+        narrowed = query(asof, symbols=symbols, feature_names=features)
+        assert 0 < narrowed.height < everything.height
+        assert narrowed.sort(keys).equals(expected.sort(keys))
+    # an empty list asks for nothing; only None means "no filter"
+    assert query(asof, symbols=[]).is_empty()
+    assert query(asof, feature_names=[]).is_empty()
+
+
+@pytest.mark.leakage
 def test_check_as_of_rejects_rows_stamped_before_the_close() -> None:
     table = compute_features(_frame(_random_closes(80, 12)))
     check_as_of(table)  # the honest table passes

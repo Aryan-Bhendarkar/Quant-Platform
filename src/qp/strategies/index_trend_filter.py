@@ -72,9 +72,7 @@ class IndexTrendFilter:
     def _risk_on(self, asof: datetime, features: FeatureView) -> bool | None:
         """None when the trend cannot be known at `asof`."""
         wanted = [self._ma_feature, self._return_feature]
-        rows = features.latest(asof).filter(
-            (pl.col("symbol") == self.risk_on) & pl.col("feature_name").is_in(wanted)
-        )
+        rows = features.latest(asof, symbols=[self.risk_on], feature_names=wanted)
         # both values, from the same session
         if rows.height != len(wanted) or rows["date"].n_unique() != 1:
             return None

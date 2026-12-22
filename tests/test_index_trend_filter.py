@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -18,6 +19,16 @@ from qp.strategies.index_trend_filter import MAX_STALE_DAYS, IndexTrendFilter
 
 START = date(2020, 1, 1)
 ON, OFF = "NIFTYBEES", "LIQUIDBEES"
+_EMPTY = compute_features(
+    pl.DataFrame(
+        schema={
+            "symbol": pl.String,
+            "date": pl.Date,
+            "adj_close": pl.Float64,
+            "turnover": pl.Float64,
+        }
+    )
+)
 
 
 def _day(i: int) -> date:
@@ -111,6 +122,40 @@ def test_stale_features_give_no_view() -> None:
     limit = known_after(_day(299 + MAX_STALE_DAYS))
     assert _held(strategy, view, limit) == OFF
     assert _held(strategy, view, limit + timedelta(days=1)) is None
+
+
+def test_features_from_different_sessions_give_no_view() -> None:
+    frame = pl.DataFrame(
+        {
+            "symbol": [ON] * 300,
+            "date": [_day(i) for i in range(300)],
+            "adj_close": [100.0] * 300,
+            "turnover": [1e6] * 300,
+        }
+    )
+    table = compute_features(frame)
+    # the newest 12-month return is missing, so it is one session behind the average
+    table = table.filter(~((pl.col("feature_name") == "ret_12m") & (pl.col("date") == _day(299))))
+    assert _held(IndexTrendFilter(), FeatureView(table), known_after(_day(299))) is None
+
+
+def test_only_the_rows_it_needs_are_asked_for() -> None:
+    asked: list[tuple[object, object]] = []
+
+    class Spy(FeatureView):
+        def latest(
+            self,
+            asof: date | datetime,
+            *,
+            symbols: Collection[str] | None = None,
+            feature_names: Collection[str] | None = None,
+        ) -> pl.DataFrame:
+            asked.append((symbols, feature_names))
+            return super().latest(asof, symbols=symbols, feature_names=feature_names)
+
+    strategy = IndexTrendFilter()
+    strategy.generate(known_after(_day(299)), strategy.symbols, Spy(pl.DataFrame(_EMPTY)))
+    assert asked == [([ON], ["ma200_dist", "ret_12m"])]
 
 
 def test_naive_asof_is_refused() -> None:

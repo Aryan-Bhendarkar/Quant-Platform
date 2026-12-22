@@ -28,7 +28,12 @@ Risk on if either is above zero.
 Real-data check: NOT passed. No notebook or plot; switch dates as text, from the signal at the last
 session of each week, 2005-2024. The first signal is 2006-01-06 (12-month warm-up).
 
-As stored (wrong from 2019-12-20 to 2020-10-09):
+Two windows are wrong in the stored data (checked per session against the split applied in memory):
+
+- Signal: wrong within sessions 2019-12-19..2020-10-01 (111 sessions differ, not all in the window).
+- Stored `ma200_dist` / `ret_12m`: wrong on sessions 2019-12-19..2020-12-18 (252 sessions).
+
+Weekly switch dates as stored (2019-12-20 OFF and 2020-10-09 ON are wrong):
 
 2006-01-06 ON, 2008-06-27 OFF, 2008-08-08 ON, 2008-09-05 OFF, 2009-04-24 ON, 2011-08-05 OFF,
 2012-02-03 ON, 2012-05-04 OFF, 2012-06-15 ON, 2012-07-27 OFF, 2012-08-03 ON, 2015-09-04 OFF,
