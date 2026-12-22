@@ -247,3 +247,7 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 - 2026-12-09: planning session (not Claude Code). Added ADR 0014, research notes, tickets
   P0-10…P0-15 and P1-11, `.mcp.json`, this handoff and `/continue`.
+
+## Update 2026-12-22 (parallel work)
+Three PRs wait for Aryan's merge click, each built by a sonnet builder, checked by an independent opus verifier, findings fixed: #34 P1-11 risk flags (partial; REG_IND history, price bands, results calendar not held), #35 P1-01 feature store (after merge run `qp features build` to refresh), #36 P0-19 NSE refusal (ADR 0021 proposed: block never expires until `qp data nse-clear`). Still open for Aryan: 2005-2025 holiday files (only 2026 found), owner-mode tickets P1-03/04/05/08, P0-20.
+
