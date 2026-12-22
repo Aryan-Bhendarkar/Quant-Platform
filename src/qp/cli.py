@@ -671,5 +671,33 @@ def daily(
     raise typer.Exit(outcome.exit_code)
 
 
+features_app = typer.Typer(help="Feature store (P1-01).", no_args_is_help=True)
+app.add_typer(features_app, name="features")
+
+
+@features_app.command("build")
+def features_build() -> None:
+    """Build the feature table for all research history (before the holdout)."""
+    import time  # noqa: PLC0415
+
+    from qp.data.corporate_actions import adjusted_prices, read_actions  # noqa: PLC0415
+    from qp.features.build import build_features  # noqa: PLC0415
+
+    data_dir = _data_dir()
+    history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
+    history = pl.read_parquet(history_file) if history_file.exists() else None
+    actions = read_actions(data_dir)
+    started = time.perf_counter()
+
+    def adjust(prices: pl.DataFrame) -> pl.DataFrame:
+        return adjusted_prices(prices, actions, prices["date"].max(), history)  # type: ignore[arg-type]
+
+    report = build_features(data_dir, adjust)
+    typer.echo(
+        f"{report.rows} rows, {report.symbols} symbols, {report.first_date}..{report.last_date}, "
+        f"{time.perf_counter() - started:.1f}s"
+    )
+
+
 if __name__ == "__main__":
     app()
