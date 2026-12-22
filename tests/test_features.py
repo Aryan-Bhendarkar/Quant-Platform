@@ -12,6 +12,10 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+import qp.features.build as build_module
+from qp.data.bhavcopy import SCHEMA
+from qp.data.store import write_year
+from qp.features.build import build_features
 from qp.features.compute import FEATURE_NAMES, FEATURE_VERSION, compute_features, known_after
 from qp.features.store import AsOfError, FeatureView, check_as_of, write_features
 
@@ -117,11 +121,18 @@ def test_warm_up_rows_are_absent_not_filled() -> None:
 
 
 def test_a_gap_in_a_symbol_does_not_borrow_from_another() -> None:
-    a = _random_closes(100, 5)["S0"]
-    b = [x * 7 for x in _random_closes(100, 6)["S0"]]
-    both = compute_features(_frame({"A": a, "B": b}))
-    alone = compute_features(_frame({"A": a}))
-    assert both.filter(pl.col("symbol") == "A").drop("symbol").equals(alone.drop("symbol"))
+    """B sorts second, so without a per-symbol window its first rows would read A's last rows.
+    B also has a real gap: windows count B's own stored rows, never calendar days."""
+    a = _random_closes(300, 5)["S0"]
+    b_days = [d for i, d in enumerate(_days(300)) if not 100 <= i < 110]
+    b_closes = [x * 7 for x in _random_closes(len(b_days), 6)["S0"]]
+    b = pl.DataFrame({"symbol": "B", "date": b_days, "adj_close": b_closes, "turnover": 1e6})
+    both = compute_features(pl.concat([_frame({"A": a}), b]))
+    alone = compute_features(b)
+    assert both.filter(pl.col("symbol") == "B").equals(alone)
+    first = alone.filter(pl.col("feature_name") == "ret_12m")["date"].min()
+    assert first == b_days[252]  # the 252nd stored row of B, not 252 calendar days
+    assert first == b_days[0] + timedelta(days=262)  # the 10-day gap is not counted
 
 
 @settings(max_examples=25, deadline=None)
@@ -370,3 +381,167 @@ def test_a_toy_long_only_backtest_wins_on_leaky_features_and_not_on_honest_ones(
     leaky = top_decile_edge(_shift_forward(wide, "ret_1m"))
     assert abs(honest) < 0.002
     assert leaky > 0.004
+
+
+# --------------------------------------------------------- the real build path
+
+
+def _store(data_dir: Path, rows: pl.DataFrame) -> None:
+    """Lay `rows` (date, symbol, series, close, turnover) out as the price store expects."""
+    full = rows.with_columns(
+        *(pl.lit(None, dtype=t).alias(n) for n, t in SCHEMA.items() if n not in rows.columns)
+    ).select(list(SCHEMA))
+    for year in sorted(rows["date"].dt.year().unique().to_list()):
+        write_year(data_dir, year, full.filter(pl.col("date").dt.year() == year))
+
+
+def _true_prices(n: int, start: date, seed: int) -> tuple[list[date], list[float]]:
+    days = [start + timedelta(days=i) for i in range(n)]
+    return days, _random_closes(n, seed)["S0"]
+
+
+def _split_adjuster(split_day: date) -> object:
+    """A fake `adjust` that halves every price before `split_day` once the split is inside the
+    frame (a point-in-time call: a frame that ends earlier has not seen the split)."""
+
+    def adjust(prices: pl.DataFrame) -> pl.DataFrame:
+        seen = prices["date"].max() >= split_day  # type: ignore[operator]
+        factor = pl.when((pl.col("date") < split_day) & seen).then(0.5).otherwise(1.0)
+        return prices.with_columns((pl.col("close") * factor).alias("adj_close"))
+
+    return adjust
+
+
+def _split_prices(days: list[date], closes: list[float], split_day: date) -> pl.DataFrame:
+    """Raw prices: the true level halves on `split_day` (a 2:1 split)."""
+    raw = [c if d < split_day else c / 2 for d, c in zip(days, closes, strict=True)]
+    return pl.DataFrame(
+        {"date": days, "symbol": "AAA", "series": "EQ", "close": raw, "turnover": 1e6}
+    )
+
+
+@pytest.mark.leakage
+def test_build_features_end_to_end_with_a_later_split(tmp_path: Path) -> None:
+    n = 900  # 2023-01-01 .. 2025-06-09: crosses the holdout start
+    days, closes = _true_prices(n, date(2023, 1, 1), seed=31)
+    split_day = days[500]
+    eq = _split_prices(days, closes, split_day)
+    other = eq.with_columns(
+        pl.lit("BE").alias("series"), pl.lit("BBB").alias("symbol"), pl.col("close") * 3
+    )
+    _store(tmp_path / "full", pl.concat([eq, other]))
+    report = build_features(tmp_path / "full", _split_adjuster(split_day))  # type: ignore[arg-type]
+
+    table = FeatureView.open(tmp_path / "full").at(datetime(2030, 1, 1, tzinfo=UTC))
+    assert set(table["symbol"]) == {"AAA"}  # only EQ
+    assert table["date"].max() < date(2025, 1, 1)  # nothing from the holdout
+    assert report.last_date == date(2024, 12, 31)
+    assert [p.name for p in report.files] == ["features_2023.parquet", "features_2024.parquet"]
+    assert all(p.exists() for p in report.files)
+    assert report.rows == table.height
+
+    # the split rescaled earlier levels, yet the stored features equal those of the true series
+    research = [(d, c) for d, c in zip(days, closes, strict=True) if d < date(2025, 1, 1)]
+    truth = compute_features(
+        pl.DataFrame(
+            {
+                "symbol": "AAA",
+                "date": [d for d, _ in research],
+                "adj_close": [c for _, c in research],
+                "turnover": 1e6,
+            }
+        )
+    )
+    key = ["symbol", "date", "feature_name"]
+    joined = table.join(truth, on=key, suffix="_t")
+    assert joined.height == table.height == truth.height
+    for left, right in zip(joined["value"], joined["value_t"], strict=True):
+        assert left == pytest.approx(right, rel=1e-9, abs=1e-9)
+
+    # features at D equal a build that only had data up to D (before and after the split)
+    for t in (400, 520, 700):
+        cut_dir = tmp_path / f"cut{t}"
+        _store(cut_dir, pl.concat([eq, other]).filter(pl.col("date") <= days[t]))
+        build_features(cut_dir, _split_adjuster(split_day))  # type: ignore[arg-type]
+        cut = FeatureView.open(cut_dir).at(datetime(2030, 1, 1, tzinfo=UTC))
+        day = days[t]
+        left = table.filter(pl.col("date") == day).sort(key)
+        right = cut.filter(pl.col("date") == day).sort(key)
+        assert left.height > 0
+        for a, b in zip(left["value"], right["value"], strict=True):
+            assert a == pytest.approx(b, rel=1e-9, abs=1e-9)
+
+
+# ------------------------------------------------------------------- renames
+
+
+def _two_spells(split: int, n: int, seed: int) -> pl.DataFrame:
+    closes = _random_closes(n, seed)["S0"]
+    return pl.DataFrame(
+        {
+            "symbol": ["OLD" if i < split else "NEW" for i in range(n)],
+            "security_key": "SEC1",
+            "date": _days(n),
+            "adj_close": closes,
+            "turnover": 1e6,
+        }
+    )
+
+
+def test_a_renamed_company_keeps_its_history_across_the_rename() -> None:
+    frame = _two_spells(split=200, n=400, seed=41)
+    table = compute_features(frame)
+    closes = frame["adj_close"].to_list()
+    t = 300  # 100 rows after the rename: only the old name's rows can fill a 12-month window
+    assert _value(table, "NEW", _days(400)[t], "ret_12m") == pytest.approx(
+        closes[t] / closes[t - 252] - 1
+    )
+    first = table.filter(pl.col("feature_name") == "ret_12m")["date"].min()
+    assert first == _days(400)[252]
+    assert set(table["symbol"]) == {"OLD", "NEW"}  # the label stays the name of the day
+    assert not table.select("symbol", "date", "feature_name").is_duplicated().any()
+
+
+def test_without_a_security_key_a_rename_still_splits_the_series() -> None:
+    """No key given (no security master): the symbol is the key, as before."""
+    frame = _two_spells(split=200, n=400, seed=41).drop("security_key")
+    table = compute_features(frame)
+    assert _value(table, "NEW", _days(400)[300], "ret_12m") is None
+
+
+def test_two_symbols_of_one_company_on_the_same_day_give_one_row() -> None:
+    """A company listed under two symbols at once (overlap): one series, the busier row wins."""
+    base = _two_spells(split=0, n=300, seed=42)
+    twin = base.with_columns(pl.lit("TWIN").alias("symbol"), pl.col("turnover") / 10)
+    table = compute_features(pl.concat([base, twin]))
+    assert not table.select("symbol", "date", "feature_name").is_duplicated().any()
+    assert set(table["symbol"]) == {"NEW"}
+    assert table.equals(compute_features(base))
+
+
+# ------------------------------------------------------------- crash safety
+
+
+def test_a_failed_build_leaves_the_previous_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days, closes = _true_prices(400, date(2023, 1, 1), seed=51)
+    _store(tmp_path, _split_prices(days, closes, date(2030, 1, 1)))
+    build_features(tmp_path, _split_adjuster(date(2030, 1, 1)))  # type: ignore[arg-type]
+    before = {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")}
+    assert before
+
+    calls = {"n": 0}
+    real = build_module.write_features
+
+    def flaky(*args: object, **kwargs: object) -> list[Path]:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(build_module, "write_features", flaky)
+    with pytest.raises(OSError, match="disk full"):
+        build_features(tmp_path, _split_adjuster(date(2030, 1, 1)))  # type: ignore[arg-type]
+    after = {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")}
+    assert after == before

@@ -690,7 +690,7 @@ def features_build() -> None:
     started = time.perf_counter()
 
     def adjust(prices: pl.DataFrame) -> pl.DataFrame:
-        return adjusted_prices(prices, actions, prices["date"].max(), history)  # type: ignore[arg-type]
+        return adjusted_prices(prices, actions, prices["date"].max(), history, keep_key=True)  # type: ignore[arg-type]
 
     report = build_features(data_dir, adjust)
     typer.echo(

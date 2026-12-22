@@ -26,4 +26,10 @@ Features are computed once, stored with the time they were known, and can't leak
 - `src/qp/features/{compute,store,build}.py`; `qp features build`. Convention: `as_of` = date D at
   16:30 IST (UTC timestamp); `FeatureView.at(date)` = 00:00 IST of that date (previous close in).
 - Only scale-free features are stored (returns, vol, MA distance); ADV uses unadjusted `turnover`.
-- Real data (2005-01-03..2024-12-31): 71,372,565 rows, 3,697 EQ symbols, 21 s.
+- Returns are PRICE returns by choice: splits and bonuses adjusted, dividends excluded.
+- Windows run on the company key (`adjusted_prices(..., keep_key=True)`), so a renamed company's
+  features continue across the rename; `symbol` is the label of the day. One row per (company,
+  date) is kept if a company holds two symbols at once. The build writes to a staging folder and
+  swaps it in, so a crash leaves the previous table.
+- Real data (2005-01-03..2024-12-31): 72,035,503 rows, 3,697 EQ symbols, 16 s, no duplicate
+  (symbol, date, feature_name).

@@ -9,6 +9,7 @@ The `asof` of that one call is the last research day: fine for the scale-free fe
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,10 @@ class BuildReport:
 
 
 def build_features(data_dir: Path, adjust: Adjust) -> BuildReport:
-    """Compute and write features for every EQ symbol in the research window."""
+    """Compute and write features for every EQ symbol in the research window.
+
+    The table is written to a staging folder and swapped in at the end, so a crash leaves the
+    previous table untouched. If `adjust` returns `security_key`, windows run on it."""
     raw = (
         research_prices(data_dir)
         .filter(pl.col("series") == "EQ")
@@ -42,16 +46,29 @@ def build_features(data_dir: Path, adjust: Adjust) -> BuildReport:
     if raw.is_empty():
         raise ValueError("no EQ prices before the holdout")
     adjusted = adjust(raw)
-    wide = compute_wide(adjusted.select("symbol", "date", "adj_close", "turnover"))
-    folder = data_dir / FOLDER
-    folder.mkdir(parents=True, exist_ok=True)
-    for old in folder.glob("features_*.parquet"):
-        old.unlink()
-    rows, files = 0, []
+    columns = ["symbol", "date", "adj_close", "turnover"]
+    if "security_key" in adjusted.columns:
+        columns.append("security_key")  # windows run on the company, so a rename is one series
+    wide = compute_wide(adjusted.select(columns))
+    final = data_dir / FOLDER
+    staging_root = data_dir / "features_building"
+    if staging_root.exists():
+        shutil.rmtree(staging_root)  # left by a crashed build
+    rows = 0
     for year in sorted(wide["date"].dt.year().unique().to_list()):
         part = to_long(wide.filter(pl.col("date").dt.year() == year))
         rows += part.height
-        files += write_features(part, data_dir, replace=False)
+        write_features(part, staging_root, replace=False)
+    # swap: the old table stays whole until the new one is complete
+    retired = data_dir / "features_old"
+    if retired.exists():
+        shutil.rmtree(retired)
+    if final.exists():
+        final.replace(retired)
+    (staging_root / FOLDER).replace(final)
+    shutil.rmtree(retired, ignore_errors=True)
+    shutil.rmtree(staging_root, ignore_errors=True)
+    files = sorted(final.glob("features_*.parquet"))
     return BuildReport(
         rows, wide["symbol"].n_unique(), wide["date"].min(), wide["date"].max(), files
     )

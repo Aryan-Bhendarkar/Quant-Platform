@@ -1,8 +1,20 @@
 """Feature definitions: pure functions from an adjusted price frame to the feature table.
 
-Input columns: `symbol`, `date`, `adj_close`, `turnover`. Windows count a symbol's own stored rows
-(trading days), never calendar days; a window that is not full gives no row (warm-up is absent,
-not filled). Every window looks backwards only, so a feature at D uses closes up to D.
+Input columns: `symbol`, `date`, `adj_close`, `turnover`, and optionally `security_key`. Windows
+count a security's own stored rows (trading days), never calendar days; a window that is not full
+gives no row (warm-up is absent, not filled). Every window looks backwards only, so a feature at D
+uses closes up to D.
+
+Windows run on `security_key` (the company, as `adjusted_prices(..., keep_key=True)` returns it),
+so a renamed company's features continue across the rename; `symbol` stays the output label (the
+name of the day). Without `security_key` the symbol is the key. If one company holds two symbols
+on the same day (overlap), one row per (key, date) is kept: the one with the larger turnover
+(then the larger symbol), so (symbol, date, feature_name) stays unique.
+
+Returns are PRICE returns, by choice: splits and bonuses are adjusted (`adj_close`), dividends
+are NOT (no `tr_close`). The momentum features are meant to read price momentum, and the
+dividend factor needs a price on the ex-date that is not always known; total-return features
+would be a new feature version.
 
 Scale-free features only. `adj_close` comes from ONE call of `adjusted_prices`, which at a late
 `asof` rescales earlier price LEVELS by later splits. A ratio of two closes of the same adjusted
@@ -47,29 +59,35 @@ def known_after(day: date) -> datetime:
 
 
 def compute_wide(adjusted: pl.DataFrame) -> pl.DataFrame:
-    """One row per symbol and date, one column per feature (null in warm-up)."""
+    """One row per security and date, one column per feature (null in warm-up)."""
+    keyed = adjusted.with_columns(
+        (pl.col("security_key") if "security_key" in adjusted.columns else pl.col("symbol"))
+        .cast(pl.String)
+        .alias("_key")
+    )
     frame = (
-        adjusted.select("symbol", "date", "adj_close", "turnover")
+        keyed.select("_key", "symbol", "date", "adj_close", "turnover")
         .filter(pl.col("adj_close").is_not_null() & (pl.col("adj_close") > 0))
-        .sort("symbol", "date")
+        .sort("_key", "date", "turnover", "symbol", descending=[False, False, True, True])
+        .unique(subset=["_key", "date"], keep="first", maintain_order=True)
     )
     close = pl.col("adj_close")
-    log_ret = (close / close.shift(1)).log().over("symbol")
+    log_ret = (close / close.shift(1)).log().over("_key")
     ann = math.sqrt(TRADING_DAYS_A_YEAR)
     exprs: list[pl.Expr] = []
     for label, n in _RET.items():
-        exprs.append((close / close.shift(n).over("symbol") - 1).alias(f"ret_{label}"))
+        exprs.append((close / close.shift(n).over("_key") - 1).alias(f"ret_{label}"))
         if label != "1m":
             exprs.append(
-                (close.shift(MONTH).over("symbol") / close.shift(n).over("symbol") - 1).alias(
+                (close.shift(MONTH).over("_key") / close.shift(n).over("_key") - 1).alias(
                     f"ret_{label}_skip1"
                 )
             )
     exprs += [
-        (log_ret.rolling_std(20, min_samples=20).over("symbol") * ann).alias("vol_20d"),
-        (log_ret.rolling_std(60, min_samples=60).over("symbol") * ann).alias("vol_60d"),
-        (close / close.rolling_mean(200, min_samples=200).over("symbol") - 1).alias("ma200_dist"),
-        pl.col("turnover").rolling_mean(20, min_samples=20).over("symbol").alias("adv_20d"),
+        (log_ret.rolling_std(20, min_samples=20).over("_key") * ann).alias("vol_20d"),
+        (log_ret.rolling_std(60, min_samples=60).over("_key") * ann).alias("vol_60d"),
+        (close / close.rolling_mean(200, min_samples=200).over("_key") - 1).alias("ma200_dist"),
+        pl.col("turnover").rolling_mean(20, min_samples=20).over("_key").alias("adv_20d"),
     ]
     return frame.with_columns(exprs).select("symbol", "date", *FEATURE_NAMES)
 
