@@ -117,7 +117,8 @@ Those are phase 1, and most of phase 1 is in the protected zone (needs owner mod
 
 ## Update 2026-12-21 late
 - Merged: #23 (tax ticket and sources; owner decision recorded: 10% gains use the Rs 1.25 lakh limit first, code change waits for owner mode), #24, #25, #26, #27, #28.
-- Scheduled task re-pointed to `A:\Quant Space\Quant Platform`. `.env` still names `QP_DATA_DIR=A:\qp-data` (the daily script printed it; I never read `.env`). A manual test run before the fix created a stray empty `A:\qp-data` (stopped; the real data was not touched). `run_daily.ps1` now prefers the data folder next to the repo and logs a warning. **Owner to do:** edit `.env` to `QP_DATA_DIR=A:\Quant Space\qp-data`, and delete the stray `A:\qp-data` (the tooling blocks me from deleting that path).
+- Scheduled task re-pointed to `A:\Quant Space\Quant Platform`. `.env` still names `QP_DATA_DIR=A:\qp-data` (the daily script printed it; I never read `.env`). A manual test run before the fix created a stray empty `A:\qp-data` (stopped; the real data was not touched). `run_daily.ps1` now prefers the data folder next to the repo and logs a warning. **Owner to do:** edit `.env` to `QP_DATA_DIR=A:\Quant Space\qp-data`, (the stray `A:\qp-data` folder no longer exists, checked 2026-12-22).
 - Branch protection is now ON for `main` (see docs/OWNER-MODE.md). Item 6 above is resolved.
 - Four stale git worktree registrations (old paths) were pruned; no files were removed.
 - Tests: 860 passed, 3 skipped on main after the merges (825 + 35 new).
+- 2026-12-22 update: Aryan fixed `QP_DATA_DIR` in `.env`. The 07:30 nightly run ended `status=0` (read from the log). The stray `A:\qp-data` is gone (checked). Review of PR #29 by a fresh risk/security reviewer: safe to merge; its findings on `owner_session.ps1` (owner mode stayed on in the launching window; unvalidated parameters) are fixed in this PR.
