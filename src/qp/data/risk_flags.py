@@ -1,5 +1,8 @@
 """Point-in-time risk flags from the daily REG_IND files (P1-11).
 
+The risk engine's entry point is `flagged_symbols`. `flags_at` only lists flagged rows, for
+reporting: a symbol absent from it is not proof of clear.
+
 One REG_IND file is one full snapshot of every security's surveillance state, published on day
 D. A flag read from it is *known* on D (`as_of`) and usable from the next session (`valid_from`),
 the same close-to-next-open rule as prices (ADR 0006). Each file replaces the one before, so a
@@ -10,7 +13,12 @@ at all (new, renamed, delisted) is *unknown*, never clear (`UnknownSymbols`).
 Values are the file's own: `100` means "not applicable" and is dropped; anything else (a GSM
 stage, an ASM stage, `0`/`1` marks) is kept verbatim as text. `Status` other than `A` (the file
 holds `S`) is a flag named `status`. Nothing here is guessed: a day with no file is "unknown",
-never "clear" (`FlagsUnavailable`). Staleness: for a query day, the newest snapshot must have been
+never "clear" (`FlagsUnavailable`).
+
+Reading fails closed. Every `REQUIRED` column must be there (a renamed one is an error), a
+duplicate header or a value in a "filler" column is an error, and a blank cell is the value
+"unknown", which counts as flagged. Each snapshot records which flag names it carried; asking for
+any other name raises `UnknownFlags`. Staleness: for a query day, the newest snapshot must have been
 published on or after the NSE session before the last session on or before that day, i.e. at most
 the one file for the previous session; a weekend or holiday gap is fine, a missed session is not.
 
@@ -18,6 +26,8 @@ Not sourced here, and not held as of 2026-12-22: price bands, pledge percentages
 (board meeting) calendar. See docs/tickets/P1-11.
 """
 
+import hashlib
+import os
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -47,9 +57,11 @@ SNAPSHOT_SCHEMA: Final = {
     "valid_from": pl.Date,
     "source": pl.Utf8,
     "symbols": pl.List(pl.Utf8),  # every symbol in the file, flagged or not
+    "flags": pl.List(pl.Utf8),  # every flag name the file carried, raised or not
+    "digest": pl.Utf8,  # of this snapshot's flagged rows, to reject files from two builds
 }
 
-# REG_IND column (lower case) -> flag name. Columns not listed and not "filler*" get a slug.
+# REG_IND column (lower case) -> flag name. All are required. Other columns get a slug.
 FLAG_NAMES: Final = {
     "gsm": "gsm_stage",
     "long_term_additional_surveillance_measure (long term asm)": "asm_long_term",
@@ -69,8 +81,10 @@ FLAG_NAMES: Final = {
     "company has failed to pay annual listing fee": "listing_fee_unpaid",
     "derivative contracts in the scrip to be moved out of f and o": "out_of_fo",
 }
-IDENTITY: Final = {"scripcode", "symbol", "nse exclusive", "status", "series"}
+REQUIRED: Final = ("symbol", "series", "status", *FLAG_NAMES)
+IGNORED: Final = {"scripcode", "nse_exclusive"}  # identity, not flags
 ACTIVE_STATUS: Final = "A"
+UNKNOWN: Final = "unknown"  # the value of a blank cell
 
 
 class RiskFlagError(Exception):
@@ -89,6 +103,16 @@ class UnknownSymbols(FlagsUnavailable):
         self.symbols = symbols
 
 
+class UnknownFlags(FlagsUnavailable):
+    """Flag names asked about that the snapshot in force did not carry: unknown, not clear."""
+
+    def __init__(self, names: set[str], asof: date) -> None:
+        super().__init__(
+            f"flag name(s) not carried by the REG_IND snapshot in force on {asof}: {sorted(names)}"
+        )
+        self.names = names
+
+
 @dataclass(frozen=True)
 class Snapshot:
     as_of: date
@@ -96,6 +120,7 @@ class Snapshot:
     source: str
     rows: pl.DataFrame
     symbols: frozenset[str]
+    flags: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -108,6 +133,40 @@ def _slug(column: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", column.lower()).strip("_")
 
 
+def _read(path: Path) -> pl.DataFrame:
+    """The cells of one file, stripped, blank as null, columns named by flag (or identity) name.
+
+    "filler" columns are dropped once shown to be empty.
+    """
+    try:
+        raw = pl.read_csv(path, has_header=False, infer_schema_length=0, encoding="utf8-lossy")
+    except pl.exceptions.PolarsError as error:
+        raise RiskFlagError(f"{path.name}: not a readable CSV: {error}") from error
+    headers = [(cell or "").lstrip("\ufeff").strip() for cell in raw.row(0)]
+    cells = raw.slice(1).select(
+        pl.when(pl.col(column).str.strip_chars() != "")
+        .then(pl.col(column).str.strip_chars())
+        .alias(column)
+        for column in raw.columns
+    )
+    present = {header.lower() for header in headers}
+    missing = [column for column in REQUIRED if column not in present]
+    if missing:
+        raise RiskFlagError(f"{path.name}: missing column(s): {missing}")
+    keep: dict[str, str] = {}  # name -> column in `cells`
+    for header, column in zip(headers, cells.columns, strict=True):
+        lower = header.lower()
+        if not lower or lower.startswith("filler"):
+            if cells[column].count():
+                raise RiskFlagError(f"{path.name}: column {header!r} should be empty but is not")
+            continue
+        name = FLAG_NAMES.get(lower) or _slug(lower)
+        if name in keep:
+            raise RiskFlagError(f"{path.name}: duplicate column {header!r} ({name})")
+        keep[name] = column
+    return cells.select(pl.col(column).alias(name) for name, column in keep.items())
+
+
 def parse_reg_ind(path: Path, *, next_session: Callable[[date], date]) -> Snapshot:
     """The flagged rows of one REG_IND file. `next_session(D)` is the first session after D."""
     match = NAME.match(path.name)
@@ -117,38 +176,21 @@ def parse_reg_ind(path: Path, *, next_session: Callable[[date], date]) -> Snapsh
         day = datetime.strptime(match[1], "%d%m%y").date()  # noqa: DTZ007
     except ValueError as error:
         raise RiskFlagError(f"{path.name}: the date in the name is not a date") from error
-    frame = pl.read_csv(path, infer_schema_length=0, encoding="utf8-lossy")
-    by_lower = {name.strip().lower(): name for name in frame.columns}
-    if not {"symbol", "series", "gsm"} <= by_lower.keys():
-        raise RiskFlagError(f"{path.name}: needs Symbol, Series and GSM columns")
+    frame = _read(path)
+    if frame["symbol"].null_count():
+        raise RiskFlagError(f"{path.name}: a row has no Symbol")
     valid_from = next_session(day)
-    symbol, series = by_lower["symbol"], by_lower["series"]
-    parts: list[pl.DataFrame] = []
-    for lower, column in by_lower.items():
-        if lower in IDENTITY or lower.startswith("filler"):
-            continue
-        parts.append(
-            frame.select(
-                pl.col(symbol).str.strip_chars().alias("symbol"),
-                pl.lit(FLAG_NAMES.get(lower, _slug(lower))).alias("flag"),
-                pl.col(column).str.strip_chars().alias("value"),
-            ).filter(pl.col("value").is_not_null() & (pl.col("value") != NOT_APPLICABLE))
-        )
-    if "status" in by_lower:
-        parts.append(
-            frame.select(
-                pl.col(symbol).str.strip_chars().alias("symbol"),
-                pl.lit("status").alias("flag"),
-                pl.col(by_lower["status"]).str.strip_chars().fill_null("unknown").alias("value"),
-            ).filter(pl.col("value") != ACTIVE_STATUS)
-        )
-    parts.append(
+    # column -> the value that means "nothing to flag"
+    normal = {"status": ACTIVE_STATUS, "series": NORMAL_SERIES}
+    names = [name for name in frame.columns if name != "symbol" and name not in IGNORED]
+    parts = [
         frame.select(
-            pl.col(symbol).str.strip_chars().alias("symbol"),
-            pl.lit("series").alias("flag"),
-            pl.col(series).str.strip_chars().alias("value"),
-        ).filter(pl.col("value").is_not_null() & (pl.col("value") != NORMAL_SERIES))
-    )
+            "symbol",
+            pl.lit(name).alias("flag"),
+            pl.col(name).fill_null(UNKNOWN).alias("value"),
+        ).filter(pl.col("value") != normal.get(name, NOT_APPLICABLE))
+        for name in names
+    ]
     rows = (
         pl.concat(parts)
         .with_columns(
@@ -160,8 +202,20 @@ def parse_reg_ind(path: Path, *, next_session: Callable[[date], date]) -> Snapsh
         .cast(ROW_SCHEMA)  # type: ignore[arg-type]
         .sort(["symbol", "flag"])
     )
-    symbols = frozenset(frame[symbol].str.strip_chars().drop_nulls().to_list())
-    return Snapshot(as_of=day, valid_from=valid_from, source=path.name, rows=rows, symbols=symbols)
+    return Snapshot(
+        as_of=day,
+        valid_from=valid_from,
+        source=path.name,
+        rows=rows,
+        symbols=frozenset(frame["symbol"].to_list()),
+        flags=frozenset(names),
+    )
+
+
+def _digest(rows: pl.DataFrame) -> str:
+    """A fingerprint of one snapshot's flagged rows, independent of their order."""
+    ordered = sorted(rows.select(list(ROW_SCHEMA)).rows())
+    return hashlib.sha256(repr(ordered).encode("utf-8")).hexdigest()
 
 
 def build(data_dir: Path, *, next_session: Callable[[date], date]) -> RiskFlags:
@@ -183,26 +237,47 @@ def build(data_dir: Path, *, next_session: Callable[[date], date]) -> RiskFlags:
                 "valid_from": [s.valid_from for s in snaps],
                 "source": [s.source for s in snaps],
                 "symbols": [sorted(s.symbols) for s in snaps],
+                "flags": [sorted(s.flags) for s in snaps],
+                "digest": [_digest(s.rows) for s in snaps],
             },
             schema=SNAPSHOT_SCHEMA,  # type: ignore[arg-type]
         ),
     )
 
 
+def _write(frame: pl.DataFrame, target: Path) -> None:
+    temporary = target.with_name(target.name + ".tmp")
+    frame.write_parquet(temporary)
+    os.replace(temporary, target)  # atomic: a crash leaves the old file intact
+
+
 def save(flags: RiskFlags, data_dir: Path) -> None:
+    """Rows first, snapshots last; `load` rejects a pair left over from an interrupted save."""
     (data_dir / ROWS_FILE).parent.mkdir(parents=True, exist_ok=True)
-    flags.rows.write_parquet(data_dir / ROWS_FILE)
-    flags.snapshots.write_parquet(data_dir / SNAPSHOTS_FILE)
+    _write(flags.rows, data_dir / ROWS_FILE)
+    _write(flags.snapshots, data_dir / SNAPSHOTS_FILE)
 
 
 def load(data_dir: Path) -> RiskFlags:
+    """The saved flags, or `FlagsUnavailable` if absent, unreadable or not from one build."""
+    rebuild = "run `qp data flags`"
     try:
-        return RiskFlags(
-            rows=pl.read_parquet(data_dir / ROWS_FILE),
-            snapshots=pl.read_parquet(data_dir / SNAPSHOTS_FILE),
-        )
+        rows = pl.read_parquet(data_dir / ROWS_FILE)
+        snapshots = pl.read_parquet(data_dir / SNAPSHOTS_FILE)
     except FileNotFoundError as error:
-        raise FlagsUnavailable("risk flags not built: run `qp data flags`") from error
+        raise FlagsUnavailable(f"risk flags not built: {rebuild}") from error
+    except (OSError, pl.exceptions.PolarsError) as error:
+        raise FlagsUnavailable(f"risk flags unreadable ({error}): {rebuild}") from error
+    if dict(rows.schema) != ROW_SCHEMA or dict(snapshots.schema) != SNAPSHOT_SCHEMA:
+        raise FlagsUnavailable(f"risk flags are in an old or wrong format: {rebuild}")
+    dates = snapshots["as_of"].to_list()
+    matches = set(rows["as_of"].to_list()) <= set(dates) and all(
+        _digest(rows.filter(pl.col("as_of") == as_of)) == digest
+        for as_of, digest in zip(dates, snapshots["digest"].to_list(), strict=True)
+    )
+    if not matches:
+        raise FlagsUnavailable(f"risk flag rows and snapshots are from different builds: {rebuild}")
+    return RiskFlags(rows=rows, snapshots=snapshots)
 
 
 def _newest(
@@ -240,8 +315,9 @@ def flags_at(
     A snapshot published on D is invisible on D and earlier. Raises `FlagsUnavailable` if there is
     none, or if it was published before the session preceding the last session on or before
     `asof` (staleness is measured from `as_of`, using the NSE calendar's two callables).
-    Only flagged rows are returned: a symbol missing here is clear *only if* it is in the
-    snapshot's symbol list; use `flagged_symbols`, which checks that.
+    For reporting only. Only flagged rows are returned, so a symbol absent from the result is not
+    proof that it is clear: it may be missing from the snapshot altogether. Decisions use
+    `flagged_symbols`, which checks that.
     """
     newest = _newest(flags, asof, next_session=next_session, previous_session=previous_session)
     return flags.rows.filter(pl.col("as_of") == newest["as_of"][0])
@@ -256,12 +332,18 @@ def flagged_symbols(
     next_session: Callable[[date], date],
     previous_session: Callable[[date], date],
 ) -> set[str]:
-    """Those of `universe` carrying any of the named flags on `asof`.
+    """Those of `universe` carrying any of the named flags on `asof`: the risk engine's entry point.
 
-    Raises `UnknownSymbols` (a `FlagsUnavailable`) if any symbol of `universe` is not in the
-    snapshot in force: unknown is never treated as clear.
+    `names` are flag names (`FLAG_NAMES` values, "status", "series", or the slug of a newer
+    column), not REG_IND headers. A blank cell counts as flagged. Raises `FlagsUnavailable` when
+    the answer is unknown, never treating it as clear: no fresh snapshot; `UnknownFlags` for no
+    names or a name the snapshot in force did not carry; `UnknownSymbols` for a symbol of
+    `universe` that is not in it.
     """
     newest = _newest(flags, asof, next_session=next_session, previous_session=previous_session)
+    unknown_names = names - set(newest["flags"][0].to_list())
+    if unknown_names or not names:
+        raise UnknownFlags(unknown_names, asof)
     known = set(newest["symbols"][0].to_list())
     wanted = set(universe)
     if wanted - known:
