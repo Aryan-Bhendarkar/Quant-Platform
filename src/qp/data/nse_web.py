@@ -382,7 +382,13 @@ def _check_body(url: str, destination: Path, size: int) -> None:
     as small HTML documents with status 200, so size and magic bytes decide, not the status."""
     if size < MIN_BODY_BYTES:
         raise _blocked(url, f"the body is {size} bytes, below {MIN_BODY_BYTES} (a block page?)")
-    expected = MAGIC_BYTES.get(Path(urlsplit(url).path).suffix.lower())
+    suffix = Path(urlsplit(url).path).suffix.lower()
+    if suffix == ".csv":
+        with destination.open("rb") as handle:
+            head = handle.read(512).removeprefix(b"\xef\xbb\xbf").lstrip()
+        if head.startswith((b"<", b"{")):
+            raise _blocked(url, "the body is a page or an error message, not a CSV file")
+    expected = MAGIC_BYTES.get(suffix)
     if expected is None:
         return
     with destination.open("rb") as handle:
@@ -570,10 +576,12 @@ def fetch(
     *,
     name: str | None = None,
     now: datetime | None = None,
+    check: Callable[[Path], None] | None = None,
 ) -> Path:
     """Download `url` into the NSE cache and return the file, or return it without a request if
     we already hold it (ADR 0017 clause 4). Every download appends a manifest row, so a run is
-    auditable afterwards: which file, from which URL, which hash, when."""
+    auditable afterwards: which file, from which URL, which hash, when. `check` sees a new
+    download before it is kept; if it raises, nothing is stored."""
     name = name or Path(urlsplit(url).path).name
     folder = raw_dir(data_dir)
     target = _cache_target(folder, name, url)
@@ -583,6 +591,8 @@ def fetch(
     partial = target.with_name(target.name + ".part")
     try:
         digest, size = transport.download(url, partial)
+        if check is not None:
+            check(partial)
     except BaseException:
         partial.unlink(missing_ok=True)
         raise

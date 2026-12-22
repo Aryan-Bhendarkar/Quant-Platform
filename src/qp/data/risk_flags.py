@@ -18,6 +18,7 @@ Not sourced here, and not held as of 2026-12-22: price bands, pledge percentages
 (board meeting) calendar. See docs/tickets/P1-11.
 """
 
+import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -33,6 +34,8 @@ ROWS_FILE: Final = Path("reference") / "risk_flags.parquet"
 SNAPSHOTS_FILE: Final = Path("reference") / "risk_flag_snapshots.parquet"
 NAME: Final = re.compile(r"^REG_IND(\d{6})\.csv$", re.I)
 NORMAL_SERIES: Final = "EQ"
+# {file name: last date NSE answered "not published"}, written by `qp.data.reg_ind`
+MISSES: Final = "not_published.json"
 
 ROW_SCHEMA: Final = {
     "symbol": pl.Utf8,
@@ -108,8 +111,28 @@ def _slug(column: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", column.lower()).strip("_")
 
 
-def parse_reg_ind(path: Path, *, next_session: Callable[[date], date]) -> Snapshot:
-    """The flagged rows of one REG_IND file. `next_session(D)` is the first session after D."""
+def read_misses(data_dir: Path) -> dict[str, date]:
+    """When each REG_IND file was last found not published yet."""
+    path = data_dir / REG_IND_DIR / MISSES
+    if not path.exists():
+        return {}
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        return {name: date.fromisoformat(day) for name, day in record.items()}
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise RiskFlagError(f"{path} is unreadable: {error}") from error
+
+
+def parse_reg_ind(
+    path: Path,
+    *,
+    next_session: Callable[[date], date],
+    missing_on: date | None = None,
+) -> Snapshot:
+    """The flagged rows of one REG_IND file. `next_session(D)` is the first session after D.
+
+    `missing_on` is the last date the file was seen to be unpublished: if that is after D, the
+    flags are usable only from the session after it, never from the earlier date."""
     match = NAME.match(path.name)
     if match is None:
         raise RiskFlagError(f"not a REG_IND<ddmmyy>.csv file name: {path.name}")
@@ -121,7 +144,7 @@ def parse_reg_ind(path: Path, *, next_session: Callable[[date], date]) -> Snapsh
     by_lower = {name.strip().lower(): name for name in frame.columns}
     if not {"symbol", "series", "gsm"} <= by_lower.keys():
         raise RiskFlagError(f"{path.name}: needs Symbol, Series and GSM columns")
-    valid_from = next_session(day)
+    valid_from = next_session(max(day, missing_on or day))
     symbol, series = by_lower["symbol"], by_lower["series"]
     parts: list[pl.DataFrame] = []
     for lower, column in by_lower.items():
@@ -170,8 +193,10 @@ def build(data_dir: Path, *, next_session: Callable[[date], date]) -> RiskFlags:
     files = sorted(p for p in folder.glob("*.csv") if NAME.match(p.name)) if folder.is_dir() else []
     if not files:
         raise FlagsUnavailable(f"no REG_IND files under {folder}")
+    misses = read_misses(data_dir)
     snaps = sorted(
-        (parse_reg_ind(p, next_session=next_session) for p in files), key=lambda s: s.as_of
+        (parse_reg_ind(p, next_session=next_session, missing_on=misses.get(p.name)) for p in files),
+        key=lambda s: s.as_of,
     )
     if len({s.as_of for s in snaps}) != len(snaps):
         raise RiskFlagError("two REG_IND files for the same day")

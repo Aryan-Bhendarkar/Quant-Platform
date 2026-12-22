@@ -175,6 +175,7 @@ def default_steps(
     previous_session: Callable[[date], date] | None = None,
     latest: Callable[[], date] | None = None,
     official: Callable[[date], None] | None = None,
+    risk_flags: Callable[[date], None] | None = None,
 ) -> list[Step]:
     """`sessions_through(day)` gives `day` and every later completed session, so one SmartAPI
     request per symbol covers a whole catch-up."""
@@ -212,9 +213,12 @@ def default_steps(
 
     checking = nse is not None and previous_session is not None
     fetching = [Step("official_bhavcopy", official, needs=("health_check",))] if official else []
+    # nothing needs the flags yet, and a fault in them must not hold back prices
+    flagging = [Step("risk_flags", risk_flags, needs=("health_check",))] if risk_flags else []
     return [
         Step("health_check", health_check),
         *fetching,
+        *flagging,
         Step(
             "market_data",
             market_data,

@@ -677,6 +677,11 @@ def daily(
             official=official_bhavcopy.step(
                 Path(data_dir), previous_session=calendar.previous_session
             ),
+            risk_flags=nse_files.reg_ind_step(
+                Path(data_dir),
+                previous_session=calendar.previous_session,
+                next_session=calendar.next_session,
+            ),
         ),
         max_pending=max_pending_sessions(),
         notify=notify.telegram,
