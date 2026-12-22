@@ -63,6 +63,13 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
+- 2026-12-22 (lead, end of run): **Merged to main (admin-merge, owner authorised):** #29 docs and owner_session hardening, #30 P0-05 corporate actions / adjusted prices, #31 P0-23 tax (cess, loss netting, 10%-first exemption; protected code identical to the owner session's signed-off diff). 1039 tests pass on the merged result. Branch protection is ON: every other PR waits for Aryan's click.
+  - **Rule 5 accepted by owner (conditional on no harm to backtests):** 2025-26 facts only rescale units and route old actions to their company (reviewed at 5 asof dates). See the P0-05 ticket.
+  - **Owner mode:** Aryan runs `scripts\windows\owner_session.ps1 -Ticket <id>` himself for protected tickets (P1-03 is in progress in `A:\Quant Space\qp-owner-3`; do not touch its files). Protected: P1-03, P1-04, P1-05, P1-08, P0-20, survivor-only gate proposal (docs/proposals/2026-12-21-survivor-only-gate.md).
+  - **Parallel unprotected work, one git worktree + branch + PR per ticket, each needs a fresh opus verifier before the PR** (`.claude/agents/verifier.md`; restart the session so the named agents load): P1-01 feature store; P1-11 risk-flag data; P0-19 keep an NSE refusal. Blocked for lack of data: P0-08 (no Nifty 200 membership held), `qp data check` (no NSE holiday lists 2005-2025; only 2026 held), 1,615 unexplained >40% moves and 548 inferred rows need the owner.
+  - **Open for Aryan:** holiday lists 2005-2025 (location?), the two emails in docs/owner-downloads.md, a real Angel One contract note, P1-03's 2018-01-31 close decision, merge new PRs.
+  - Procedure that worked: sonnet builder in background with a self-contained brief -> lead re-runs `scripts\windows\check.ps1` -> opus verifier on the uncommitted diff -> narrow fix pass -> lead spot-checks real rows -> commit, push, PR. Max 3 verifier rounds. Never weaken a test; mark unverified things unverified.
+
 - 2026-12-22 (owner mode): **P0-23 to review.** `tax()` adds the 4% cess (`total_tax_with_cess`),
   nets losses across 2024-07-23 and uses the exemption on 10% gains first. Owner to decide: a
   short-term loss is not set off against a long-term gain (overstates tax). Sales from 2026-04-01
