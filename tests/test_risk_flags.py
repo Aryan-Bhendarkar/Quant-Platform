@@ -18,11 +18,47 @@ HEADER = (
 )
 
 
+# The other columns the parser requires, "not applicable" in every row built by `_file`.
+REST = [
+    "Default",
+    "ICA",
+    "Unsolicited_SMS",
+    "Add-on_PB",
+    "Total Pledge",
+    "Social Media Platforms",
+    "Loss making",
+    "The Overall encumbered share in the scrip is more than 50 Percent.",
+    "Company has failed to pay Annual listing fee",
+    "Derivative contracts in the scrip to be moved out of F and O",
+]
+COLUMNS = [*HEADER.split(","), *REST]
+
+
 def _file(folder: Path, day: str, rows: list[str]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"REG_IND{day}.csv"
-    path.write_text("\n".join([HEADER, *rows]) + "\n", encoding="utf-8")
+    padded = [",".join([row, *["100"] * len(REST)]) for row in rows]
+    path.write_text("\n".join([",".join(COLUMNS), *padded]) + "\n", encoding="utf-8")
     return path
+
+
+def _raw(folder: Path, columns: list[str], rows: list[list[str]]) -> Path:
+    path = folder / "REG_IND081226.csv"
+    lines = [",".join(f'"{cell}"' for cell in line) for line in [columns, *rows]]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _row(columns: list[str], **cells: str) -> list[str]:
+    plain = {
+        "ScripCode": "NA",
+        "Symbol": "AAA",
+        "Nse Exclusive": "N",
+        "Status": "A",
+        "Series": "EQ",
+        "Filler4": "",
+    }
+    return [cells.get(c, plain.get(c, "100")) for c in columns]
 
 
 def _next(day: date) -> date:
@@ -193,3 +229,128 @@ def test_cli_flags_on_tmp_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert (tmp_path / rf.SNAPSHOTS_FILE).exists()
     stale = CliRunner().invoke(app, ["data", "flags", "--asof", "2026-12-11"])
     assert stale.exit_code == 1
+
+
+@pytest.mark.parametrize("column", ["Symbol", "Series", "Status", "GSM", *rf.FLAG_NAMES])
+def test_missing_or_renamed_required_column_raises(tmp_path: Path, column: str) -> None:
+    lower = column.lower()
+    missing = [c for c in COLUMNS if c.lower() != lower]
+    assert len(missing) == len(COLUMNS) - 1
+    for columns in (missing, [*missing, f"{column} (new)"]):
+        path = _raw(tmp_path, columns, [_row(columns)])
+        with pytest.raises(rf.RiskFlagError):
+            rf.parse_reg_ind(path, next_session=_next)
+
+
+@pytest.mark.parametrize("column", ["GSM", "Pledge", "Loss making", "Series", "Status"])
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_blank_known_cell_is_unknown_not_clear(tmp_path: Path, column: str, blank: str) -> None:
+    path = _raw(tmp_path, COLUMNS, [_row(COLUMNS, **{column: blank})])
+    rows = rf.parse_reg_ind(path, next_session=_next).rows
+    name = rf.FLAG_NAMES.get(column.lower(), column.lower())
+    assert [(r["symbol"], r["flag"], r["value"]) for r in rows.iter_rows(named=True)] == [
+        ("AAA", name, "unknown")
+    ]
+
+
+def test_blank_symbol_raises(tmp_path: Path) -> None:
+    path = _raw(tmp_path, COLUMNS, [_row(COLUMNS, Symbol=" ")])
+    with pytest.raises(rf.RiskFlagError):
+        rf.parse_reg_ind(path, next_session=_next)
+
+
+def test_row_with_too_many_cells_raises(tmp_path: Path) -> None:
+    path = _raw(tmp_path, COLUMNS, [[*_row(COLUMNS), "1"]])
+    with pytest.raises(rf.RiskFlagError):
+        rf.parse_reg_ind(path, next_session=_next)
+
+
+def test_filler_column_holding_a_value_raises(tmp_path: Path) -> None:
+    path = _raw(tmp_path, COLUMNS, [_row(COLUMNS), _row(COLUMNS, Symbol="BBB", Filler4="1")])
+    with pytest.raises(rf.RiskFlagError, match="Filler4"):
+        rf.parse_reg_ind(path, next_session=_next)
+
+
+@pytest.mark.parametrize("extra", ["GSM", " gsm ", "gsm_stage", "STATUS", "Symbol"])
+def test_duplicate_normalised_header_raises(tmp_path: Path, extra: str) -> None:
+    columns = [*COLUMNS, extra]
+    path = _raw(tmp_path, columns, [[*_row(COLUMNS), "100"]])
+    with pytest.raises(rf.RiskFlagError, match="duplicate"):
+        rf.parse_reg_ind(path, next_session=_next)
+
+
+@pytest.mark.parametrize("names", [{"gsm"}, {"gsm_stage", "nope"}, {"new_measure"}, set()])
+def test_flag_name_not_carried_by_the_snapshot_raises(tmp_path: Path, names: set[str]) -> None:
+    flags = _flags(tmp_path)
+    with pytest.raises(rf.UnknownFlags) as caught:
+        rf.flagged_symbols(flags, date(2026, 12, 9), names, universe={"AAA"}, **CAL)
+    assert isinstance(caught.value, rf.FlagsUnavailable)
+
+
+def test_every_carried_name_is_accepted(tmp_path: Path) -> None:
+    flags = _flags(tmp_path)
+    names = {*rf.FLAG_NAMES.values(), "status", "series"}
+    got = rf.flagged_symbols(flags, date(2026, 12, 9), names, universe={"AAA", "BBB"}, **CAL)
+    assert got == {"BBB"}
+
+
+def test_new_column_is_a_name_only_for_snapshots_that_carry_it(tmp_path: Path) -> None:
+    folder = tmp_path / "raw" / "surveillance" / "reg_ind"
+    folder.mkdir(parents=True)
+    columns = [*COLUMNS, "New Measure"]
+    _raw(folder, columns, [[*_row(COLUMNS), "1"]])
+    _file(folder, "091226", [ROWS[0]])
+    flags = rf.build(tmp_path, next_session=_next)
+    ask = {"names": {"new_measure"}, "universe": {"AAA"}, **CAL}
+    assert rf.flagged_symbols(flags, date(2026, 12, 9), **ask) == {"AAA"}
+    with pytest.raises(rf.UnknownFlags):
+        rf.flagged_symbols(flags, date(2026, 12, 10), **ask)
+
+
+@pytest.mark.parametrize("stale", [rf.ROWS_FILE, rf.SNAPSHOTS_FILE])
+@pytest.mark.parametrize("cell", ["3", "1"])  # "1": same row counts, different content
+def test_load_rejects_files_from_different_builds(tmp_path: Path, stale: Path, cell: str) -> None:
+    folder = tmp_path / "raw" / "surveillance" / "reg_ind"
+    _file(folder, "081226", ROWS)
+    rf.save(rf.build(tmp_path, next_session=_next), tmp_path)
+    old = (tmp_path / stale).read_bytes()
+    changed = ROWS[1].replace(",2,", f",{cell},")
+    extra = ["NA,DDD,N,A,EQ,1,100,100,100,100,100,100,"] if cell == "3" else []
+    _file(folder, "081226", [ROWS[0], changed, ROWS[2], *extra])
+    rf.save(rf.build(tmp_path, next_session=_next), tmp_path)
+    rf.load(tmp_path)
+    (tmp_path / stale).write_bytes(old)
+    with pytest.raises(rf.FlagsUnavailable):
+        rf.load(tmp_path)
+
+
+def test_load_rejects_old_format_and_unreadable_files(tmp_path: Path) -> None:
+    flags = _flags(tmp_path)
+    rf.save(flags, tmp_path)
+    flags.snapshots.select("as_of", "valid_from", "source", "symbols").write_parquet(
+        tmp_path / rf.SNAPSHOTS_FILE
+    )
+    with pytest.raises(rf.FlagsUnavailable):
+        rf.load(tmp_path)
+    (tmp_path / rf.SNAPSHOTS_FILE).write_bytes(b"not parquet")
+    with pytest.raises(rf.FlagsUnavailable):
+        rf.load(tmp_path)
+
+
+def test_interrupted_save_keeps_the_old_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flags = _flags(tmp_path)
+    rf.save(flags, tmp_path)
+    replaced: list[str] = []
+
+    def crash(source: Path, target: Path) -> None:
+        replaced.append(Path(target).name)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rf.os, "replace", crash)
+    with pytest.raises(OSError, match="disk full"):
+        rf.save(flags, tmp_path)
+    assert replaced == [rf.ROWS_FILE.name]  # rows first, snapshots last
+    monkeypatch.undo()
+    assert rf.load(tmp_path).snapshots.equals(flags.snapshots)
