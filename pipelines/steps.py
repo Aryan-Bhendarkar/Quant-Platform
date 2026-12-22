@@ -213,12 +213,11 @@ def default_steps(
 
     checking = nse is not None and previous_session is not None
     fetching = [Step("official_bhavcopy", official, needs=("health_check",))] if official else []
-    # nothing needs the flags yet, and a fault in them must not hold back prices
+    # nothing needs the flags yet, so they run after prices and their check
     flagging = [Step("risk_flags", risk_flags, needs=("health_check",))] if risk_flags else []
     return [
         Step("health_check", health_check),
         *fetching,
-        *flagging,
         Step(
             "market_data",
             market_data,
@@ -231,6 +230,7 @@ def default_steps(
             else None,
             needs=("market_data",),
         ),
+        *flagging,
         Step("quality_checks", None, needs=("market_data",)),
         Step("features", None, needs=("quality_checks",)),
         Step("signals", None, needs=("features",)),

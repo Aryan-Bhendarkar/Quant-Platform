@@ -8,12 +8,15 @@ Its URL is the one NSE's own "All Reports" listing gives for "Surveillance Indic
 (`/api/daily-reports?key=CM`, read 2026-12-22). For the session and the one before it:
 
 - A file not published yet (404) or a network fault never fails the run; the next run asks again.
-  The date of each miss is kept (`risk_flags.MISSES`), so a file that turns up late is not treated
-  as usable earlier than the last time we saw it was not there.
+  The date of each miss is kept (`risk_flags.MISSES`), and replaced by the day the file is first
+  fetched, so a late file is usable only from the session after we got it.
 - A refusal (401, 403, 429, 451, or a page where the CSV should be) is recorded and stops every NSE
   request until the owner runs `qp data nse-clear` (ADR 0017 clause 6, ADR 0021).
 - A damaged file (cut off, far too few rows, or one the parser cannot read) is not stored, and
-  counts as a miss like a 404.
+  counts as a miss like a 404. A damaged copy already in the NSE cache is moved to `bad/` there
+  and asked for again; it is not an answer from NSE, so never a refusal.
+- No other fault here (calendar, damaged held file or record, disk) fails the daily run: the old
+  tables are kept and go stale. Only a refusal that cannot be recorded does.
 """
 
 import csv
@@ -31,8 +34,10 @@ from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Final
 
+import polars as pl
+
 from qp.data import nse_web, risk_flags
-from qp.data.calendar import IST
+from qp.data.calendar import IST, CalendarError
 from qp.data.nse_web import ThrottledTransport, fetch, is_nse
 
 log = logging.getLogger("qp.daily")
@@ -91,7 +96,7 @@ def fetch_all(
 RegIndOutcome = str  # "held", "saved", "not_published", "blocked", "unavailable" or "rejected"
 REG_IND_NAME: Final = "REG_IND{day:%d%m%y}.csv"
 PUBLISHED_AFTER: Final = time(18, 0)  # as for the closes: today's file is not asked for before
-MIN_SECURITIES: Final = 1000  # the file lists every NSE security, about 3,600
+MIN_SECURITIES: Final = 3000  # the file lists every NSE security, about 3,600
 REQUIRED_COLUMNS: Final = frozenset({"symbol", "status", "series", "gsm"})
 
 
@@ -129,6 +134,13 @@ def _record_miss(data_dir: Path, name: str, day: date) -> None:
     os.replace(partial, target)
 
 
+def _set_aside(data_dir: Path, copy: Path, when: datetime) -> None:
+    """Move a damaged cached copy out of the way, so the next run asks again."""
+    folder = nse_web.raw_dir(data_dir) / "bad"
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.move(copy, folder / f"{when:%Y%m%dT%H%M%S}-{copy.parent.name}-{copy.name}")
+
+
 def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
     data_dir: Path,
     day: date,
@@ -148,11 +160,20 @@ def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
     if day == moment.date() and moment.time() < PUBLISHED_AFTER:
         return "not_published"
     try:
+        if (copy := nse_web.cached(data_dir, name)) is not None:  # left by another command
+            try:
+                check_reg_ind(copy)
+            except (nse_web.NseBlockedError, risk_flags.RiskFlagError) as error:
+                log.warning("%s: the cached copy is damaged, set aside: %s", name, error)
+                _set_aside(data_dir, copy, moment)
+                _record_miss(data_dir, name, moment.date())
+                return "rejected"
         cached = nse_web.fetch(
             transport(), f"{ARCHIVE}/cm/{name}", data_dir, now=moment, check=check_reg_ind
         )
-        check_reg_ind(cached)  # a copy cached by another command was not checked
         target.parent.mkdir(parents=True, exist_ok=True)
+        if name in risk_flags.read_misses(data_dir):  # late: dated from today, recorded first
+            _record_miss(data_dir, name, moment.date())
         partial = target.with_name(target.name + ".part")
         shutil.copyfile(cached, partial)
         os.replace(partial, target)
@@ -196,16 +217,22 @@ def reg_ind_step(
     """The daily-run step: fetch the files, then rebuild the flags from every file held."""
 
     def risk_flags_step(session: date) -> None:
-        for day in (previous_session(session), session):
-            outcome = ensure_reg_ind(data_dir, day, transport=transport, now=now)
-            log.info("REG_IND %s: %s", day, outcome)
-            if outcome in ("blocked", "unavailable"):
-                break
+        # nothing here may end the session: the old tables stay, and go stale if this persists.
+        # `NseRecordError` is deliberately not caught.
         try:
-            built = risk_flags.build(data_dir, next_session=next_session)
-        except risk_flags.FlagsUnavailable as error:
-            log.warning("risk flags not built: %s", error)
-            return
-        risk_flags.save(built, data_dir)
+            for day in (previous_session(session), session):
+                outcome = ensure_reg_ind(data_dir, day, transport=transport, now=now)
+                log.info("REG_IND %s: %s", day, outcome)
+                if outcome in ("blocked", "unavailable"):
+                    break
+            risk_flags.save(risk_flags.build(data_dir, next_session=next_session), data_dir)
+        except (
+            risk_flags.FlagsUnavailable,
+            risk_flags.RiskFlagError,
+            CalendarError,
+            OSError,
+            pl.exceptions.PolarsError,
+        ) as error:
+            log.warning("risk flags not updated (%s: %s)", type(error).__name__, error)
 
     return risk_flags_step

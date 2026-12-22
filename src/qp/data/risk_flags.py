@@ -44,7 +44,8 @@ ROWS_FILE: Final = Path("reference") / "risk_flags.parquet"
 SNAPSHOTS_FILE: Final = Path("reference") / "risk_flag_snapshots.parquet"
 NAME: Final = re.compile(r"^REG_IND(\d{6})\.csv$", re.I)
 NORMAL_SERIES: Final = "EQ"
-# {file name: last date NSE had no usable file (404 or rejected)}, written by `qp.data.nse_files`
+# {file name: last date we had no usable file, or the day a late one was fetched}, written by
+# `qp.data.nse_files`
 MISSES: Final = "not_published.json"
 
 ROW_SCHEMA: Final = {
@@ -137,7 +138,8 @@ def _slug(column: str) -> str:
 
 
 def read_misses(data_dir: Path) -> dict[str, date]:
-    """When each REG_IND file was last found not published yet, or published damaged."""
+    """For each REG_IND file that was ever missing or damaged: the last day it was, or was fetched
+    late."""
     path = data_dir / REG_IND_DIR / MISSES
     if not path.exists():
         return {}
@@ -195,7 +197,8 @@ def parse_reg_ind(
 ) -> Snapshot:
     """The flagged rows of one REG_IND file. `next_session(D)` is the first session after D.
 
-    `missing_on` is the last date no usable file was to be had: if that is after D, the
+    `missing_on` is the last date no usable file was held (or a late one was first fetched):
+    if that is after D, the
     flags are usable only from the session after it, never from the earlier date."""
     match = NAME.match(path.name)
     if match is None:
@@ -362,6 +365,9 @@ def flagged_symbols(
 ) -> set[str]:
     """Those of `universe` carrying any of the named flags on `asof`: the risk engine's entry point.
 
+    `asof` is the trade date: the session at whose open the orders would fill. It is not the day
+    the decision is made (the session before). Only files usable by then are read, that is
+    published, and for a late file fetched, on a session before `asof`.
     `names` are flag names (`FLAG_NAMES` values, "status", "series", or the slug of a newer
     column), not REG_IND headers. A blank cell counts as flagged. Raises `FlagsUnavailable` when
     the answer is unknown, never treating it as clear: no fresh snapshot; `UnknownFlags` for no
