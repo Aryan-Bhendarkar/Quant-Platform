@@ -31,18 +31,14 @@ is the whole cost of a trade will ship a backtest that is too cheap:
     than the rate table. A cost total that omits it is roughly half the real figure.
   - **Demat AMC**, around ₹20-25 a month on Angel One plans after the first year: per account per
     year, not per trade. The daily report charges it.
-  - **Surcharge and cess on capital-gains tax**: depend on the owner's slab income; the daily
-    report adds them from outside this module.
+  - **Surcharge on capital-gains tax**: depends on the owner's whole income. `tax()` adds the 4%
+    cess on the tax alone. Where surcharge is due, the law charges more than `tax()` says.
+  - **Dividend and bonus stripping** (section 94(7) and (8)), which can disallow a loss.
   - **Charges as a deduction from capital gains.** `Trade.gain` is gross. Brokerage, stamp duty,
     the DP charge and GST are deductible transfer expenses (STT correctly is not), and `tax()`
-    does not net them off. It also has no short-term-loss set-off against LTCG and no eight-year
-    loss carry-forward. All three *overstate* tax, so no backtest is flattered, but a tax figure
-    from here is an upper bound rather than a return.
-  - Two readings in `tax()` do lean the other way, and are the only places this module is
-    optimistic: the LTCG exemption uses the FY-end block, and it is applied to the highest-rate
-    regime first. Both match how the FY 2024-25 ITR utility applies a single Section 112A
-    deduction; the most either can be worth is the exemption times the rate gap (about ₹3,125 in
-    an FY).
+    does not net them off. It also does not set a short-term loss off against a long-term gain,
+    and carries no loss into a later year. All three *overstate* tax. With surcharge or stripping
+    left out, the figure is still not an upper bound for every taxpayer.
 """
 
 from __future__ import annotations
@@ -146,7 +142,11 @@ class TaxResult:
     ltcg_gain: Decimal
     ltcg_taxable_after_exemption: Decimal
     ltcg_tax: Decimal
-    total_tax: Decimal
+    total_tax: Decimal  # before cess
+    cess: Decimal
+    total_tax_with_cess: Decimal  # what an after-tax return must use
+    # Lines priced from an assumed rate (ADR 0019). Any report built on them must say so.
+    assumed: tuple[str, ...] = ()
 
 
 # -------------------------- config loader ----------------------------------
@@ -158,6 +158,7 @@ class CostsConfig:
     dp_charge: list[Mapping[str, Any]]
     stcg: list[Mapping[str, Any]]
     ltcg: list[Mapping[str, Any]]
+    cess: list[Mapping[str, Any]]
     holding_months_long_term: int
     fy_start_month: int
     fy_start_day: int
@@ -185,6 +186,7 @@ class CostsConfig:
             dp_charge=list(depository_cfg.get("dp_charge") or []),
             stcg=list(tax_cfg.get("stcg_percent") or []),
             ltcg=list(tax_cfg.get("ltcg_percent") or []),
+            cess=list(tax_cfg.get("cess_percent") or []),
             holding_months_long_term=int(tax_cfg.get("holding_months_long_term", 12)),
             fy_start_month=int(fy_cfg.get("start_month", 4)),
             fy_start_day=int(fy_cfg.get("start_day", 1)),
@@ -551,12 +553,20 @@ def tax(
     instead of 20% — an understatement that flattered any hold straddling 29 February. Trades are
     bucketed by the FY of `sell_date` (the Indian CGT convention: tax triggers on transfer).
 
-    Rate per trade is picked by `sell_date`, so a mid-FY rate change (e.g. Finance Act 2024 on
-    2024-07-23) taxes each trade at the rate in force on its sell date. The FY-wide LTCG exemption
-    is the one effective at FY end (the taxpayer-favourable reading of Section 112A after the 2024
-    amendment) and is applied to the highest-rate regime first (also taxpayer-favourable).
+    Rate per trade is picked by `sell_date`, so a mid-FY rate change (Finance Act 2024 on
+    2024-07-23) taxes each gain at the rate in force on its sell date.
 
-    Not included: surcharge and cess (owner's slab income, computed outside this module).
+    Inside a financial year, losses and then the exemption come off the gains **lowest rate first**,
+    so each rupee left is taxed at its own sell date's rate and tax is never understated (owner
+    decision 2026-12-21 for the exemption; the Act does not fix either order). A long-term loss is
+    set off against long-term gains and a short-term loss against short-term gains, across a rate
+    change. A short-term loss is *not* set off against a long-term gain: that overstates tax, and
+    stays so until section 70 is read from an official text. Exempt (pre-2018-04-01) long-term
+    gains and losses are outside the computation. The one long-term exemption is the block in
+    force at FY end.
+
+    `cess` is the Health and Education Cess on `total_tax`, by sell date; surcharge is not
+    included. `total_tax` is before cess; an after-tax return uses `total_tax_with_cess`.
 
     From 2005-01-03: short-term 10% to 2008-03-31, then 15%; long-term exempt to 2018-03-31, then
     10% above Rs 1 lakh a year (ADR 0015 item 9, sources in docs/research/p0-21-*). A long-term
@@ -584,7 +594,19 @@ def tax(
 
 
 def _check_taxable(trade: Trade, cfg: CostsConfig) -> None:
-    """Refuse a trade whose instrument is not known to be taxed at the equity rates."""
+    """Refuse a trade that is not a delivery round trip taxed at the equity rates."""
+    if not isinstance(trade.qty, int) or isinstance(trade.qty, bool) or trade.qty <= 0:
+        raise CostsError(f"{trade.symbol}: qty must be a positive int, got {trade.qty!r}")
+    # A nil cost is real (bonus shares); a negative one, or a sale for nothing, is not.
+    if trade.buy_price < 0 or trade.sell_price <= 0:
+        raise CostsError(
+            f"{trade.symbol}: bad prices, buy {trade.buy_price}, sell {trade.sell_price}"
+        )
+    if trade.sell_date <= trade.buy_date:
+        raise CostsError(
+            f"{trade.symbol}: sold {trade.sell_date}, bought {trade.buy_date}; "
+            "intraday and short sales are not allowed"
+        )
     _check_symbol_instrument(trade.symbol, trade.instrument, cfg)
     if trade.instrument == "other_fund_unit":
         raise CostsError(f"tax on {trade.symbol}, a non-equity fund, is not modelled")
@@ -593,53 +615,44 @@ def _check_taxable(trade: Trade, cfg: CostsConfig) -> None:
 def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
     fy_end = _fy_end(fy, cfg)
 
-    # Per-regime (block effective_from) buckets of net gain, keeping each block for its rate.
-    stcg_buckets: dict[date, _RegimeBucket] = {}
-    ltcg_buckets: dict[date, _RegimeBucket] = {}
-    stcg_gain_total = Decimal("0")
-    ltcg_gain_total = Decimal("0")
+    # Gains are kept per rate block; losses are totalled for the year.
+    stcg_gains: dict[date, _RateGain] = {}
+    ltcg_gains: dict[date, _RateGain] = {}
+    stcg_loss = ltcg_loss = Decimal("0")
+    stcg_gain_total = ltcg_gain_total = Decimal("0")
 
     for trade in group:
         if _is_long_term(trade, cfg):
             block = _pick(cfg.ltcg, trade.sell_date, "ltcg")
-            key = _as_date(block["effective_from"])
             gain = _long_term_gain(trade, cfg)
-            bucket = ltcg_buckets.setdefault(key, _RegimeBucket(block=block, gain=Decimal("0")))
-            ltcg_buckets[key] = _RegimeBucket(block=bucket.block, gain=bucket.gain + gain)
             ltcg_gain_total += gain
+            if block.get("exempt"):
+                continue  # section 10(38): neither taxed nor set off
+            if gain < 0:
+                ltcg_loss -= gain
+            else:
+                _add_gain(ltcg_gains, block, gain)
         else:
-            block = _pick(cfg.stcg, trade.sell_date, "stcg")
-            key = _as_date(block["effective_from"])
-            bucket = stcg_buckets.setdefault(key, _RegimeBucket(block=block, gain=Decimal("0")))
-            stcg_buckets[key] = _RegimeBucket(block=bucket.block, gain=bucket.gain + trade.gain)
-            stcg_gain_total += trade.gain
+            gain = trade.gain
+            stcg_gain_total += gain
+            if gain < 0:
+                stcg_loss -= gain
+            else:
+                _add_gain(stcg_gains, _pick(cfg.stcg, trade.sell_date, "stcg"), gain)
 
-    # STCG: each regime's net gain taxed at its own rate (losses offset within the regime).
-    stcg_tax = Decimal("0")
-    for bucket in stcg_buckets.values():
-        rate = Decimal(str(bucket.block["rate"]))
-        stcg_tax += max(Decimal("0"), bucket.gain) * rate
-
-    # LTCG: FY-end exemption, applied highest-rate regime first (taxpayer-favourable).
     fy_end_ltcg = _pick(cfg.ltcg, fy_end, "ltcg")
-    exemption_left = Decimal(str(fy_end_ltcg.get("exemption_per_fy_inr", 0)))
-    ltcg_tax = Decimal("0")
-    ltcg_taxable_total = Decimal("0")
-    highest_rate_first = sorted(
-        ltcg_buckets.values(),
-        key=lambda b: Decimal(str(b.block["rate"])),
-        reverse=True,
-    )
-    for bucket in highest_rate_first:
-        if bucket.block.get("exempt"):
-            continue  # section 10(38): not taxable, so nothing to report and no exemption used
-        rate = Decimal(str(bucket.block["rate"]))
-        gain = max(Decimal("0"), bucket.gain)
-        exempt_here = min(gain, exemption_left)
-        taxable = gain - exempt_here
-        exemption_left -= exempt_here
-        ltcg_taxable_total += taxable
-        ltcg_tax += taxable * rate
+    exemption = Decimal(str(fy_end_ltcg.get("exemption_per_fy_inr", 0)))
+    stcg_left = _set_off(stcg_gains.values(), stcg_loss)
+    ltcg_left = _set_off(_set_off(ltcg_gains.values(), ltcg_loss), exemption)
+
+    stcg_tax = sum((g.gain * g.rate for g in stcg_left), Decimal("0"))
+    ltcg_tax = sum((g.gain * g.rate for g in ltcg_left), Decimal("0"))
+    ltcg_taxable_total = sum((g.gain for g in ltcg_left), Decimal("0"))
+
+    total_tax = _paisa(stcg_tax + ltcg_tax)
+    assumed = _assumed_rates(group, cfg)
+    cess_rate, cess_assumed = _cess_rate(group, cfg)
+    cess = _paisa((stcg_tax + ltcg_tax) * cess_rate)
 
     return TaxResult(
         fy=fy,
@@ -648,8 +661,55 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
         ltcg_gain=_paisa(ltcg_gain_total),
         ltcg_taxable_after_exemption=_paisa(ltcg_taxable_total),
         ltcg_tax=_paisa(ltcg_tax),
-        total_tax=_paisa(stcg_tax + ltcg_tax),
+        total_tax=total_tax,
+        cess=cess,
+        total_tax_with_cess=total_tax + cess,
+        assumed=assumed + cess_assumed,
     )
+
+
+def _assumed_rates(group: list[Trade], cfg: CostsConfig) -> tuple[str, ...]:
+    """Which of "stcg" and "ltcg" priced a sale from an assumed block."""
+    used: dict[str, list[Mapping[str, Any]]] = {"stcg": [], "ltcg": []}
+    for trade in group:
+        name = "ltcg" if _is_long_term(trade, cfg) else "stcg"
+        table = cfg.ltcg if name == "ltcg" else cfg.stcg
+        used[name].append(_pick(table, trade.sell_date, name))
+    return tuple(
+        name
+        for name, blocks in used.items()
+        if "assumed" in [_verification(block, name) for block in blocks]
+    )
+
+
+def _add_gain(gains: dict[date, _RateGain], block: Mapping[str, Any], gain: Decimal) -> None:
+    key = _as_date(block["effective_from"])
+    held = gains[key].gain if key in gains else Decimal("0")
+    gains[key] = _RateGain(rate=Decimal(str(block["rate"])), gain=held + gain)
+
+
+def _set_off(gains: Iterable[_RateGain], amount: Decimal) -> list[_RateGain]:
+    """What is left of each gain after `amount` comes off them, lowest rate first."""
+    left: list[_RateGain] = []
+    for item in sorted(gains, key=lambda g: g.rate):
+        used = min(item.gain, amount)
+        amount -= used
+        left.append(_RateGain(rate=item.rate, gain=item.gain - used))
+    return left
+
+
+def _cess_rate(group: list[Trade], cfg: CostsConfig) -> tuple[Decimal, tuple[str, ...]]:
+    """The year's cess as a fraction of tax, and `("cess",)` if any sale's block is assumed."""
+    blocks = [_pick(cfg.cess, trade.sell_date, "cess") for trade in group]
+    percents = {Decimal(str(block.get("percent", 0))) for block in blocks}
+    if not all(1 <= percent <= HUNDRED / 10 for percent in percents):
+        # 0.04 typed for 4.0 would quietly charge a hundredth of the cess.
+        raise CostsError(f"cess percent must be from 1 to 10, got {sorted(percents)}")
+    rates = {percent / HUNDRED for percent in percents}
+    if len(rates) != 1:
+        raise CostsError(f"the cess changes inside a financial year, not modelled: {sorted(rates)}")
+    assumed = any(_verification(block, "cess") == "assumed" for block in blocks)
+    return rates.pop(), ("cess",) if assumed else ()
 
 
 def _long_term_gain(trade: Trade, cfg: CostsConfig) -> Decimal:
@@ -682,8 +742,8 @@ def _long_term_gain(trade: Trade, cfg: CostsConfig) -> Decimal:
 
 
 @dataclass(frozen=True)
-class _RegimeBucket:
-    block: Mapping[str, Any]
+class _RateGain:
+    rate: Decimal
     gain: Decimal
 
 

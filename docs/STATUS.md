@@ -70,9 +70,8 @@ Those are phase 1, and most of phase 1 is in the protected zone (needs owner mod
 3. **PR #23 is open and waits on a decision** (see `docs/OWNER-MODE.md` and the report): which long-term
    gains use the ₹1.25 lakh exemption first. Two real defects are recorded there: losses do not net
    across 2024-07-23, and 4% cess is missing.
-4. **Tax is not complete for a real P&L.** No cess, no loss netting across the 2024-07-23 rate
-   change, tax on non-equity funds such as LIQUIDBEES not modelled (`tax()` raises). Cess and rates for
-   FY 2026-27 onward not read (unverified).
+4. **Tax is not complete for a real P&L.** See the 2026-12-22 update below (P0-23 in review); tax on
+   non-equity funds such as LIQUIDBEES is not modelled (`tax()` raises).
 5. **`docs/HANDOFF.md` was stale** (said "Status 2026-12-13, phase 0 on `integration/phase0`").
    Fixed in this PR.
 6. **Branch protection is OFF on `main`** (`gh api .../branches/main/protection` returned 404).
@@ -114,6 +113,9 @@ Those are phase 1, and most of phase 1 is in the protected zone (needs owner mod
 | A real Angel One contract note | Confirms cost model fixtures (P0-20) |
 | healthchecks.io URL in `.env` | Missed-run alerts |
 
+
+## Update 2026-12-22: P0-23 in review
+- Item 4 above (tax): 4% cess and loss netting across 2024-07-23 are built, awaiting merge. Still not modelled: surcharge, carry-forward, short-term loss against long-term gain, non-equity funds. Sales from 2026-04-01 use 2024 rates (marked assumed).
 
 ## Update 2026-12-21 late
 - Merged: #23 (tax ticket and sources; owner decision recorded: 10% gains use the Rs 1.25 lakh limit first, code change waits for owner mode), #24, #25, #26, #27, #28.

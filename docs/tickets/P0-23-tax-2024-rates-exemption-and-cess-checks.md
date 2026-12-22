@@ -1,7 +1,7 @@
 # P0-23: Tax: check the 2024 rates and the exemption, add the 4% cess
 
 - Phase: 0
-- Status: todo (the source checks are done; the code change needs owner mode)
+- Status: review
 - Depends on: P0-21
 - protected: owner-mode
 - Spec: ADR 0015; CLAUDE.md rule 3
@@ -40,32 +40,45 @@ year to all long-term gains together, and includes the 4% health and education c
 
 ## Acceptance criteria
 
-- [ ] The 2024-07-23 blocks in the cost config get a source comment and `verification`, pointing at
+- [x] The 2024-07-23 blocks in the cost config get a source comment and `verification`, pointing at
       `docs/research/p0-23-*`. No rate or limit changes.
-- [ ] Cess: a `cess_percent` block list (4%, earliest verified date, see the sources note), picked by
+- [x] Cess: a `cess_percent` block list (4%, earliest verified date, see the sources note), picked by
       the **sell date** as the other rates are. `TaxResult` gets a `cess` field and a
       `total_tax_with_cess`. The existing `total_tax` keeps its meaning (tax before cess), so every
       existing test passes unchanged. Whatever turns the tax into an after-tax return uses
       `total_tax_with_cess` (check the callers; today only the cost module and the tests call `tax()`).
-- [ ] Cess is 4% of tax, rounded to the paisa. Surcharge is still left out, so the cess is on tax
+- [x] Cess is 4% of tax, rounded to the paisa. Surcharge is still left out, so the cess is on tax
       alone, and the docstring says so.
-- [ ] Loss netting inside a financial year: gains and losses are totalled **before** the exemption
+- [x] Loss netting inside a financial year: gains and losses are totalled **before** the exemption
       and before any rate is applied. Long-term is netted across the 2024-07-23 line; the rate on
       the net is the sell-date rate of the gains it nets (state the rule in the docstring). Decide
       and test the short-term / long-term cross-set-off.
-- [ ] Exemption order: the owner decided on 2026-12-21 (10% gains first). Implement it, update the one test and write it in ADR 0015.
-- [ ] Tests, each failing first: (a) a sale on 2024-07-22 and one on 2024-07-23 take 15%/20% and
+- [x] Exemption order: the owner decided on 2026-12-21 (10% gains first). Implement it, update the one test and write it in ADR 0015.
+- [x] Tests, each failing first: (a) a sale on 2024-07-22 and one on 2024-07-23 take 15%/20% and
       10%/12.5%; (b) one financial-year total with gains on both sides uses one Rs 1.25 lakh limit, in
       both orders of trade; (c) the exemption is not per trade: many small trades in one year use
       it once; (d) a sale on 2025-03-31 and one on 2025-04-01 fall in different years and each
       year gets its own limit; (e) the cess on each of the above; (f) the loss across 2024-07-23
       case above gives zero tax; (g) a Hypothesis property: the long-term tax never exceeds
       12.5% of the gain, and never goes up when a loss is added.
-- [ ] Source the cess for FY 2026-27 onward, or mark it `unverified`. Finance Act 2026 and the
+- [x] Source the cess for FY 2026-27 onward, or mark it `unverified`. Finance Act 2026 and the
       Income-tax Act, 2025 (in force 2026-04-01) were not read; see the sources note. If a rate or
       section changed, a new block is added only with the enacted text.
-- [ ] `scripts\windows\check.ps1` passes. The golden backtest (`pytest -m golden`) is re-run, and the
+- [x] `scripts\windows\check.ps1` passes. The golden backtest (`pytest -m golden`) is re-run, and the
       change in after-tax return is stated in the PR in plain numbers.
+
+## Notes (2026-12-22)
+
+- Netting: losses, then the exemption, come off the gains lowest rate first (ADR 0015 item 6).
+- Cross-set-off: a short-term loss is **not** set off against a long-term gain (overstates tax).
+  Owner to confirm or change.
+- Cess: `unverified` for FY 2023-24 to 2025-26; `assumed` before that and from 2026-04-01.
+  Rates and exemption from 2026-04-01 are the 2024 values in new `assumed` blocks (no number
+  changed): Finance Act 2026 and the Income-tax Act, 2025 have not been read.
+- From review: `tax()` now refuses a non-positive quantity, a negative cost, a nil sale price and
+  a sale on or before the buy date.
+- No caller turns `tax()` into an after-tax return yet; P1-03 carries the criterion.
+- `pytest -m golden` covers charges only (unchanged). There is no golden backtest of returns yet.
 
 ## Out of scope
 

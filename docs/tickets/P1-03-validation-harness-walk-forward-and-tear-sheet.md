@@ -29,6 +29,8 @@ a non-equity fund (LIQUIDBEES) is not modelled.
 - [ ] A test asserts the fills ledger carries non-zero statutory charges on every fill, so a
       strategy cannot silently backtest for free (the enforcement ADR 0015 promises but does not
       yet have: `charges()` has no caller outside its own tests today)
+- [ ] After-tax return uses `TaxResult.total_tax_with_cess`, not `total_tax`, and the tear sheet
+      lists `TaxResult.assumed` (P0-23)
 - [ ] Parameter perturbation ±20% run automatically
 - [ ] Tear sheet (HTML + JSON) with every backtest-gate rule marked pass/fail
 - [ ] Exit code 0 only if every gate passes
