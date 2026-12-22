@@ -7,6 +7,7 @@ understates tax.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -14,7 +15,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from qp.validation.costs import CostsConfig, Trade, tax
+from qp.validation.costs import CostsConfig, CostsError, Trade, tax
 
 
 def _trade(buy: date, sell: date, gain: str) -> Trade:
@@ -132,10 +133,10 @@ def test_cess_is_rounded_to_the_paisa_half_up() -> None:
         (date(2023, 3, 31), ("cess",)),  # no source read for the cess before FY 2023-24
         (date(2023, 4, 1), ()),  # read in the enacted Finance Acts
         (date(2026, 3, 31), ()),
-        (date(2026, 4, 1), ("cess",)),  # Finance Act 2026 not read
+        (date(2026, 4, 1), ("ltcg", "cess")),  # no Act for FY 2026-27 read
     ],
 )
-def test_a_cess_with_no_source_is_reported_as_assumed(sell: date, assumed: tuple[str, ...]) -> None:
+def test_a_line_with_no_source_is_reported_as_assumed(sell: date, assumed: tuple[str, ...]) -> None:
     result = tax([_trade(date(sell.year - 2, 1, 3), sell, "200000")])
     [only] = result.values()
     assert only.assumed == assumed
@@ -149,6 +150,64 @@ def test_the_cess_block_is_picked_by_sell_date() -> None:
         "2023-04-01",
         "2026-04-01",
     ]
+
+
+def test_rates_carried_into_2026_27_are_reported_as_assumed() -> None:
+    result = tax([_short(date(2026, 6, 1), "100000")])["2026-27"]
+    assert result.stcg_tax == Decimal("20000.00")
+    assert result.assumed == ("stcg", "cess")
+
+
+def test_a_rate_block_with_no_verification_raises() -> None:
+    cfg = CostsConfig.load()
+    bare = [{k: v for k, v in b.items() if k != "verification"} for b in cfg.stcg]
+    with pytest.raises(CostsError, match="verification"):
+        tax([_short(AFTER, "100000")], replace(cfg, stcg=bare))
+
+
+@pytest.mark.parametrize("percent", [0.04, -4.0, 400.0, None])
+def test_a_cess_percent_that_is_not_a_percentage_raises(percent: float | None) -> None:
+    block = {"effective_from": date(2005, 1, 1), "verification": "assumed"}
+    if percent is not None:
+        block["percent"] = percent
+    with pytest.raises(CostsError, match="cess"):
+        tax([_short(AFTER, "100000")], replace(CostsConfig.load(), cess=[block]))
+
+
+def test_a_cess_that_changes_inside_a_year_raises() -> None:
+    blocks = [
+        {"effective_from": date(2005, 1, 1), "percent": 3.0, "verification": "assumed"},
+        {"effective_from": AFTER, "percent": 4.0, "verification": "assumed"},
+    ]
+    with pytest.raises(CostsError, match="inside a financial year"):
+        tax([_short(BEFORE, "1"), _short(AFTER, "1")], replace(CostsConfig.load(), cess=blocks))
+
+
+# ---------------------------- trades that cannot be delivery trades --------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"qty": 0},
+        {"qty": -1},
+        {"qty": True},
+        {"buy_price": Decimal("-1")},
+        {"sell_price": Decimal("0")},
+        {"sell_date": date(2025, 5, 2)},  # same day as the buy: intraday
+        {"sell_date": date(2025, 5, 1)},  # sold before bought: a short
+    ],
+)
+def test_a_trade_that_is_not_a_delivery_round_trip_raises(bad: dict[str, object]) -> None:
+    good = _trade(date(2025, 5, 2), date(2025, 6, 2), "100")
+    with pytest.raises(CostsError):
+        tax([replace(good, **bad)])  # type: ignore[arg-type]
+
+
+def test_a_nil_cost_of_acquisition_is_allowed() -> None:
+    """Bonus shares cost nothing."""
+    trade = replace(_short(date(2025, 6, 2), "0"), buy_price=Decimal("0"))
+    assert tax([trade])["2025-26"].stcg_gain == Decimal("1000000.00")
 
 
 # ---------------------------- (f) losses net before the exemption and the rates --------------

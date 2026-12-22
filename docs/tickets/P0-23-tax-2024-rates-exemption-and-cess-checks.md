@@ -73,8 +73,10 @@ year to all long-term gains together, and includes the 4% health and education c
 - Cross-set-off: a short-term loss is **not** set off against a long-term gain (overstates tax).
   Owner to confirm or change.
 - Cess: `unverified` for FY 2023-24 to 2025-26; `assumed` before that and from 2026-04-01.
-  The 2024 rate blocks also price sales from 2026-04-01, where Finance Act 2026 and the
-  Income-tax Act, 2025 have not been read: **unverified**.
+  Rates and exemption from 2026-04-01 are the 2024 values in new `assumed` blocks (no number
+  changed): Finance Act 2026 and the Income-tax Act, 2025 have not been read.
+- From review: `tax()` now refuses a non-positive quantity, a negative cost, a nil sale price and
+  a sale on or before the buy date.
 - No caller turns `tax()` into an after-tax return yet; P1-03 carries the criterion.
 - `pytest -m golden` covers charges only (unchanged). There is no golden backtest of returns yet.
 

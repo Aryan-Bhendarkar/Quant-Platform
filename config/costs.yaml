@@ -251,6 +251,10 @@ tax:
     - effective_from: 2024-07-23
       rate: 0.20
       verification: unverified
+    # The 2024 rate carried forward: no Act for FY 2026-27 has been read.
+    - effective_from: 2026-04-01
+      rate: 0.20
+      verification: assumed
   ltcg_percent:                                   # holding > 12 months
     - effective_from: 2005-01-01
       rate: 0.0                                   # section 10(38): exempt, 2004 memo p.11
@@ -266,11 +270,16 @@ tax:
       rate: 0.125
       exemption_per_fy_inr: 125000
       verification: unverified
+    - effective_from: 2026-04-01                  # carried forward, as stcg_percent
+      rate: 0.125
+      exemption_per_fy_inr: 125000
+      verification: assumed
   # Health and Education Cess, on the tax (surcharge is not modelled). Picked by sell date.
   # Sources: docs/research/p0-23-tax-2024-sources-2026-12-17.md. `assumed` blocks are reported in
   # TaxResult.assumed.
   cess_percent:
-    # No source read. 4% is at least the cess then in force (2% or 3%), so tax is not understated.
+    # Not sourced year by year. The cess was 2% then 3% up to FY 2017-18 and 4% from FY 2018-19,
+    # so 4% throughout never understates it.
     - effective_from: 2005-01-01
       percent: 4.0
       verification: assumed

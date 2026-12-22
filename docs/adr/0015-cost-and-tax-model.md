@@ -83,7 +83,7 @@ broker-, exchange- and depository-controlled components.
    outside the computation.
    A short-term loss is **not** set off against a long-term gain. Section 70 allows it as far as we
    know, but no official text has been read (only a third-party copy of 70(2), 2026-12-22), and
-   leaving it out can only overstate tax, by at most the loss times the long-term rate.
+   leaving it out can only overstate tax, by at most the loss times the long-term rate, plus cess.
    The threshold is counted in **calendar months, not 365 days**. Days got it wrong across a leap
    year: buy 2024-01-01 and sell 2025-01-01 is exactly 12 months but 366 days, so it was called
    long-term and taxed at 12.5% inside the ₹1.25 lakh exemption — ₹0 instead of ₹4,000 on a
@@ -102,7 +102,9 @@ broker-, exchange- and depository-controlled components.
    the tax before cess. An after-tax return uses `total_tax_with_cess`. Surcharge depends on the
    owner's total income and stays out, so the cess is on the tax alone. The cess is picked by sell
    date from `tax.cess_percent`: read in the enacted Acts for FY 2023-24 to 2025-26, and
-   `assumed` before and from 2026-04-01, which `TaxResult.assumed` reports (ADR 0019).
+   `assumed` before and from 2026-04-01, which `TaxResult.assumed` reports (ADR 0019). The
+   capital-gains rates and exemption from 2026-04-01 are likewise the 2024 values marked
+   `assumed`, until an Act for those years is read.
 
 9. **Tax history from 2005, and the 2018 grandfathering rule is modelled exactly (owner decision,
    2026-12-17).** `tax()` works for any sale from 2005-01-03. Short-term gains on shares with STT

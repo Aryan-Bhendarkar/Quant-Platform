@@ -32,12 +32,13 @@ is the whole cost of a trade will ship a backtest that is too cheap:
   - **Demat AMC**, around ₹20-25 a month on Angel One plans after the first year: per account per
     year, not per trade. The daily report charges it.
   - **Surcharge on capital-gains tax**: depends on the owner's whole income. `tax()` adds the 4%
-    cess on the tax alone, which is short of the law by 4% of any surcharge.
+    cess on the tax alone. Where surcharge is due, the law charges more than `tax()` says.
+  - **Dividend and bonus stripping** (section 94(7) and (8)), which can disallow a loss.
   - **Charges as a deduction from capital gains.** `Trade.gain` is gross. Brokerage, stamp duty,
     the DP charge and GST are deductible transfer expenses (STT correctly is not), and `tax()`
     does not net them off. It also does not set a short-term loss off against a long-term gain,
-    and carries no loss into a later year. All three *overstate* tax, so no backtest is
-    flattered, but a tax figure from here is an upper bound rather than a return.
+    and carries no loss into a later year. All three *overstate* tax. With surcharge or stripping
+    left out, the figure is still not an upper bound for every taxpayer.
 """
 
 from __future__ import annotations
@@ -593,7 +594,19 @@ def tax(
 
 
 def _check_taxable(trade: Trade, cfg: CostsConfig) -> None:
-    """Refuse a trade whose instrument is not known to be taxed at the equity rates."""
+    """Refuse a trade that is not a delivery round trip taxed at the equity rates."""
+    if not isinstance(trade.qty, int) or isinstance(trade.qty, bool) or trade.qty <= 0:
+        raise CostsError(f"{trade.symbol}: qty must be a positive int, got {trade.qty!r}")
+    # A nil cost is real (bonus shares); a negative one, or a sale for nothing, is not.
+    if trade.buy_price < 0 or trade.sell_price <= 0:
+        raise CostsError(
+            f"{trade.symbol}: bad prices, buy {trade.buy_price}, sell {trade.sell_price}"
+        )
+    if trade.sell_date <= trade.buy_date:
+        raise CostsError(
+            f"{trade.symbol}: sold {trade.sell_date}, bought {trade.buy_date}; "
+            "intraday and short sales are not allowed"
+        )
     _check_symbol_instrument(trade.symbol, trade.instrument, cfg)
     if trade.instrument == "other_fund_unit":
         raise CostsError(f"tax on {trade.symbol}, a non-equity fund, is not modelled")
@@ -637,7 +650,8 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
     ltcg_taxable_total = sum((g.gain for g in ltcg_left), Decimal("0"))
 
     total_tax = _paisa(stcg_tax + ltcg_tax)
-    cess_rate, assumed = _cess_rate(group, cfg)
+    assumed = _assumed_rates(group, cfg)
+    cess_rate, cess_assumed = _cess_rate(group, cfg)
     cess = _paisa((stcg_tax + ltcg_tax) * cess_rate)
 
     return TaxResult(
@@ -650,7 +664,21 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
         total_tax=total_tax,
         cess=cess,
         total_tax_with_cess=total_tax + cess,
-        assumed=assumed,
+        assumed=assumed + cess_assumed,
+    )
+
+
+def _assumed_rates(group: list[Trade], cfg: CostsConfig) -> tuple[str, ...]:
+    """Which of "stcg" and "ltcg" priced a sale from an assumed block."""
+    used: dict[str, list[Mapping[str, Any]]] = {"stcg": [], "ltcg": []}
+    for trade in group:
+        name = "ltcg" if _is_long_term(trade, cfg) else "stcg"
+        table = cfg.ltcg if name == "ltcg" else cfg.stcg
+        used[name].append(_pick(table, trade.sell_date, name))
+    return tuple(
+        name
+        for name, blocks in used.items()
+        if "assumed" in [_verification(block, name) for block in blocks]
     )
 
 
@@ -673,7 +701,11 @@ def _set_off(gains: Iterable[_RateGain], amount: Decimal) -> list[_RateGain]:
 def _cess_rate(group: list[Trade], cfg: CostsConfig) -> tuple[Decimal, tuple[str, ...]]:
     """The year's cess as a fraction of tax, and `("cess",)` if any sale's block is assumed."""
     blocks = [_pick(cfg.cess, trade.sell_date, "cess") for trade in group]
-    rates = {Decimal(str(block["percent"])) / HUNDRED for block in blocks}
+    percents = {Decimal(str(block.get("percent", 0))) for block in blocks}
+    if not all(1 <= percent <= HUNDRED / 10 for percent in percents):
+        # 0.04 typed for 4.0 would quietly charge a hundredth of the cess.
+        raise CostsError(f"cess percent must be from 1 to 10, got {sorted(percents)}")
+    rates = {percent / HUNDRED for percent in percents}
     if len(rates) != 1:
         raise CostsError(f"the cess changes inside a financial year, not modelled: {sorted(rates)}")
     assumed = any(_verification(block, "cess") == "assumed" for block in blocks)
