@@ -8,8 +8,9 @@ time, 60 a run), imported with the same `update_day` the owner's hand downloads 
 What this step never does:
 - fail the run because NSE is unreachable, slow, has not published yet, or refused us: the broker's
   prices still serve the day and the next run tries again (a refusal is the exception: see below);
-- retry after a refusal. A 401, 403, 429 or 451 writes `nse_blocked.txt` and nothing more is sent
-  by any step until the owner deletes the file (ADR 0017 clause 6).
+- retry after a refusal. A 401, 403, 429 or 451 is recorded under `state/` and nothing more is sent
+  by any step until the owner runs `qp data nse-clear` (ADR 0017 clause 6, ADR 0021). Nothing
+  expires the block by itself.
 
 What it does fail on: a file that downloads but cannot be read, or that disagrees with a stored
 day. That is a data problem, not a network one.
@@ -55,7 +56,10 @@ def _download(
     try:
         result = fetch_all(transport(), [NAME.format(day=day)], data_dir, data_dir / INBOX)
     except nse_web.NseBlockedError as error:
-        nse_web.record_block(data_dir, str(error), now().isoformat(), error=error)
+        try:
+            nse_web.record_block(data_dir, str(error), now().isoformat(), error=error)
+        except OSError as write_error:  # failing to write the record must not hide the refusal
+            log.error("official bhavcopy %s: could not record the refusal: %s", day, write_error)
         log.warning("official bhavcopy %s: NSE refused us, nothing more is sent: %s", day, error)
         return "blocked"
     except (

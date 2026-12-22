@@ -42,7 +42,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, ClassVar, Final
@@ -212,46 +212,42 @@ def is_nse(url: str) -> bool:
 
 # A refusal is remembered on disk so the next scheduled run (a new process) does not ask again
 # (ADR 0017 clause 6, P0-19, ADR 0021). The record is `state/nse_refusal.json`: host, status, time
-# and run id, written atomically. It blocks every NSE caller for `REFUSAL_COOL_DOWN`, or until the
-# owner runs `qp data nse-clear`. An unreadable record counts as blocked, never as clear.
+# and run id, written atomically. It blocks every NSE caller until the owner runs
+# `qp data nse-clear`; nothing expires it, because a refusal is a stop and the scheduler must never
+# retry (CLAUDE.md, ADR 0017). An unreadable record counts as blocked, never as clear.
 # `nse_blocked.txt` is the older one-line flag the news and bhavcopy steps used; it is
-# still written alongside, and a flag found alone still blocks (and never expires by itself).
+# still written alongside, and a flag found alone still blocks.
 BLOCK_FLAG: Final = "nse_blocked.txt"
 REFUSAL_STATE: Final = Path("state") / "nse_refusal.json"
-REFUSAL_COOL_DOWN: Final = timedelta(hours=24)
 _RUN_ID: Final = uuid.uuid4().hex  # one id per process, i.e. per command run
+_REPLACE_ATTEMPTS: Final = 5
+_REPLACE_PAUSE_SECONDS: Final = 0.05
 
 
 def _refusal_file(data_dir: Path) -> Path:
     return data_dir / REFUSAL_STATE
 
 
-def _as_utc(moment: datetime) -> datetime:
-    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
-
-
 def block_reason(data_dir: Path, now: datetime | None = None) -> str | None:
-    """Why NSE is blocked for this data folder, or None if it is not (cool-down passed or never
-    refused). Fails safe: a state file that cannot be read or understood is a block."""
-    moment = _as_utc(now or datetime.now(UTC))
+    """Why NSE is blocked for this data folder, or None if it was never refused or the owner
+    cleared it. `now` is accepted for callers' clocks but never matters: a block does not expire.
+    Fails safe: a state file that cannot be read or understood is a block."""
+    del now
     state = _refusal_file(data_dir)
     if state.exists():
         try:
             record = json.loads(state.read_text(encoding="utf-8"))
-            refused_at = _as_utc(datetime.fromisoformat(record["refused_at"]))
+            refused_at = datetime.fromisoformat(record["refused_at"])
             host, status, run_id = record["host"], record["status"], record["run_id"]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return (
                 f"{REFUSAL_STATE.as_posix()} is unreadable, so NSE is treated as blocked "
                 "(run `qp data nse-clear` after checking it)"
             )
-        until = refused_at + REFUSAL_COOL_DOWN
-        if moment >= until:
-            return None
         return (
             f"NSE refused us (host {host}, HTTP {status}, run {run_id}) at "
-            f"{refused_at.isoformat()}; no request is sent before {until.isoformat()} "
-            "or `qp data nse-clear`"
+            f"{refused_at.isoformat()}; no request is sent until the owner runs "
+            "`qp data nse-clear`"
         )
     flag = data_dir / BLOCK_FLAG
     if not flag.exists():
@@ -267,9 +263,19 @@ def require_not_blocked(data_dir: Path, now: datetime | None = None) -> None:
 
 def _write_atomic(target: Path, text: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    partial.write_text(text, encoding="utf-8")
-    os.replace(partial, target)
+    partial = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        partial.write_text(text, encoding="utf-8")
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(partial, target)
+                return
+            except PermissionError:  # Windows: a scanner or reader holds the file for a moment
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                _sleep(_REPLACE_PAUSE_SECONDS)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def record_block(
@@ -280,7 +286,7 @@ def record_block(
     error: NseBlockedError | None = None,
     run_id: str | None = None,
 ) -> None:
-    """Remember a refusal so no later run sends another request until the cool-down passes."""
+    """Remember a refusal so no later run sends another request until the owner clears it."""
     record = {
         "host": error.host if error else "",
         "status": error.status if error else None,
@@ -397,9 +403,17 @@ class ThrottledTransport:
     def __init__(self, inner: Transport) -> None:
         self._inner = inner
 
+    @staticmethod
+    def _require_clear() -> None:
+        """A refusal on disk stops every NSE request, even from a caller that forgot to ask. The
+        data folder is `QP_DATA_DIR`; callers keep their own earlier check (ADR 0021)."""
+        if folder := os.environ.get("QP_DATA_DIR"):
+            require_not_blocked(Path(folder))
+
     def get_json(self, url: str) -> Any:
         if not is_nse(url):
             return self._inner.get_json(url)
+        self._require_clear()
         with _Turn(url):
             try:
                 return self._inner.get_json(url)
@@ -413,6 +427,7 @@ class ThrottledTransport:
     def download(self, url: str, destination: Path) -> tuple[str, int]:
         if not is_nse(url):
             return self._inner.download(url, destination)
+        self._require_clear()
         with _Turn(url):
             try:
                 digest, size = self._inner.download(url, destination)

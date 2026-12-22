@@ -1,20 +1,25 @@
 """A refusal from NSE survives across scheduled runs (P0-19, ADR 0017 clause 6 and ADR 0021).
 
 Every run here is a "new process" in the only way that matters: nothing is carried in memory, only
-what is under the data folder. The clock is injected; nothing sleeps.
+what is under the data folder. The clock is injected; nothing sleeps; nothing reaches a network.
+A refusal never expires: only `clear_block` (`qp data nse-clear`) ends it.
 """
 
 import json
+import os
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
+from pipelines.news import news_job
 from qp.cli import app
+from qp.data import nse_circulars
 from qp.data import nse_web as web
 from qp.data import official_bhavcopy as official
 from qp.data.nse_web import NseBlockedError
+from qp.llm import claude
 
 T0 = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
 STATE = "state/nse_refusal.json"
@@ -64,27 +69,50 @@ def test_the_refusal_survives_two_runs_and_two_transports(tmp_path: Path) -> Non
     web.record_block(
         tmp_path, "403", T0.isoformat(), error=NseBlockedError("403", status=403), run_id="a"
     )
-    second = _Refusing()  # the next scheduled run: a different transport, nothing in memory
+    built: list[object] = []  # the next scheduled run: its transport factory must never be used
+
+    def second_run_transport() -> _Refusing:
+        built.append(1)
+        return _Refusing()
+
     reason = web.block_reason(tmp_path, now=T0 + timedelta(hours=1))
     assert reason is not None
     with pytest.raises(NseBlockedError, match="refused"):
         web.require_not_blocked(tmp_path, now=T0 + timedelta(hours=1))
-    assert second.calls == 0
+    outcome = official._download(
+        tmp_path, date(2026, 12, 19), second_run_transport, lambda: T0 + timedelta(hours=1)
+    )
+    assert outcome == "blocked"
+    assert built == []  # no transport was even built for the second run
 
 
-def test_the_cool_down_is_24_hours_and_expires_exactly(tmp_path: Path) -> None:
-    assert timedelta(hours=24) == web.REFUSAL_COOL_DOWN
+def test_a_refusal_stays_in_force_after_any_elapsed_time(tmp_path: Path) -> None:
+    # Replaces the 24 h cool-down tests: the owner decided a refusal never expires (ADR 0021).
+    assert not hasattr(web, "REFUSAL_COOL_DOWN")
     _refuse(tmp_path)
-    just_before = T0 + web.REFUSAL_COOL_DOWN - timedelta(seconds=1)
-    assert web.block_reason(tmp_path, now=just_before) is not None
-    assert web.block_reason(tmp_path, now=T0 + web.REFUSAL_COOL_DOWN) is None
-    web.require_not_blocked(tmp_path, now=T0 + web.REFUSAL_COOL_DOWN)  # does not raise
+    for elapsed in (timedelta(hours=1), timedelta(hours=24), timedelta(days=400)):
+        assert web.block_reason(tmp_path, now=T0 + elapsed) is not None
+        with pytest.raises(NseBlockedError):
+            web.require_not_blocked(tmp_path, now=T0 + elapsed)
+    assert (tmp_path / STATE).exists()
 
 
-def test_a_new_refusal_restarts_the_cool_down(tmp_path: Path) -> None:
+def test_only_clear_block_ends_a_refusal(tmp_path: Path) -> None:
     _refuse(tmp_path)
-    _refuse(tmp_path, when=T0 + timedelta(hours=30))
-    assert web.block_reason(tmp_path, now=T0 + timedelta(hours=40)) is not None
+    assert web.block_reason(tmp_path, now=T0 + timedelta(days=400)) is not None
+    assert web.clear_block(tmp_path) is True
+    assert web.block_reason(tmp_path, now=T0 + timedelta(days=400)) is None
+
+
+def test_a_later_refusal_does_not_wrongly_restart_or_release_anything(tmp_path: Path) -> None:
+    _refuse(tmp_path)
+    _refuse(tmp_path, when=T0 + timedelta(days=30), status=429)
+    record = json.loads((tmp_path / STATE).read_text(encoding="utf-8"))
+    assert record["status"] == 429  # the latest refusal is what is shown
+    for elapsed in (timedelta(days=30, seconds=1), timedelta(days=400)):
+        assert web.block_reason(tmp_path, now=T0 + elapsed) is not None
+    assert web.clear_block(tmp_path) is True
+    assert web.block_reason(tmp_path) is None
 
 
 @pytest.mark.parametrize(
@@ -124,13 +152,6 @@ def test_clear_also_clears_a_corrupt_state_file(tmp_path: Path) -> None:
     (tmp_path / STATE).write_text("{", encoding="utf-8")
     assert web.clear_block(tmp_path) is True
     assert web.block_reason(tmp_path, now=T0) is None
-
-
-def test_nothing_clears_a_block_automatically_inside_the_cool_down(tmp_path: Path) -> None:
-    _refuse(tmp_path)
-    for hours in (1, 6, 12, 23):
-        assert web.block_reason(tmp_path, now=T0 + timedelta(hours=hours)) is not None
-    assert (tmp_path / STATE).exists()
 
 
 def test_the_daily_bhavcopy_step_stops_on_a_refusal_written_by_another_step(
@@ -204,3 +225,162 @@ def test_nse_clear_command_removes_the_block(
     assert web.block_reason(tmp_path) is None
     again = runner.invoke(app, ["data", "nse-clear"])
     assert again.exit_code == 0 and "not blocked" in again.output
+
+
+# --- one refusal stops every other caller -------------------------------------------------------
+
+FILE_URL = "https://nsearchives.nseindia.in/content/x.pdf"
+
+
+class _RefusingNews:
+    """Counts requests; used where a transport must never be asked."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    def get_json(self, url: str) -> object:
+        self.urls.append(url)
+        raise NseBlockedError("403", host="www.example-nse.test", status=403)
+
+
+def _no_feed(url: str) -> bytes:
+    return b'<?xml version="1.0"?><rss version="2.0"><channel></channel></rss>'
+
+
+def _run_news(data_dir: Path, transport: object) -> str:
+    def no_model(*args: object, **kwargs: object) -> object:
+        raise claude.ClaudeError("no model in this test")
+
+    return news_job(
+        data_dir,
+        latest=lambda: date(2026, 12, 18),
+        symbols=lambda _: ["AAA"],
+        transport=lambda: transport,
+        now=lambda: T0,
+        runner=no_model,  # type: ignore[arg-type]
+        feed_get=_no_feed,
+    )()
+
+
+def test_a_refusal_recorded_by_data_fetch_blocks_the_news_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web.reset_run_budget()
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    listing = tmp_path / "list.txt"
+    listing.write_text(FILE_URL + "\n", encoding="utf-8")
+    fetching = _Refusing()
+    monkeypatch.setattr(web, "nse_transport", lambda: fetching)
+    result = CliRunner().invoke(app, ["data", "fetch", str(listing)])
+    assert result.exit_code == 1 and fetching.calls == 1
+    record = json.loads((tmp_path / STATE).read_text(encoding="utf-8"))
+    assert record["status"] == 403 and record["host"] == "www.example-nse.test"
+
+    news_transport = _RefusingNews()
+    troubles = _run_news(tmp_path, news_transport)
+    assert news_transport.urls == []  # the news step sent nothing
+    assert "collect failed" in troubles and "refused" in troubles
+
+
+def test_a_refusal_recorded_by_the_news_step_blocks_data_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run_news(tmp_path, _RefusingNews())
+    assert web.block_reason(tmp_path) is not None
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    listing = tmp_path / "list.txt"
+    listing.write_text(FILE_URL + "\n", encoding="utf-8")
+
+    def boom() -> object:
+        raise AssertionError("a request was prepared while NSE is blocked")
+
+    monkeypatch.setattr(web, "nse_transport", boom)
+    result = CliRunner().invoke(app, ["data", "fetch", str(listing)])
+    assert result.exit_code == 1 and "nse-clear" in result.output
+
+
+def test_data_fetch_writes_the_refusal_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web.reset_run_budget()
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    listing = tmp_path / "list.txt"
+    listing.write_text(FILE_URL + "\n", encoding="utf-8")
+    monkeypatch.setattr(web, "nse_transport", _Refusing)
+    CliRunner().invoke(app, ["data", "fetch", str(listing)])
+    assert (tmp_path / STATE).exists() and (tmp_path / web.BLOCK_FLAG).exists()
+
+
+def test_circulars_search_writes_the_refusal_even_when_the_error_is_wrapped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web.reset_run_budget()
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(web, "nse_transport", _Refusing)
+
+    def wrapped(*args: object, **kwargs: object) -> object:
+        try:
+            raise NseBlockedError("403", host="www.example-nse.test", status=403)
+        except NseBlockedError as cause:
+            raise nse_circulars.CircularsError("circular search failed") from cause
+
+    monkeypatch.setattr(nse_circulars, "search", wrapped)
+    result = CliRunner().invoke(app, ["data", "circulars", "search", "--no-audit"])
+    assert result.exit_code == 1
+    record = json.loads((tmp_path / STATE).read_text(encoding="utf-8"))
+    assert record["status"] == 403
+
+
+# --- the shared transport enforces the block itself ---------------------------------------------
+
+
+def test_the_shared_transport_sends_nothing_while_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    web.reset_run_budget()
+    _refuse(tmp_path)
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    inner = _Refusing()
+    transport = web.ThrottledTransport(inner)
+    with pytest.raises(NseBlockedError, match="Blocked"):
+        transport.get_json(FILE_URL)
+    with pytest.raises(NseBlockedError, match="Blocked"):
+        transport.download(FILE_URL, tmp_path / "x.pdf")
+    assert inner.calls == 0
+    assert web.requests_made() == 0  # not even counted against the run's budget
+
+
+# --- the record is written robustly -------------------------------------------------------------
+
+
+def test_a_transient_permission_error_on_replace_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = os.replace
+    attempts: list[int] = []
+
+    def flaky(src: object, dst: object) -> None:
+        attempts.append(1)
+        if len(attempts) <= 2:
+            raise PermissionError("held by a scanner")
+        real(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(web.os, "replace", flaky)
+    monkeypatch.setattr(web, "_sleep", lambda _: None)
+    _refuse(tmp_path)
+    assert web.block_reason(tmp_path) is not None
+    assert not list((tmp_path / "state").glob("*.tmp"))
+
+
+def test_a_failure_to_write_the_record_does_not_hide_the_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def denied(src: object, dst: object) -> None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(web.os, "replace", denied)
+    monkeypatch.setattr(web, "_sleep", lambda _: None)
+    transport = _Refusing()
+    outcome = official._download(tmp_path, date(2026, 12, 19), lambda: transport, lambda: T0)
+    assert outcome == "blocked" and transport.calls == 1
+    assert not list((tmp_path / "state").glob("*.tmp"))  # temp files are cleaned up

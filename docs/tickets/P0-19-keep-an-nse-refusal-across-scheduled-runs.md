@@ -1,7 +1,7 @@
 # P0-19: Keep an NSE refusal across scheduled runs
 
 - Phase: 0
-- Status: review (check passes; owner to review ADR 0021)
+- Status: review (check passes; owner to review ADR 0021, proposed)
 - Depends on: P0-17
 - protected: no
 - Spec: ADR 0017 clause 6
@@ -29,3 +29,11 @@ ADR 0017 clause 6 forbids.
 - [x] Tests: a refusal in `qp data fetch` blocks the news step, and the reverse; a cleared block
       allows the next request.
 - [x] `scripts\windows\check.ps1` passes.
+
+## Notes
+
+- The block never expires; only `qp data nse-clear` ends it (ADR 0021). A timed cool-down would
+  need the owner's approval.
+- The shared transport also refuses to send while the record exists (uses `QP_DATA_DIR`).
+- Known gap, not in scope: the nightly `nse_check` step uses `mcp.nseindia.in`, which ADR 0017
+  treats separately; it does not read the refusal record.
