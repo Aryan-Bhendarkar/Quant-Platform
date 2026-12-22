@@ -132,6 +132,10 @@ class NseBlockedError(Exception):
         self.status = status
 
 
+class NseNotSentError(NseBlockedError):
+    """We sent nothing because an earlier refusal is in force. It carries no new information."""
+
+
 class NseRecordError(Exception):
     """A refusal could not be written anywhere, so the next run would not know about it.
     Deliberately not an `OSError`: no caller's network or disk handling may swallow it."""
@@ -298,7 +302,7 @@ def _reason_on_disk(data_dir: Path) -> str | None:
 def require_not_blocked(data_dir: Path, now: datetime | None = None) -> None:
     """Raise `NseBlockedError` before any request is made if a refusal is still in force."""
     if reason := block_reason(data_dir, now):
-        raise NseBlockedError(f"Blocked: {reason}. Nothing was sent (ADR 0017 clause 6).")
+        raise NseNotSentError(f"Blocked: {reason}. Nothing was sent (ADR 0017 clause 6).")
 
 
 def _write_atomic(target: Path, text: str) -> None:
@@ -367,7 +371,10 @@ def remember_refusal(
     data_dir: Path, error: NseBlockedError, when: datetime | None = None
 ) -> str | None:
     """The one way to record a refusal while handling it: it never raises, so nothing can replace
-    the refusal. Returns None when it is on disk, else a warning the caller must show."""
+    the refusal. Returns None when it is on disk, else a warning the caller must show.
+    A "nothing was sent" error never replaces the record of the refusal that caused it."""
+    if isinstance(error, NseNotSentError) and _reason_on_disk(data_dir):
+        return None
     try:
         record_block(data_dir, str(error), (when or datetime.now(UTC)).isoformat(), error=error)
     except NseRecordError as problem:
@@ -413,7 +420,7 @@ def _require_clear() -> None:
     if folder := os.environ.get("QP_DATA_DIR"):
         require_not_blocked(Path(folder))
     elif _refused is not None:
-        raise NseBlockedError(
+        raise NseNotSentError(
             f"Blocked: NSE refused us earlier in this run ({_refused}). Nothing was sent "
             "(ADR 0017 clause 6)."
         )

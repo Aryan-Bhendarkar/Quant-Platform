@@ -573,3 +573,57 @@ def test_nse_clear_works_when_a_record_is_a_folder(
     result = CliRunner().invoke(app, ["data", "nse-clear"])
     assert result.exit_code == 0 and "cleared" in result.output
     assert web.block_reason(tmp_path) is None
+
+
+# --- "nothing was sent" is not a new refusal ----------------------------------------------------
+
+
+def test_a_not_sent_error_does_not_overwrite_the_recorded_refusal(tmp_path: Path) -> None:
+    _refuse(tmp_path, status=429)
+    before = (tmp_path / STATE).read_bytes()
+    with pytest.raises(NseBlockedError) as caught:
+        web.require_not_blocked(tmp_path)
+    assert web.remember_refusal(tmp_path, caught.value) is None
+    assert (tmp_path / STATE).read_bytes() == before
+
+
+def test_data_fetch_keeps_the_record_when_a_block_appears_before_the_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float]
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    listing = tmp_path / "list.txt"
+    listing.write_text(FILE_URL + "\n", encoding="utf-8")
+    inner = _Refusing()
+
+    def refused_elsewhere() -> web.ThrottledTransport:  # after the command's own first check
+        _refuse(tmp_path, status=429)
+        web.forget_refusal_in_memory()
+        return web.ThrottledTransport(inner)
+
+    monkeypatch.setattr(web, "nse_transport", refused_elsewhere)
+    result = CliRunner().invoke(app, ["data", "fetch", str(listing)])
+    assert result.exit_code == 1 and inner.calls == 0
+    record = json.loads((tmp_path / STATE).read_text(encoding="utf-8"))
+    assert record["status"] == 429 and record["run_id"] == "run-1"
+
+
+def test_a_not_sent_error_is_recorded_when_nothing_is_on_disk(tmp_path: Path) -> None:
+    with pytest.raises(web.NseRecordError), pytest.MonkeyPatch.context() as broken:
+        _break_all_writes(broken)
+        _refuse(tmp_path)  # only this process knows about the refusal
+    with pytest.raises(NseBlockedError) as caught:
+        web.require_not_blocked(tmp_path)
+    assert web.remember_refusal(tmp_path, caught.value) is None
+    assert (tmp_path / STATE).exists()  # now the next run knows too
+
+
+# --- the tests themselves never touch a real data folder -----------------------------------------
+
+
+def test_a_refusal_cannot_be_written_or_cleared_outside_the_test_folders() -> None:
+    outside = Path(__file__).parent / "not-a-test-folder"
+    with pytest.raises(AssertionError, match="outside the test folders"):
+        web.record_block(outside, "403", T0.isoformat())
+    with pytest.raises(AssertionError, match="outside the test folders"):
+        web.clear_block(outside)
+    assert not outside.exists()
