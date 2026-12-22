@@ -89,6 +89,11 @@ def _adj_close(prices: pl.DataFrame, actions: pl.DataFrame, asof: date) -> list[
         ("Bonus 2:3", "bonus", 3 / 5),
         ("Bonus - 1:4", "bonus", 0.8),
         ("AGM/Div-Rs.5/Bonus 1:1", "bonus", 0.5),
+        (
+            "Face Valus Split (Sub-Division) - From Rs 10/- Per To Rs 2/- Per Share",
+            "split",
+            0.2,
+        ),  # CORPBANK 2015
     ],
 )
 def test_split_and_bonus_purposes(purpose: str, kind: str, factor: float) -> None:

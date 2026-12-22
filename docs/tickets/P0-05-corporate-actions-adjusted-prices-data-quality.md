@@ -13,7 +13,7 @@ Prices are adjusted correctly and bad data is caught before any strategy sees it
 ## Acceptance criteria
 
 - [x] `corporate_actions` table (splits, bonuses, dividends) with ex-dates
-- [x] Adjustment factors applied point-in-time (no future actions leak into past prices)
+- [x] Adjustment factors applied point-in-time: no future PRICE or action changes a price at asof. Two disclosed exceptions that only route or rescale and carry no price information: renames dated after asof decide which company an old action belongs to, and later splits rebase old percent dividends to the face value of the day (11 dividends are rejected because of a later split with no usable ratio). Review of 2026-12-22 (verifier and risk reviewer): SAFE for backtesting.
 - [ ] Quality checks (built; the missing-days check cannot be certified for 2005-2024, which have no holiday lists, so it is UNVERIFIED there): missing trading days, zero/negative prices, >40% one-day moves without an action, duplicate rows
 - [x] `uv run qp data check` prints a report and exits non-zero on failure
 
@@ -107,3 +107,10 @@ in raw prices; see `docs/research/p0-04-verification-2026-12-09.md`.
 - Dividends on a split ex-date: the same ambiguity (not counted in the report).
 - SHREECEM 2014 and the other additive rows are summed from the text; a revised purpose may replace
   rather than add.
+
+## Review 2026-12-22 (PR #30, fresh verifier + risk/security reviewer)
+
+- Verifier: SIGN-OFF with findings; risk reviewer: safe to merge. No existing test changed; 4 of 4 mutation spot-checks caught.
+- Rule 5 question (owner: accept only if it does not harm backtests): the 2025-26 facts only rescale units and route old actions to the right company; no future price, return or signal reaches `adjusted_prices`. Tested at 5 asof dates (2008, 2012, 2016, 2019, 2022): every difference between the full and the truncated world was a routed pre-asof action (the truncated world is the wrong one); the only value-level dependence on later events is 11 rejected dividends (NIRMA, CORPBANK, MONNETISPA) and 1 (SIGNETIND), which only REMOVE data (total return of those stocks is understated by at most 1.1% and 4.1%). **Recorded as accepted on that basis.**
+- Fixed after the review: CORPBANK 2015 split ('From Rs 10/- Per To Rs 2/- Per Share') was rejected; the regex now accepts a bare 'Per'. Stale `_keyed` docstring corrected.
+- Known and unchanged: `adjusted_prices` needs a `volume` column; `big_moves` looks one day ahead only in the QC report; the reference face value may come from a CSV row dated after asof (SIGNETIND 2013).

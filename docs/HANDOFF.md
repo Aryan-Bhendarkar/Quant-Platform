@@ -64,7 +64,7 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
-- 2026-12-22 (lead): PR #30 P0-05 partial (corporate actions, point-in-time adjusted prices, `qp data check`; 3 verifier rounds, 992 tests). `qp data check` still FAILS on real history: 1,616 unexplained >40% moves (548 look like clean ratios, inferred, never applied) and no NSE holiday lists 2005-2024. Open for the owner: accept holdout-period corporate-structure facts (rule 5 reading), review the inferred rows, supply holiday lists. Next: P1-01 feature store (needs P0-05 merged) or P0-08.
+- 2026-12-22 (lead): PR #30 P0-05 partial (corporate actions, point-in-time adjusted prices, `qp data check`; 3 verifier rounds, 992 tests). `qp data check` still FAILS on real history: 1,615 unexplained >40% moves (548 look like clean ratios, inferred, never applied) and no NSE holiday lists 2005-2024. Open for the owner: accept holdout-period corporate-structure facts (rule 5 reading), review the inferred rows, supply holiday lists. Next: P1-01 feature store (needs P0-05 merged) or P0-08.
 
 - 2026-12-21 (lead, later): PR #25 P0-24 (late-run NSE check, verifier PASS); PR #26 P0-15 partial (liquidity universe + coverage stamp; verifier PASS WITH FINDINGS, fixed). Open: Nifty 200 overlap (no data), monthly table not written, gate refusal needs owner mode (proposal 2026-12-21-survivor-only-gate), HANDOFF's 17.67% unlinked figure did not reproduce (0.0 tested at 5 dates). Next: P0-05 corporate actions.
 

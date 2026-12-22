@@ -115,7 +115,7 @@ SPLIT_WORD = re.compile(r"\b(?:split|splt|spl|sub-?\s?division|consolidation|fv(
 STRONG_SPLIT_WORD = re.compile(r"\b(?:split|sub-?\s?division|consolidation)")
 FV_SPL = re.compile(r"\bfv\s*-?\s*spl")  # "Sch-Fv Spl-Int Div-80%": a face value split, no ratio
 SPLIT_RATIO = re.compile(
-    rf"(?:rs|re)?\.?\s*{NUMBER}\s*(?:/-|/|-)?\s*(?:per\s+(?:equity\s+)?share\s*)?(?:each\s*)?"
+    rf"(?:rs|re)?\.?\s*{NUMBER}\s*(?:/-|/|-)?\s*(?:per(?:\s+(?:equity\s+)?share)?\s*)?(?:each\s*)?"
     rf"(?:to\s*(?:face\s+value\s+)?(?:rs|re)?\.?\s*|(?<=[-/])\s*(?:rs|re)\.?\s*){NUMBER}"
 )
 RUPEES = re.compile(r"\b(?:rs|re)\.?\s*(\d+(?:\.\d+)?|\.\d+)")
@@ -655,10 +655,12 @@ def _keyed(frame: pl.DataFrame, date_col: str, spells: pl.DataFrame | None) -> p
        security. NSE files every action under the company's LATEST symbol, so an action dated
        before the company took that symbol (a rename) would otherwise never meet the prices of
        that period, which sit under the old symbol. Which company a symbol belongs to is a fixed
-       fact about the company, not a price; the rename is used only when the caller's `spells`
-       already hold it (`_spells` keeps only spells with `as_of <= asof`), so nothing is known
-       earlier than it was. A symbol that more than one company has held (reuse) is NOT mapped
-       here: it stays by day (rule 1) or by the plain symbol.
+       fact about the company, not a price. The rename is used from whatever `spells` the caller
+       passes: prices get the spells known at `asof`, but ACTIONS get the whole master
+       (`_prepared`: `_spells(history, NO_DATE)`), so a rename dated after `asof` (even 2025-26)
+       still routes an older action to its company. That only routes; it never adds a price
+       (verified by the PR #30 review). A symbol that more than one company has held (reuse)
+       is NOT mapped here: it stays by day (rule 1) or by the plain symbol.
     """
     if spells is None or frame.is_empty():
         return frame.with_columns(pl.col("symbol").alias("_key"))
