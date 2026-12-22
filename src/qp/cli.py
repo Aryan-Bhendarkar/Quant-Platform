@@ -74,8 +74,10 @@ def _remember_nse_refusal(data_dir: Path, error: BaseException) -> None:
     """A refusal (also one wrapped by the circular search) is stored for the next run."""
     refusal = error if isinstance(error, nse_web.NseBlockedError) else error.__cause__
     if isinstance(refusal, nse_web.NseBlockedError):
-        nse_web.record_block(data_dir, str(refusal), datetime.now(UTC).isoformat(), error=refusal)
-        typer.echo("Blocked: recorded; clear with `qp data nse-clear`.", err=True)
+        if warning := nse_web.remember_refusal(data_dir, refusal):
+            typer.echo(f"Blocked: {warning}", err=True)
+        else:
+            typer.echo("Blocked: recorded; clear with `qp data nse-clear`.", err=True)
 
 
 @history_app.command("download")

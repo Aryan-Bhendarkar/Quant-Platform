@@ -62,7 +62,8 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
                 transport(), start, end, now=now, keep=data_dir / "raw" / "nse" / "announcements"
             )
         except nse_web.NseBlockedError as error:
-            nse_web.record_block(data_dir, str(error), now().isoformat(), error=error)
+            if warning := nse_web.remember_refusal(data_dir, error, now()):
+                raise nse_web.NseBlockedError(f"{warning} Refusal: {error}") from error
             raise
         added = store.add(rows)
         store.mark_collected(end, now())

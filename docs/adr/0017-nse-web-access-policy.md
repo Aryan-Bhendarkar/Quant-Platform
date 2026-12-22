@@ -156,5 +156,5 @@ only within one.
 ## Amendment 2026-12-22: the refusal is remembered across runs
 
 Clause 6 now has a mechanism: `state/nse_refusal.json` under `QP_DATA_DIR` (host, status, time, run
-id; written atomically), checked by every NSE caller. It does not expire: the owner clears it with
+id; written atomically), checked by every NSE website caller (not the MCP server, see P0-25). It does not expire: the owner clears it with
 `qp data nse-clear` (ADR 0021, proposed). The budget in clause 2 is unchanged.
