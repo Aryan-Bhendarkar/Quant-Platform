@@ -53,8 +53,7 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Blocked (waiting for the owner)
 
-- 2026-12-21: PR #23 exemption-order decision; owner mode yes/no; branch protection on `main`;
-  fix the scheduled task path and `QP_DATA_DIR` after the folder move.
+- 2026-12-21 late: edit `.env` QP_DATA_DIR to `A:\Quant Space\qp-data` (the stray `A:\qp-data` is already gone, checked 2026-12-22); merge PRs by hand (branch protection is on); start owner-mode sessions with `scripts\windows\owner_session.ps1`. Owner decisions made: owner mode option B; exemption order = 10% gains first (P0-23 code, protected).
 - **Owner mode:** apply the P0-16 rate proposal. Then choose whether to use upper-bound
   assumptions for stamp duty, service tax, SEBI fee and pre-2019 brokerage. Until then 2008 cannot
   be priced and P1-03 cannot pass its gate.
@@ -68,6 +67,8 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
   nets losses across 2024-07-23 and uses the exemption on 10% gains first. Owner to decide: a
   short-term loss is not set off against a long-term gain (overstates tax). Sales from 2026-04-01
   use 2024 rates, marked `assumed`: read Finance Act 2026 before relying on them.
+
+- 2026-12-22 (lead): PR #30 P0-05 partial (corporate actions, point-in-time adjusted prices, `qp data check`; 3 verifier rounds, 992 tests). `qp data check` still FAILS on real history: 1,615 unexplained >40% moves (548 look like clean ratios, inferred, never applied) and no NSE holiday lists 2005-2024. Open for the owner: accept holdout-period corporate-structure facts (rule 5 reading), review the inferred rows, supply holiday lists. Next: P1-01 feature store (needs P0-05 merged) or P0-08.
 
 - 2026-12-21 (lead, later): PR #25 P0-24 (late-run NSE check, verifier PASS); PR #26 P0-15 partial (liquidity universe + coverage stamp; verifier PASS WITH FINDINGS, fixed). Open: Nifty 200 overlap (no data), monthly table not written, gate refusal needs owner mode (proposal 2026-12-21-survivor-only-gate), HANDOFF's 17.67% unlinked figure did not reproduce (0.0 tested at 5 dates). Next: P0-05 corporate actions.
 

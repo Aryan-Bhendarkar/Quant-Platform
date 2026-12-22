@@ -51,3 +51,15 @@ so he reads two short verdicts instead of every line.
 
 Until he says yes, the guard and the setting stay exactly as they are, and the lead works only the
 tickets that are not protected.
+
+
+## Decision and what was applied (2026-12-21)
+
+Aryan chose **option B**. Applied:
+- Branch protection on `main`: a pull request, one code-owner review and the passing `check` are required; no force-push, no deletion. Admin bypass is left on, because GitHub will not let one person approve their own PR. In practice **every merge is now Aryan's click** (the GitHub merge button offers the bypass). Agents do not use the bypass.
+- `scripts\windows\owner_session.ps1 -Ticket P1-03 -Slug validation-harness` starts the fenced session: a new git worktree and branch, `QP_OWNER_MODE=1` set only while `claude` runs: a try/finally clears it and returns you to your folder when claude exits (an earlier version left it set in the window; fixed after the 2026-12-22 review). The script refuses odd `-Ticket`/`-Slug` values and any folder that is not a `ticket/*` worktree. The guard file and the setting itself are unchanged.
+- Each protected diff needs `VERDICT: SIGN-OFF` from the verifier and `SAFE` from the risk-security reviewer in the PR description (docs/TEAM.md).
+
+Honest limits: inside the owner-mode session the hook allows everything, so the fence is the PR, CODEOWNERS and the two sign-offs, not the hook. Because admin bypass exists, a token with admin rights could still merge **or push straight to `main`** (`.claude/settings.json` only denies force-pushes); the rule that agents never do is a rule, not a lock. To turn that into a lock, add a second GitHub account as reviewer and set `enforce_admins` on.
+
+Note: with one GitHub account and one required review, every PR needs the admin bypass to merge, not just protected ones. That is the price of a one-person repo; a second account as reviewer would remove it.
