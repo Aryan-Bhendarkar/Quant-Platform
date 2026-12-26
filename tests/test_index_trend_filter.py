@@ -48,6 +48,18 @@ def _view(closes: list[float], symbol: str = ON) -> FeatureView:
     return FeatureView(compute_features(frame))
 
 
+def _glide(closes: list[float], days: int = 10) -> list[float]:
+    """The same path with every one-day step spread over the `days` sessions that end on it, so a
+    large move is a trend and not a jump that looks like an unapplied split."""
+    out = list(closes)
+    for i in range(1, len(closes)):
+        before, after = closes[i - 1], closes[i]
+        if before != after:
+            for k in range(1, days):
+                out[i - k] = after * (before / after) ** (k / days)
+    return out
+
+
 def _held(strategy: IndexTrendFilter, view: FeatureView, at: datetime) -> str | None:
     signals = strategy.generate(at, strategy.symbols, view)
     if signals.is_empty():
@@ -95,7 +107,7 @@ def test_switches_on_the_known_crossing_days() -> None:
     ],
 )
 def test_either_condition_is_enough(closes: list[float], held: str) -> None:
-    view = _view(closes)
+    view = _view(_glide(closes))
     assert _held(IndexTrendFilter(), view, known_after(_day(len(closes) - 1))) == held
 
 
@@ -136,6 +148,113 @@ def test_features_from_different_sessions_give_no_view() -> None:
     table = compute_features(frame)
     # the newest 12-month return is missing, so it is one session behind the average
     table = table.filter(~((pl.col("feature_name") == "ret_12m") & (pl.col("date") == _day(299))))
+    assert _held(IndexTrendFilter(), FeatureView(table), known_after(_day(299))) is None
+
+
+def _trend(n: int) -> list[float]:
+    """A steady rise: risk on once warmed up."""
+    return [100.0 * 1.001**i for i in range(n)]
+
+
+def _split(closes: list[float], at: int, factor: float) -> list[float]:
+    """The closes as stored when a split on session `at` was never applied."""
+    return [c * factor if i >= at else c for i, c in enumerate(closes)]
+
+
+@pytest.mark.parametrize("factor", [0.1, 0.5, 2 / 3, 2.0, 10.0])
+def test_an_unapplied_split_gives_no_view_until_it_leaves_the_window(factor: float) -> None:
+    strategy = IndexTrendFilter()
+    view = _view(_split(_trend(700), 300, factor))
+    held = {i: _held(strategy, view, known_after(_day(i))) for i in range(252, 700)}
+    # the 12-month return of session 552 starts from the close of session 300, after the split
+    assert [i for i, h in held.items() if h is None] == list(range(300, 552))
+    assert {h for h in held.values() if h is not None} == {ON}
+
+
+@pytest.mark.parametrize("at", [1, 2, 20, 21, 22, 23, 43])
+def test_an_unapplied_split_at_the_start_of_the_history_is_seen(at: int) -> None:
+    view = _view(_split(_trend(330), at, 0.1))
+    for i in range(252, at + 252):
+        assert _held(IndexTrendFilter(), view, known_after(_day(i))) is None
+
+
+def test_two_equal_splits_a_month_apart_do_not_hide_each_other() -> None:
+    view = _view(_split(_split(_trend(700), 300, 0.5), 321, 0.5))
+    for i in range(300, 321 + 252):
+        assert _held(IndexTrendFilter(), view, known_after(_day(i))) is None
+
+
+def test_an_unapplied_split_of_the_risk_off_etf_gives_no_view() -> None:
+    n = 320
+    frame = pl.DataFrame(
+        {
+            "symbol": [ON] * n + [OFF] * n,
+            "date": [_day(i) for i in range(n)] * 2,
+            "adj_close": _trend(n) + _split([1000.0] * n, 310, 0.1),
+            "turnover": [1e6] * 2 * n,
+        }
+    )
+    view = FeatureView(compute_features(frame))
+    assert _held(IndexTrendFilter(), view, known_after(_day(309))) == ON
+    assert _held(IndexTrendFilter(), view, known_after(_day(310))) is None
+
+
+def test_a_crash_the_size_of_the_market_wide_limit_is_still_a_signal() -> None:
+    # NSE halts trading for the day at a 20 percent index move: a real fall must switch to risk off
+    closes = [100.0] * 300 + [80.0]
+    assert _held(IndexTrendFilter(), _view(closes), known_after(_day(300))) == OFF
+
+
+@pytest.mark.leakage
+def test_an_unapplied_split_is_not_known_before_its_close() -> None:
+    closes = _split(_trend(320), 310, 0.1)
+    strategy = IndexTrendFilter()
+    just_before = known_after(_day(310)) - timedelta(seconds=1)
+    assert _held(strategy, _view(closes), just_before) == ON
+    assert _held(strategy, _view(closes[:310]), just_before) == ON
+    assert _held(strategy, _view(closes), known_after(_day(310))) is None
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), None])
+@pytest.mark.parametrize(
+    ("feature", "day"), [("ma200_dist", 299), ("ret_12m", 299), ("ret_1m", 299), ("ret_1m", 150)]
+)
+def test_a_value_that_is_not_finite_gives_no_view(
+    feature: str, day: int, bad: float | None
+) -> None:
+    table = compute_features(
+        pl.DataFrame(
+            {
+                "symbol": [ON] * 300,
+                "date": [_day(i) for i in range(300)],
+                "adj_close": _trend(300),
+                "turnover": [1e6] * 300,
+            }
+        )
+    )
+    here = (pl.col("feature_name") == feature) & (pl.col("date") == _day(day))
+    broken = table.with_columns(
+        pl.when(here).then(pl.lit(bad, pl.Float64)).otherwise(pl.col("value")).alias("value")
+    )
+    at = known_after(_day(299))
+    assert _held(IndexTrendFilter(), FeatureView(table), at) == ON
+    assert _held(IndexTrendFilter(), FeatureView(broken), at) is None
+
+
+@pytest.mark.parametrize("keep_from", [None, 290])
+def test_no_view_when_the_window_cannot_be_checked_for_jumps(keep_from: int | None) -> None:
+    table = compute_features(
+        pl.DataFrame(
+            {
+                "symbol": [ON] * 300,
+                "date": [_day(i) for i in range(300)],
+                "adj_close": _trend(300),
+                "turnover": [1e6] * 300,
+            }
+        )
+    )
+    kept = pl.lit(False) if keep_from is None else pl.col("date") >= _day(keep_from)
+    table = table.filter((pl.col("feature_name") != "ret_1m") | kept)
     assert _held(IndexTrendFilter(), FeatureView(table), known_after(_day(299))) is None
 
 
@@ -208,7 +327,7 @@ def test_a_different_config_changes_the_instruments_and_lookback(tmp_path: Path)
     assert strategy.role == {"gate"}
     # below the average, but up over 6 months and down over 12
     closes = [300.0] * 60 + [100.0] * 120 + [200.0] * 119 + [150.0]
-    assert _held(strategy, _view(closes, "AAA"), known_after(_day(299))) == "AAA"
+    assert _held(strategy, _view(_glide(closes), "AAA"), known_after(_day(299))) == "AAA"
 
 
 @pytest.mark.parametrize(
