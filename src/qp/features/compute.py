@@ -15,10 +15,18 @@ null: 1 for one month, ADV and 20-day vol, 3 for three months, 6 for six, 10 for
 average, 12 for twelve. Without `sessions` holes are not looked for; the build always passes them.
 
 Unexplained jumps: a one-day move of the ADJUSTED close over 40 percent and within 5 percent of a
-clean split or bonus ratio is most likely an action we do not have (WIPRO 2005-08-22). Every
-price window that crosses one is null; `adv_20d` is rupees traded and is kept. This is the
-`inferred` rule of `qp.data.quality` without its last condition: that rule spares a jump the NEXT
-day reverses, which is not known at the close of the jump day, so the `inferred` rows of the
+clean split or bonus ratio is most likely an action we do not have (WIPRO 2005-08-22). So is any
+fall to less than `EXTREME_RATIO` (0.22) of the last close, or the mirror-image rise, whatever the
+ratio: a split and a bonus together (ITC 2005-09-21, 1/15), a 100:1 ETF unit split, a demerger.
+0.22 was set by looking at our 2005-2024 prices: it is a 5:1 split on a day the share rises 10
+percent, and just under the deepest real one-day fall in them (SATYAMCOMP 2009-01-07, x0.225). A
+grid of combined ratios was tried instead and dropped: at 5 percent it misses ITC and already hits
+falls that look real (GTL 2011-06-20, COREEDUTEC 2013-02-25, both near 3/8). Combined actions
+milder than 0.22 are NOT caught.
+
+Every price window that crosses a jump is null; `adv_20d` is rupees traded and is kept. The first
+rule is the `inferred` rule of `qp.data.quality` without its last condition: that spares a jump the
+NEXT day reverses, which is not known at the close of the jump day, so the `inferred` rows of the
 action table must not be used here. Point in time costs us the reversed jumps as well (bad prints,
 and shares at 0.05 and 0.10 rupees), and any real halving or doubling in one day.
 
@@ -55,7 +63,8 @@ from datetime import UTC, date, datetime, time, timedelta
 import polars as pl
 
 # v2: windows count BE/BZ days, and are null over missing sessions or an unexplained jump
-FEATURE_VERSION = "v2"
+# v3: a fall below EXTREME_RATIO is a jump as well
+FEATURE_VERSION = "v3"
 CLOSE_KNOWN = time(16, 30)  # IST: the official close is known after this
 IST_OFFSET = timedelta(hours=5, minutes=30)
 MONTH = 21  # trading days
@@ -66,6 +75,7 @@ MOVE_THRESHOLD = 0.40
 CLEAN_TOLERANCE = 0.05
 _CLEAN_DROPS = (1 / 2, 1 / 3, 1 / 4, 1 / 5, 1 / 6, 1 / 8, 1 / 10, 1 / 20, 2 / 5)
 CLEAN_RATIOS = (*_CLEAN_DROPS, *(1 / f for f in _CLEAN_DROPS))
+EXTREME_RATIO = 0.22  # a deeper one-day fall is an action, whatever the ratio
 
 _RET = {"1m": 21, "3m": 63, "6m": 126, "12m": 252}
 FEATURE_NAMES: tuple[str, ...] = (
@@ -91,7 +101,8 @@ def missing_allowed(window: int) -> int:
 def _is_jump(ratio: pl.Expr) -> pl.Expr:
     """A one-day move that looks like a split or bonus nobody told us about (module docstring)."""
     clean = pl.any_horizontal(*[(ratio / c - 1).abs() <= CLEAN_TOLERANCE for c in CLEAN_RATIOS])
-    return ((ratio - 1).abs() > MOVE_THRESHOLD) & clean
+    extreme = (ratio < EXTREME_RATIO) | (ratio > 1 / EXTREME_RATIO)
+    return (((ratio - 1).abs() > MOVE_THRESHOLD) & clean) | extreme
 
 
 def compute_wide(adjusted: pl.DataFrame, sessions: Iterable[date] | None = None) -> pl.DataFrame:
