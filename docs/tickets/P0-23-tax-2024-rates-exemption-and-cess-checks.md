@@ -70,11 +70,12 @@ year to all long-term gains together, and includes the 4% health and education c
 ## Notes (2026-12-22)
 
 - Netting: losses, then the exemption, come off the gains lowest rate first (ADR 0015 item 6).
-- Cross-set-off: a short-term loss is **not** set off against a long-term gain (overstates tax).
-  Owner to confirm or change.
-- Cess: `unverified` for FY 2023-24 to 2025-26; `assumed` before that and from 2026-04-01.
-  Rates and exemption from 2026-04-01 are the 2024 values in new `assumed` blocks (no number
-  changed): Finance Act 2026 and the Income-tax Act, 2025 have not been read.
+- Cross-set-off (follow-up, 2026-12-22, owner decision): a short-term loss is set off against
+  short-term gains, then long-term gains. A long-term loss only against long-term gains.
+- Follow-up, 2026-12-22: the Income-tax Act, 2025 and Finance Act 2026 were read
+  (`docs/research/p0-23b-*`). FY 2026-27 rates and cess are now `unverified` (read in the statute,
+  never seen on a contract note), no number changed. `assumed`: before FY 2023-24 (cess) and from
+  2027-04-01.
 - From review: `tax()` now refuses a non-positive quantity, a negative cost, a nil sale price and
   a sale on or before the buy date.
 - No caller turns `tax()` into an after-tax return yet; P1-03 carries the criterion.

@@ -251,8 +251,11 @@ tax:
     - effective_from: 2024-07-23
       rate: 0.20
       verification: unverified
-    # The 2024 rate carried forward: no Act for FY 2026-27 has been read.
+    # Income-tax Act, 2025 s.196(1)(i); Finance Act, 2026 does not amend it (docs/research/p0-23b-*).
     - effective_from: 2026-04-01
+      rate: 0.20
+      verification: unverified
+    - effective_from: 2027-04-01                  # carried forward: no later Finance Act yet
       rate: 0.20
       verification: assumed
   ltcg_percent:                                   # holding > 12 months
@@ -265,12 +268,17 @@ tax:
       exemption_per_fy_inr: 100000
       verification: unverified
     # Finance (No. 2) Act 2024 s.31, p.28; one limit on the year's gains on both sides of the date
-    # (docs/research/p0-23-*). The Income-tax Act, 2025 (from 2026-04-01) has not been read.
+    # (docs/research/p0-23-*).
     - effective_from: 2024-07-23
       rate: 0.125
       exemption_per_fy_inr: 125000
       verification: unverified
-    - effective_from: 2026-04-01                  # carried forward, as stcg_percent
+    # Income-tax Act, 2025 s.198(2)(a); Finance Act, 2026 does not amend it (docs/research/p0-23b-*).
+    - effective_from: 2026-04-01
+      rate: 0.125
+      exemption_per_fy_inr: 125000
+      verification: unverified
+    - effective_from: 2027-04-01                  # carried forward, as stcg_percent
       rate: 0.125
       exemption_per_fy_inr: 125000
       verification: assumed
@@ -286,7 +294,10 @@ tax:
     - effective_from: 2023-04-01                  # Finance Acts 2024 and 2025, s.2(11)-(12)
       percent: 4.0
       verification: unverified
-    - effective_from: 2026-04-01                  # Finance Act 2026 not read
+    - effective_from: 2026-04-01                  # Finance Act, 2026 s.2(16)
+      percent: 4.0
+      verification: unverified
+    - effective_from: 2027-04-01                  # carried forward: no later Finance Act yet
       percent: 4.0
       verification: assumed
   # Section 55(2)(ac), Finance Act 2018 p.13-14. For a long-term sale on or after
