@@ -67,6 +67,7 @@ ROWS_FILE: Final = Path("reference") / "risk_flags.parquet"
 SNAPSHOTS_FILE: Final = Path("reference") / "risk_flag_snapshots.parquet"
 # a browser adds " (1)" to a name already taken, `qp.data.inbox` adds "-<sha8>"
 NAME: Final = re.compile(r"^REG_IND(\d{6})(?: \(\d+\))?(?:-[0-9a-f]{8})?\.csv$", re.I)
+LOOKS_LIKE: Final = re.compile(r"reg[\W_]*ind", re.I)  # REG_IND however it was retyped
 UNFINISHED: Final = (".part", ".tmp")  # a copy still being written, or left by a crash
 NORMAL_SERIES: Final = "EQ"
 MIN_SECURITIES: Final = 3000  # a file lists every NSE security, about 3,600: fewer is cut off
@@ -249,7 +250,7 @@ def held_files(data_dir: Path) -> list[Path]:
     folder = data_dir / REG_IND_DIR
     files = []
     for path in folder.iterdir() if folder.is_dir() else []:
-        if "reg_ind" not in path.name.lower() or path.name.lower().endswith(UNFINISHED):
+        if not LOOKS_LIKE.search(path.name) or path.name.lower().endswith(UNFINISHED):
             continue
         if not NAME.match(path.name):
             raise RiskFlagError(

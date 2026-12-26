@@ -485,6 +485,9 @@ def test_two_files_for_a_day_without_a_record_of_arrival_raise(tmp_path: Path) -
         "reg_ind_081226.csv",
         "REG_IND081226.csv.zip",
         "REG_IND08122026.csv",
+        "REG-IND081226.csv",
+        "reg ind 081226.csv",
+        "REGIND081226 (1).csv",
     ],
 )
 def test_an_unrecognised_reg_ind_file_raises(tmp_path: Path, name: str) -> None:
