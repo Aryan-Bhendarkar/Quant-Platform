@@ -114,6 +114,9 @@ Those are phase 1, and most of phase 1 is in the protected zone (needs owner mod
 | healthchecks.io URL in `.env` | Missed-run alerts |
 
 
+## Update 2026-12-22 (later): P0-23 follow-up in review
+- Short-term losses are now set off against long-term gains. FY 2026-27 rates and cess were read in the Income-tax Act, 2025 and Finance Act 2026 (unchanged). Assumed only from 2027-04-01 (and the cess before FY 2023-24). This replaces the two points in the update below.
+
 ## Update 2026-12-22: P0-23 in review
 - Item 4 above (tax): 4% cess and loss netting across 2024-07-23 are built, awaiting merge. Still not modelled: surcharge, carry-forward, short-term loss against long-term gain, non-equity funds. Sales from 2026-04-01 use 2024 rates (marked assumed).
 

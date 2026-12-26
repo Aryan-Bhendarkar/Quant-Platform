@@ -11,13 +11,30 @@ import polars as pl
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from typer.testing import CliRunner
 
 import qp.features.build as build_module
+import qp.features.compute as compute_module
+from qp import cli
+from qp.data import corporate_actions as ca
+from qp.data import quality
 from qp.data.bhavcopy import SCHEMA
 from qp.data.store import write_year
 from qp.features.build import build_features
-from qp.features.compute import FEATURE_NAMES, FEATURE_VERSION, compute_features, known_after
-from qp.features.store import AsOfError, FeatureView, check_as_of, write_features
+from qp.features.compute import (
+    FEATURE_NAMES,
+    FEATURE_VERSION,
+    compute_features,
+    known_after,
+    missing_allowed,
+)
+from qp.features.store import (
+    AsOfError,
+    FeatureVersionError,
+    FeatureView,
+    check_as_of,
+    write_features,
+)
 
 START = date(2020, 1, 1)
 
@@ -569,3 +586,332 @@ def test_a_failed_build_leaves_the_previous_table(
         build_features(tmp_path, _split_adjuster(date(2030, 1, 1)))  # type: ignore[arg-type]
     after = {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")}
     assert after == before
+
+
+def test_a_failed_swap_puts_the_previous_table_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The old table is already moved aside when the new one cannot be moved in (on Windows, a
+    reader holding a file open is enough)."""
+    days, closes = _true_prices(400, date(2023, 1, 1), seed=52)
+    _store(tmp_path, _split_prices(days, closes, date(2030, 1, 1)))
+    build_features(tmp_path, _split_adjuster(date(2030, 1, 1)))  # type: ignore[arg-type]
+    before = {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")}
+    assert before
+
+    real = Path.replace
+
+    def flaky(self: Path, target: Path) -> Path:
+        if self.parent.name == "features_building" and self.name == "features":
+            raise PermissionError("the file is in use")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky)
+    with pytest.raises(PermissionError, match="in use"):
+        build_features(tmp_path, _split_adjuster(date(2030, 1, 1)))  # type: ignore[arg-type]
+    after = {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")}
+    assert after == before
+    assert not (tmp_path / "features_old").exists()
+
+
+def test_a_process_killed_between_the_two_renames_is_repaired_by_the_next_build(
+    tmp_path: Path,
+) -> None:
+    """Killed after the old table moved aside: the next build puts it back before anything else,
+    so that build failing too still leaves a table."""
+    days, closes = _true_prices(400, date(2023, 1, 1), seed=53)
+    _store(tmp_path, _split_prices(days, closes, date(2030, 1, 1)))
+    build_features(tmp_path, _split_adjuster(date(2030, 1, 1)))  # type: ignore[arg-type]
+    before = {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")}
+    (tmp_path / "features").rename(tmp_path / "features_old")
+
+    def broken(_: pl.DataFrame) -> pl.DataFrame:
+        raise RuntimeError("no actions")
+
+    with pytest.raises(RuntimeError, match="no actions"):
+        build_features(tmp_path, broken)
+    assert {p.name: p.read_bytes() for p in (tmp_path / "features").glob("*")} == before
+
+
+# ------------------------------------------- BE/BZ days and missing sessions
+
+
+def _series_prices(
+    days: list[date], closes: list[float], series: list[str], symbol: str = "AAA"
+) -> pl.DataFrame:
+    return pl.DataFrame(
+        {"date": days, "symbol": symbol, "series": series, "close": closes, "turnover": 1e6}
+    )
+
+
+def _no_actions(prices: pl.DataFrame) -> pl.DataFrame:
+    return prices.with_columns(pl.col("close").alias("adj_close"))
+
+
+def _built(data_dir: Path) -> pl.DataFrame:
+    return FeatureView.open(data_dir).at(datetime(2030, 1, 1, tzinfo=UTC))
+
+
+@pytest.mark.parametrize("other", ["BE", "BZ"])
+def test_days_in_be_or_bz_count_in_the_windows_but_give_no_rows(tmp_path: Path, other: str) -> None:
+    """A stock moved to trade-for-trade for 50 sessions: 12 months stays 252 sessions."""
+    days, closes = _true_prices(400, date(2023, 1, 1), seed=61)
+    series = [other if 150 <= i < 200 else "EQ" for i in range(400)]
+    prices = _series_prices(days, closes, series).with_columns(
+        pl.when(pl.col("series") == other).then(3e6).otherwise(1e6).alias("turnover")
+    )
+    _store(tmp_path, prices)
+    build_features(tmp_path, _no_actions)
+    table = _built(tmp_path)
+    assert _value(table, "AAA", days[300], "ret_12m") == pytest.approx(closes[300] / closes[48] - 1)
+    assert _value(table, "AAA", days[200], "ret_1m") == pytest.approx(closes[200] / closes[179] - 1)
+    # 15 of the 20 sessions ending at 204 were in BE/BZ
+    assert _value(table, "AAA", days[204], "adv_20d") == pytest.approx((15 * 3e6 + 5 * 1e6) / 20)
+    traded_elsewhere = set(days[150:200])
+    assert not traded_elsewhere & set(table["date"])
+    assert days[199 + 1] in set(table["date"])
+
+
+def test_other_series_never_enter_the_windows(tmp_path: Path) -> None:
+    """Only EQ, BE and BZ are equity: a bond-like series is not a day the share traded."""
+    days, closes = _true_prices(300, date(2023, 1, 1), seed=62)
+    full = _series_prices(days, closes, ["EQ"] * 300, symbol="FULL")
+    odd = _series_prices(days, closes, ["N1" if i == 280 else "EQ" for i in range(300)])
+    odd = odd.with_columns(
+        pl.when(pl.col("series") == "N1")
+        .then(9.9e9)
+        .otherwise(pl.col("turnover"))
+        .alias("turnover")
+    )
+    _store(tmp_path, pl.concat([full, odd]))
+    build_features(tmp_path, _no_actions)
+    assert _value(_built(tmp_path), "AAA", days[290], "adv_20d") == pytest.approx(1e6)
+
+
+def test_a_window_over_a_long_suspension_is_absent_until_the_hole_has_passed(
+    tmp_path: Path,
+) -> None:
+    n = 700
+    days, closes = _true_prices(n, date(2023, 1, 1), seed=63)
+    steady = _series_prices(days, closes, ["EQ"] * n, symbol="STEADY")
+    traded = [i for i in range(n) if not 300 <= i < 340]  # 40 sessions with no row at all
+    holed = _series_prices([days[i] for i in traded], [closes[i] for i in traded], ["EQ"] * 660)
+    _store(tmp_path, pl.concat([steady, holed]))
+    build_features(tmp_path, _no_actions)
+    table = _built(tmp_path)
+    mine = table.filter(pl.col("symbol") == "AAA")
+    names = {
+        "ret_1m": 21, "ret_3m": 63, "ret_6m": 126, "ret_12m": 252, "ret_3m_skip1": 63,
+        "ret_6m_skip1": 126, "ret_12m_skip1": 252, "vol_20d": 20, "vol_60d": 60,
+        "ma200_dist": 199, "adv_20d": 19,
+    }  # fmt: skip
+    assert set(names) == set(FEATURE_NAMES)
+    for name, back in names.items():
+        have = set(mine.filter(pl.col("feature_name") == name)["date"])
+        assert days[299] in have, name  # the day before the hole
+        # row `traded.index(340) + back - 1` is the last whose window still starts before the hole
+        assert not have & set(days[340 : 340 + back]), name
+        assert days[340 + back] in have, name
+    # the stock that never stopped keeps every row
+    assert _value(table, "STEADY", days[345], "ret_12m") == pytest.approx(
+        closes[345] / closes[93] - 1
+    )
+
+
+def test_missing_allowed_is_one_session_in_twenty() -> None:
+    assert {n: missing_allowed(n) for n in (20, 21, 60, 63, 126, 200, 252)} == {
+        20: 1, 21: 1, 60: 3, 63: 3, 126: 6, 200: 10, 252: 12,
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("name", "window"), [("ret_1m", 21), ("ret_3m", 63), ("ret_12m", 252), ("adv_20d", 20)]
+)
+def test_the_tolerance_is_exact(name: str, window: int) -> None:
+    allowed = missing_allowed(window)
+    closes = _random_closes(400, 64)["S0"]
+    frame = _frame({"S0": closes})
+    for gap in (allowed, allowed + 1):
+        kept = frame.filter(~pl.col("date").is_in(_days(400)[380 : 380 + gap]))
+        table = compute_features(kept, sessions=_days(400))
+        got = _value(table, "S0", _days(400)[395], name)
+        assert (got is not None) == (gap == allowed)
+
+
+@pytest.mark.leakage
+def test_the_gap_and_jump_rules_use_nothing_after_the_day() -> None:
+    """With holes, an unexplained halving and a one-day spike, a build cut at t gives the same rows
+    as the full one: also on the spike day itself, before anybody knows that it reverses."""
+    closes = _random_closes(420, 65)["S0"]
+    closes = [c / 2 if i >= 330 else c for i, c in enumerate(closes)]
+    closes[300] *= 0.5  # a bad print, undone the next day
+    frame = _frame({"S0": closes, "S1": _random_closes(420, 66)["S0"]})
+    holed = frame.filter(~((pl.col("symbol") == "S0") & pl.col("date").is_in(_days(420)[280:283])))
+    full = compute_features(holed, sessions=_days(420))
+    for t in (282, 283, 300, 301, 329, 330, 331, 400):
+        day = _days(420)[t]
+        cut = compute_features(holed.filter(pl.col("date") <= day), sessions=_days(420)[: t + 1])
+        assert full.filter(pl.col("date") <= day).equals(cut)
+
+
+# ------------------------------------------------- unexplained price jumps
+
+
+def test_a_window_over_an_unapplied_split_is_absent() -> None:
+    """WIPRO 2005-08-22: the close halves and no action says why, so a 12-month return across it
+    would read -50%. ADV is rupees traded: a split does not touch it."""
+    n, jump = 700, 300
+    closes = _random_closes(n, 71)["S0"]
+    raw = [c / 2 if i >= jump else c for i, c in enumerate(closes)]
+    table = compute_features(_frame({"S0": raw}))
+    days = _days(n)
+    back = {"ret_1m": 21, "ret_3m": 63, "ret_12m": 252, "vol_20d": 20, "vol_60d": 60}
+    for name, length in {**back, "ma200_dist": 199}.items():
+        have = set(table.filter(pl.col("feature_name") == name)["date"])
+        assert days[jump - 1] in have, name
+        assert not have & set(days[jump : jump + length]), name
+        assert days[jump + length] in have, name
+    # the skip-month return ends 21 rows back, so the jump enters its window 21 rows later
+    skip = set(table.filter(pl.col("feature_name") == "ret_12m_skip1")["date"])
+    assert days[jump + 20] in skip
+    assert not skip & set(days[jump + 21 : jump + 252])
+    assert days[jump + 252] in skip
+    adv = table.filter(pl.col("feature_name") == "adv_20d")
+    assert adv.height == n - 19
+
+
+def test_a_large_move_that_is_no_clean_ratio_is_kept() -> None:
+    """A real crash is information: only moves that look like a split or bonus are distrusted."""
+    closes = _random_closes(400, 72)["S0"]
+    day = 300
+    crashed = [c * 0.45 / (closes[day] / closes[day - 1]) if i >= day else c
+               for i, c in enumerate(closes)]  # fmt: skip
+    table = compute_features(_frame({"S0": crashed}))
+    assert _value(table, "S0", _days(400)[day], "ret_1m") == pytest.approx(
+        crashed[day] / crashed[day - 21] - 1
+    )
+
+
+def test_the_jump_rule_is_the_quality_rule_without_the_next_day() -> None:
+    """The constants are restated (feature code may not import qp.data), so they are pinned here;
+    and every jump the quality check calls `inferred` is one the features refuse to cross."""
+    assert compute_module.MOVE_THRESHOLD == quality.MOVE_THRESHOLD
+    assert compute_module.CLEAN_TOLERANCE == quality.CLEAN_TOLERANCE
+    assert set(compute_module.CLEAN_RATIOS) == set(quality.CANDIDATES)
+    ratios = [float(x) for x in np.exp(np.linspace(math.log(0.03), math.log(30), 400))]
+    for ratio in ratios:
+        inferred = abs(ratio - 1) > quality.MOVE_THRESHOLD and quality._nearest(ratio) is not None
+        table = compute_features(_frame({"S0": [100.0] * 30 + [100.0 * ratio] * 5}))
+        assert (_value(table, "S0", _days(35)[30], "ret_1m") is None) == inferred, ratio
+
+
+# ----------------------------------------------- renames through the real build
+
+
+def _master(*spells: tuple[str, str, date, date | None]) -> pl.DataFrame:
+    return pl.DataFrame(
+        [
+            {"security_id": sid, "symbol": symbol, "valid_from": a, "valid_to": b, "as_of": a}
+            for sid, symbol, a, b in spells
+        ],
+        schema={
+            "security_id": pl.String,
+            "symbol": pl.String,
+            "valid_from": pl.Date,
+            "valid_to": pl.Date,
+            "as_of": pl.Date,
+        },
+    )
+
+
+def _renamed(n: int, split: int) -> tuple[list[date], list[float], pl.DataFrame, pl.DataFrame]:
+    days, closes = _true_prices(n, date(2023, 1, 1), seed=81)
+    prices = _series_prices(days, closes, ["EQ"] * n).with_columns(
+        pl.when(pl.col("date") < days[split])
+        .then(pl.lit("OLD"))
+        .otherwise(pl.lit("NEW"))
+        .alias("symbol")
+    )
+    history = _master(("S1", "OLD", days[0], days[split - 1]), ("S1", "NEW", days[split], None))
+    return days, closes, prices, history
+
+
+def test_a_rename_is_one_series_through_the_real_build(tmp_path: Path) -> None:
+    days, closes, prices, history = _renamed(400, 200)
+    _store(tmp_path, prices)
+    actions = pl.DataFrame(schema=ca.ACTION_SCHEMA)
+
+    def adjust(frame: pl.DataFrame) -> pl.DataFrame:
+        return ca.adjusted_prices(frame, actions, days[-1], history, keep_key=True)
+
+    build_features(tmp_path, adjust)
+    assert _value(_built(tmp_path), "NEW", days[300], "ret_12m") == pytest.approx(
+        closes[300] / closes[48] - 1
+    )
+
+
+def _features_build(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> tuple[int, str]:
+    monkeypatch.setenv("QP_DATA_DIR", str(data_dir))
+    result = CliRunner().invoke(cli.app, ["features", "build"])
+    return result.exit_code, result.output
+
+
+def test_the_cli_build_joins_a_rename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    days, closes, prices, history = _renamed(400, 200)
+    _store(tmp_path, prices)
+    ca.write_actions(pl.DataFrame(schema=ca.ACTION_SCHEMA), tmp_path)
+    master = tmp_path / "reference" / "security_master"
+    master.mkdir(parents=True)
+    history.write_parquet(master / "symbol_history.parquet")
+    code, output = _features_build(monkeypatch, tmp_path)
+    assert code == 0, output
+    assert _value(_built(tmp_path), "NEW", days[300], "ret_12m") == pytest.approx(
+        closes[300] / closes[48] - 1
+    )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_the_cli_build_refuses_to_run_without_the_symbol_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty: bool
+) -> None:
+    """Without it every rename would silently cut a company's history in two."""
+    _, _, prices, history = _renamed(400, 200)
+    _store(tmp_path, prices)
+    ca.write_actions(pl.DataFrame(schema=ca.ACTION_SCHEMA), tmp_path)
+    if empty:
+        master = tmp_path / "reference" / "security_master"
+        master.mkdir(parents=True)
+        history.clear().write_parquet(master / "symbol_history.parquet")
+    code, output = _features_build(monkeypatch, tmp_path)
+    assert code == 1
+    assert "symbol_history.parquet" in output
+    assert not (tmp_path / "features").exists()
+
+
+# ----------------------------------------------------- version and staleness
+
+
+def test_a_table_of_another_feature_version_is_refused(tmp_path: Path) -> None:
+    """v1 windows skipped BE/BZ days; reading such a table as if it were current must fail."""
+    assert FEATURE_VERSION != "v1"
+    table = compute_features(_frame(_random_closes(80, 91)))
+    write_features(table.with_columns(pl.lit("v1").alias("version")), tmp_path)
+    with pytest.raises(FeatureVersionError, match="v1"):
+        FeatureView.open(tmp_path)
+    write_features(table, tmp_path)
+    assert FeatureView.open(tmp_path).at(date(2030, 1, 1)).height == table.height
+
+
+def test_latest_can_refuse_values_older_than_an_age() -> None:
+    """GONE stopped trading on day 99; without a limit its last values are returned for ever."""
+    closes = _random_closes(300, 92, symbols=2)
+    table = compute_features(_frame({"LIVE": closes["S0"], "GONE": closes["S1"][:100]}))
+    view = FeatureView(table)
+    asof = known_after(_days(300)[150])
+    assert set(view.latest(asof)["symbol"]) == {"LIVE", "GONE"}
+    assert set(view.latest(asof, max_age=timedelta(days=10))["symbol"]) == {"LIVE"}
+    # the limit is inclusive: exactly 51 days old is still in
+    assert set(view.latest(asof, max_age=timedelta(days=51))["symbol"]) == {"LIVE", "GONE"}
+    assert set(view.latest(asof, max_age=timedelta(days=50))["symbol"]) == {"LIVE"}
+    with pytest.raises(ValueError, match="max_age"):
+        view.latest(asof, max_age=timedelta(days=-1))

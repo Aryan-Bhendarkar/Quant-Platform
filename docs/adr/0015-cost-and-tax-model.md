@@ -77,13 +77,12 @@ broker-, exchange- and depository-controlled components.
    "aggregate"). Inside a financial year, losses and then the exemption come off the gains
    **lowest rate first** (P0-23). For the exemption this is the owner's decision of 2026-12-21
    (10% gains before 12.5%): the Act does not fix the order and this one never understates tax.
-   Losses follow the same rule for the same reason. A long-term loss is set off against long-term
-   gains and a short-term loss against short-term gains, across a rate change; each rupee left is
-   taxed at its own sell date's rate. Exempt (pre-2018-04-01) long-term gains and losses are
-   outside the computation.
-   A short-term loss is **not** set off against a long-term gain. Section 70 allows it as far as we
-   know, but no official text has been read (only a third-party copy of 70(2), 2026-12-22), and
-   leaving it out can only overstate tax, by at most the loss times the long-term rate, plus cess.
+   Losses follow the same order within each kind. A long-term loss is set off against long-term
+   gains only. A short-term loss is set off against short-term gains first and what is left of it
+   against long-term gains (owner decision 2026-12-22; s.70(2) and (3) of the 1961 Act, s.108(2) of
+   the 2025 Act; sources in `docs/research/p0-23b-*`). Short-term first because it is taxed higher,
+   and the law lets the taxpayer choose. Each rupee left is taxed at its own sell date's rate.
+   Exempt (pre-2018-04-01) long-term gains and losses are outside the computation.
    The threshold is counted in **calendar months, not 365 days**. Days got it wrong across a leap
    year: buy 2024-01-01 and sell 2025-01-01 is exactly 12 months but 366 days, so it was called
    long-term and taxed at 12.5% inside the ₹1.25 lakh exemption — ₹0 instead of ₹4,000 on a
@@ -96,15 +95,16 @@ broker-, exchange- and depository-controlled components.
    (~27 bps), so a cost total that omits it is roughly half the real figure. P1-03 and P1-09 each
    carry an acceptance criterion that the tear sheet's cost total includes it. The module docstring
    lists this and the other exclusions (demat AMC, CGT surcharge, charges as a deduction from
-   gains, short-term loss against long-term gain, carry-forward).
+   gains, carry-forward).
 8. **Cess in `tax()`, surcharge not (changed by P0-23).** The 4% Health and Education Cess does
    not depend on income, so `TaxResult` carries `cess` and `total_tax_with_cess`; `total_tax` stays
    the tax before cess. An after-tax return uses `total_tax_with_cess`. Surcharge depends on the
    owner's total income and stays out, so the cess is on the tax alone. The cess is picked by sell
-   date from `tax.cess_percent`: read in the enacted Acts for FY 2023-24 to 2025-26, and
-   `assumed` before and from 2026-04-01, which `TaxResult.assumed` reports (ADR 0019). The
-   capital-gains rates and exemption from 2026-04-01 are likewise the 2024 values marked
-   `assumed`, until an Act for those years is read.
+   date from `tax.cess_percent`: read in the enacted Acts for FY 2023-24 to 2026-27, and
+   `assumed` before and from 2027-04-01, which `TaxResult.assumed` reports (ADR 0019). The
+   capital-gains rates and exemption for FY 2026-27 were read in the Income-tax Act, 2025
+   (ss.196, 198; not amended by Finance Act 2026). From 2027-04-01 they are carried forward and
+   marked `assumed`. `unverified` means read in the statute, never seen on a contract note.
 
 9. **Tax history from 2005, and the 2018 grandfathering rule is modelled exactly (owner decision,
    2026-12-17).** `tax()` works for any sale from 2005-01-03. Short-term gains on shares with STT

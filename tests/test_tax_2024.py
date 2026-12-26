@@ -133,7 +133,9 @@ def test_cess_is_rounded_to_the_paisa_half_up() -> None:
         (date(2023, 3, 31), ("cess",)),  # no source read for the cess before FY 2023-24
         (date(2023, 4, 1), ()),  # read in the enacted Finance Acts
         (date(2026, 3, 31), ()),
-        (date(2026, 4, 1), ("ltcg", "cess")),  # no Act for FY 2026-27 read
+        (date(2026, 4, 1), ()),  # Income-tax Act, 2025 and Finance Act, 2026 read
+        (date(2027, 3, 31), ()),
+        (date(2027, 4, 1), ("ltcg", "cess")),  # no Act for FY 2027-28 exists yet
     ],
 )
 def test_a_line_with_no_source_is_reported_as_assumed(sell: date, assumed: tuple[str, ...]) -> None:
@@ -149,13 +151,20 @@ def test_the_cess_block_is_picked_by_sell_date() -> None:
         "2005-01-01",
         "2023-04-01",
         "2026-04-01",
+        "2027-04-01",
     ]
 
 
-def test_rates_carried_into_2026_27_are_reported_as_assumed() -> None:
-    result = tax([_short(date(2026, 6, 1), "100000")])["2026-27"]
+@pytest.mark.parametrize(
+    ("sell", "fy", "assumed"),
+    [(date(2026, 6, 1), "2026-27", ()), (date(2027, 6, 1), "2027-28", ("stcg", "cess"))],
+)
+def test_only_years_with_no_act_report_assumed_short_term_rates(
+    sell: date, fy: str, assumed: tuple[str, ...]
+) -> None:
+    result = tax([_short(sell, "100000")])[fy]
     assert result.stcg_tax == Decimal("20000.00")
-    assert result.assumed == ("stcg", "cess")
+    assert result.assumed == assumed
 
 
 def test_a_rate_block_with_no_verification_raises() -> None:
@@ -234,11 +243,37 @@ def test_a_short_term_loss_after_july_cancels_a_gain_before_it() -> None:
     assert result.stcg_tax == Decimal("6000.00")  # the 40,000 left was taxed at 15%
 
 
-def test_a_short_term_loss_is_not_set_off_against_a_long_term_gain() -> None:
-    """Chosen to overstate tax until section 70 is read from an official text (ADR 0015)."""
-    result = tax([_short(date(2025, 6, 2), "-100000"), _long(date(2025, 6, 2), "300000")])
-    assert result["2025-26"].ltcg_tax == Decimal("21875.00")
+def test_a_short_term_loss_is_set_off_against_a_long_term_gain() -> None:
+    """Section 70(2) of the 1961 Act; section 108(2)(a) of the 2025 Act."""
+    trades = [_short(date(2025, 6, 2), "-100000"), _long(date(2025, 6, 2), "300000")]
+    result = tax(trades)["2025-26"]
+    # 300,000 - 100,000 loss - 125,000 exemption = 75,000 at 12.5%.
+    assert result.ltcg_taxable_after_exemption == Decimal("75000.00")
+    assert result.total_tax == Decimal("9375.00")
+    assert result.stcg_gain == Decimal("-100000.00")
+    assert result.ltcg_gain == Decimal("300000.00")
+
+
+def test_a_short_term_loss_uses_up_short_term_gains_before_long_term_ones() -> None:
+    """The dearer gain goes first: the law lets the taxpayer choose."""
+    sell = date(2025, 6, 2)
+    result = tax([_short(sell, "50000"), _short(sell, "-100000"), _long(sell, "300000")])
     assert result["2025-26"].stcg_tax == Decimal("0.00")
+    assert result["2025-26"].ltcg_tax == Decimal("15625.00")  # 300,000 - 50,000 - 125,000
+
+
+def test_a_short_term_loss_smaller_than_the_short_term_gain_leaves_long_term_alone() -> None:
+    sell = date(2025, 6, 2)
+    result = tax([_short(sell, "100000"), _short(sell, "-60000"), _long(sell, "300000")])
+    assert result["2025-26"].stcg_tax == Decimal("8000.00")
+    assert result["2025-26"].ltcg_tax == Decimal("21875.00")
+
+
+def test_a_spare_short_term_loss_comes_off_the_10_percent_long_term_gain_first() -> None:
+    trades = [_long(BEFORE, "200000"), _long(AFTER, "200000"), _short(AFTER, "-100000")]
+    result = tax(trades)["2024-25"]
+    assert result.ltcg_taxable_after_exemption == Decimal("175000.00")
+    assert result.ltcg_tax == Decimal("21875.00")
 
 
 def test_a_long_term_loss_is_not_set_off_against_a_short_term_gain() -> None:
@@ -291,3 +326,16 @@ def test_a_short_term_loss_never_raises_tax(
     before = tax(trades).get("2024-25")
     after = tax(worse)["2024-25"]
     assert after.total_tax_with_cess <= (before.total_tax_with_cess if before else Decimal("0"))
+
+
+@settings(max_examples=200, deadline=None)
+@given(_rows, _rows, _losses)
+def test_a_short_term_loss_never_raises_tax_on_a_mixed_year(
+    shorts: list[tuple[date, int]], longs: list[tuple[date, int]], loss: tuple[date, int]
+) -> None:
+    trades = [_short(sell, str(gain)) for sell, gain in shorts]
+    trades += [_long(sell, str(gain)) for sell, gain in longs]
+    worse = [*trades, _short(loss[0], str(loss[1]))]
+    before = tax(trades).get("2024-25")
+    after = tax(worse)["2024-25"]
+    assert after.total_tax <= (before.total_tax if before else Decimal("0"))
