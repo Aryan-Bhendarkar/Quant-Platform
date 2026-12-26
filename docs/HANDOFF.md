@@ -63,6 +63,11 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
+- 2026-12-22 (owner mode): **P0-23 follow-up to review.** A short-term loss now comes off long-term
+  gains too (after short-term gains). FY 2026-27 rates and cess read in the Income-tax Act, 2025
+  and Finance Act 2026: unchanged, no longer marked `assumed`. This replaces both open points in
+  the entry below.
+
 - 2026-12-22 (owner mode): **P0-23 to review.** `tax()` adds the 4% cess (`total_tax_with_cess`),
   nets losses across 2024-07-23 and uses the exemption on 10% gains first. Owner to decide: a
   short-term loss is not set off against a long-term gain (overstates tax). Sales from 2026-04-01
