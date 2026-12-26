@@ -16,7 +16,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from qp.features.compute import compute_features, known_after
+from qp.features.compute import FEATURE_VERSION, compute_features, known_after
 from qp.features.store import AsOfError, FeatureView
 from qp.strategies.base import SIGNAL_SCHEMA, Strategy, StrategyConfigError
 from qp.strategies.nifty200_momentum import Nifty200Momentum, Turnover, turnover
@@ -81,26 +81,26 @@ def _symbols(signals: pl.DataFrame) -> list[str]:
 
 
 def _table(stocks: dict[str, tuple[float, float, float]]) -> pl.DataFrame:
-    """A one-session feature table with the trend on: symbol to (6m return, 12m return, vol)."""
-    index = {"ma200_dist": 0.1, "ret_12m": 0.1}
+    """A feature table with the trend on: symbol to (6m return, 12m return, vol) on the newest
+    session. NIFTYBEES has a real rising history, which the trend filter's jump check needs."""
     names = ("ret_6m_skip1", "ret_12m_skip1", "vol_60d")
-    values = {ON: {**index, **dict.fromkeys(names, 0.1)}}
-    values |= {symbol: dict(zip(names, row, strict=True)) for symbol, row in stocks.items()}
-    return pl.DataFrame(
+    index = _view({}).at(AT)
+    injected = pl.DataFrame(
         [
             {
                 "symbol": symbol,
                 "date": _day(DAYS - 1),
                 "feature_name": name,
                 "value": value,
-                "version": "v1",
+                "version": FEATURE_VERSION,
                 "as_of": AT,
             }
-            for symbol, row in values.items()
-            for name, value in row.items()
+            for symbol, row in stocks.items()
+            for name, value in zip(names, row, strict=True)
         ],
-        schema_overrides={"as_of": pl.Datetime("us", "UTC")},
+        schema=index.schema,
     )
+    return pl.concat([index, injected])
 
 
 def test_parameters_come_from_the_repo_config() -> None:
@@ -203,6 +203,16 @@ def test_only_the_rows_it_needs_are_asked_for(tmp_path: Path) -> None:
     asked: list[tuple[object, object]] = []
 
     class Spy(FeatureView):
+        def at(
+            self,
+            asof: date | datetime,
+            *,
+            symbols: Collection[str] | None = None,
+            feature_names: Collection[str] | None = None,
+        ) -> pl.DataFrame:
+            asked.append((symbols, feature_names))
+            return super().at(asof, symbols=symbols, feature_names=feature_names)
+
         def latest(
             self,
             asof: date | datetime,
@@ -219,6 +229,7 @@ def test_only_the_rows_it_needs_are_asked_for(tmp_path: Path) -> None:
     assert _symbols(signals) == ["BBB", "AAA"]
     assert asked == [
         ([ON], ["ma200_dist", "ret_12m"]),
+        ([ON, OFF], ["ret_1m", "adv_20d", "ma200_dist", "ret_12m"]),  # the trend's jump check
         (["AAA", "BBB", ON], ["ret_6m_skip1", "ret_12m_skip1", "vol_60d"]),
     ]
 
@@ -234,6 +245,24 @@ def test_a_stock_without_the_latest_session_or_full_history_is_left_out(tmp_path
     stocks = {**_stocks(), "HALTED": _path(0.01, days=DAYS - 1), "NEW": _path(0.01, days=200)}
     strategy = Nifty200Momentum(_config(tmp_path))
     assert _symbols(strategy.generate(AT, list(stocks), _view(stocks))) == ["AAA", "BBB"]
+
+
+def test_a_value_from_before_a_jump_is_never_ranked(tmp_path: Path) -> None:
+    """AAA halves in one day inside both return windows: the store leaves those returns out from
+    then on, and the older ones it still holds must not stand in for them."""
+    stocks = _stocks()
+    stocks["AAA"][200:] = [close / 2 for close in stocks["AAA"][200:]]
+    view = _view(stocks)
+    old = view.at(AT, symbols=["AAA"], feature_names=["ret_6m_skip1"])
+    assert old.height > 0
+    assert old["date"].max() < _day(DAYS - 1)
+    strategy = Nifty200Momentum(_config(tmp_path))
+    assert _symbols(strategy.generate(AT, list(stocks), view)) == ["BBB", "CCC"]
+
+
+def test_a_table_that_was_not_rebuilt_gives_no_view(tmp_path: Path) -> None:
+    strategy = Nifty200Momentum(_config(tmp_path))
+    assert strategy.generate(AT + timedelta(days=11), list(DRIFTS), _view(_stocks())).is_empty()
 
 
 def test_fewer_eligible_names_than_top_n_gives_no_view(tmp_path: Path) -> None:

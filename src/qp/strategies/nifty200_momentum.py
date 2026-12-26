@@ -13,8 +13,9 @@ carries its own `coverage` stamp. Never pass today's constituents for a past dat
 the trend filter are never ranked; any other fund in the universe would be.
 
 Eligible: in the universe, with every feature dated the same session as the index features (so a
-halted, delisted or newly listed stock is out), every feature finite, and a volatility above
-`MIN_VOL`.
+halted, delisted or newly listed stock is out, and so is one whose window the store left out over
+missing sessions or a jump: an older value never stands in), every feature finite, and a volatility
+above `MIN_VOL`.
 
 Output of `generate` (call it at the monthly rebalance; the cadence is the caller's job):
 
