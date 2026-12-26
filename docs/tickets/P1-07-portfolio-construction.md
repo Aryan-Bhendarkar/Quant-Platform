@@ -48,6 +48,20 @@ Owner to confirm:
 3. `safe_etf` is exempt from the stock and sector caps, unknown-sector pool, minimum count,
    averaging-down, tax hold and volatility history. P1-08 must apply the same exemptions.
 
+Second review round (2026-12-26), missing and bad prices:
+
+- `construct` now requires `last_session`; only prices of that session are traded on. The caller
+  gets it from `NseCalendar` (daily run) or the market's own dates (backtest: P1-03 must pass it).
+- A held name without a price on `last_session` is not traded, hard exits included, and
+  `reasons` says so. Over 20% of the held value like that (two names or more): no trades at all,
+  warning `unpriced_book`.
+- A bad price still raises, unless a held hard exit or defensive mode must sell: then only those
+  sales (and the limits) act, with the warning `bad_prices`.
+- `trade_date` must open after `asof`, within 10 calendar days. Negative costs raise.
+- `stops` rejects bad bars and stops.
+- Selling a hedge can be held back session after session by the volatility target: now a warning
+  (`sells_held_by_volatility`). The behaviour is unchanged.
+
 Known limitation (rule left as is, owner's decision): no averaging down. A book built over several
 sessions can stall: a name that falls below its average cost before reaching its target weight is
 not bought further, so the target may never be reached and the rest stays in cash.

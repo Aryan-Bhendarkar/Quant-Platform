@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
 import numpy as np
 import polars as pl
 import pytest
+import yaml
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from qp.data.calendar import IST
 from qp.decision.portfolio import (
+    VALIDATION_FILE,
     Holding,
     Portfolio,
     PortfolioConfig,
@@ -65,6 +68,12 @@ def _signals(symbols: list[str], confidence: float = 1.0) -> pl.DataFrame:
     )
 
 
+def _last_session(asof: datetime) -> date:
+    """The last completed session at `asof`: in these tests every day is a session."""
+    day = asof.astimezone(IST).date()
+    return day if known_after(day) <= asof else day - timedelta(days=1)
+
+
 def _build(
     signals: pl.DataFrame | None = None,
     prices: pl.DataFrame | None = None,
@@ -72,9 +81,11 @@ def _build(
     holdings: Mapping[str, Holding] | None = None,
     **kwargs: Any,
 ) -> Portfolio:
+    asof = kwargs.pop("asof", ASOF)
+    kwargs.setdefault("last_session", _last_session(asof))
     return construct(
-        kwargs.pop("asof", ASOF),
-        kwargs.pop("trade_date", TRADE),
+        asof,
+        kwargs.pop("trade_date", asof.astimezone(IST).date() + timedelta(days=1)),
         _signals(NAMES) if signals is None else signals,
         _prices(NAMES) if prices is None else prices,
         SPREAD if sectors is None else sectors,
@@ -389,8 +400,8 @@ def test_todays_close_is_unseen_before_it_is_known() -> None:
         .otherwise(pl.col("adj_close"))
         .alias("adj_close")
     )
-    a = _build(prices=full, asof=early, trade_date=LAST, config=FREE)
-    b = _build(prices=moved, asof=early, trade_date=LAST, config=FREE)
+    a = _build(prices=full, asof=early, trade_date=TRADE, config=FREE)
+    b = _build(prices=moved, asof=early, trade_date=TRADE, config=FREE)
     assert a == b
 
 
@@ -501,7 +512,8 @@ def test_stale_prices_make_no_trades() -> None:
     assert out.trades == {}
     assert out.weights == {NAMES[0]: 0.5}
     assert "stale_prices" in out.warnings
-    assert "stale_prices" not in _build(asof=ASOF + timedelta(days=10)).warnings
+    shut = _build(asof=ASOF + timedelta(days=10), last_session=LAST)  # a long closure
+    assert "stale_prices" not in shut.warnings
 
 
 def test_non_finite_estimates_raise() -> None:
@@ -677,3 +689,364 @@ def test_a_hard_exit_blocked_by_stale_prices_is_recorded() -> None:
         hard_exits=frozenset([NAMES[0]]),
     )
     assert out.reasons == {NAMES[0]: ("hard_exit_blocked_stale_prices",)}
+
+
+# -- held names without a fresh price -----------------------------------------
+
+
+def _drop_last(prices: pl.DataFrame, symbols: list[str], sessions: int = 1) -> pl.DataFrame:
+    """`prices` without the last `sessions` sessions of `symbols`."""
+    gone = pl.col("symbol").is_in(symbols) & (pl.col("date") > LAST - timedelta(days=sessions))
+    return prices.filter(~gone)
+
+
+@pytest.mark.parametrize("sessions", [1, 30, 120, DAYS])
+@pytest.mark.parametrize("wanted", [True, False])
+@pytest.mark.parametrize("days_ago", [100, 340])
+def test_a_held_name_without_a_fresh_price_is_not_traded(
+    sessions: int, wanted: bool, days_ago: int
+) -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]} | {MANY[0]: _held(0.04, days_ago)}
+    prices = _drop_last(_with_safe(_prices(MANY)), [MANY[0]], sessions)
+    out = _many(holdings, _signals(MANY[0 if wanted else 1 : 35]), prices=prices)
+    assert out.weights[MANY[0]] == 0.04
+    assert MANY[0] not in out.trades
+    assert out.reasons[MANY[0]] == ("no_fresh_price",)
+    assert "no_fresh_price" in out.warnings
+    assert out.trades  # the rest of the book still trades
+    assert out.turnover <= 0.25 + EPS
+
+
+def test_a_held_name_with_no_history_does_not_force_the_others_out() -> None:
+    prices = _with_safe(_prices(MANY, 0.05))
+    holdings = _legal_book({s: 0.04 for s in MANY[:25]}, 1.0, prices)
+    holdings = {s: _held(h.weight, 340) for s, h in holdings.items()}
+    gone = prices.filter(pl.col("symbol") != MANY[0])
+    out = _many(holdings, _signals([]), prices=gone)
+    assert out.trades == {}
+    # it still counts, at the fallback, in the reported risk
+    assert out.ex_ante_vol > 0.15
+
+
+def test_an_unpriced_name_leaves_no_room_for_buys_over_the_target() -> None:
+    prices = _with_safe(_prices(MANY, 0.05)).filter(pl.col("symbol") != MANY[0])
+    out = _many({MANY[0]: _held(0.08)}, _signals(MANY[1:26]), prices=prices, config=FREE)
+    assert len(out.weights) == 26
+    assert out.ex_ante_vol == pytest.approx(0.15, abs=1e-6)
+
+
+def test_an_unpriced_name_over_its_cap_is_not_sold() -> None:
+    holdings = {s: _held(0.03) for s in NAMES} | {NAMES[0]: _held(0.12)}
+    out = _build(_signals([]), _drop_last(_prices(NAMES), [NAMES[0]]), holdings=holdings)
+    assert out.trades == {}
+
+
+def test_a_suspended_hard_exit_waits_and_the_others_are_sold() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    prices = _drop_last(_prices(NAMES), [NAMES[0]], 30)
+    out = _build(prices=prices, holdings=holdings, hard_exits=frozenset(NAMES[:2]))
+    assert out.weights[NAMES[0]] == 0.04
+    assert out.reasons[NAMES[0]] == ("hard_exit_blocked_stale_prices",)
+    assert NAMES[1] not in out.weights
+
+
+@pytest.mark.parametrize(("missing", "blocked"), [(5, False), (6, True)])
+def test_a_book_mostly_without_fresh_prices_makes_no_trades(missing: int, blocked: bool) -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    prices = _drop_last(_with_safe(_prices(NAMES)), NAMES[:missing])
+    exits = frozenset({NAMES[0], NAMES[24]})
+    for signals in (_signals(NAMES), _signals([SAFE])):
+        out = _build(signals, prices, holdings=holdings, hard_exits=exits)
+        assert ("unpriced_book" in out.warnings) is blocked
+        assert (out.trades == {}) is blocked
+        assert (out.weights == {s: 0.04 for s in NAMES}) is blocked
+        assert out.reasons[NAMES[0]] == ("hard_exit_blocked_stale_prices",)
+        assert out.reasons[NAMES[1]] == ("no_fresh_price",)
+        last = "hard_exit_blocked_stale_prices" if blocked else "hard_exit"
+        assert out.reasons[NAMES[24]] == (last,)
+
+
+def test_one_suspended_name_does_not_stop_a_small_book() -> None:
+    prices = _drop_last(_with_safe(_prices(NAMES)), [NAMES[0]], 30)
+    holdings = {NAMES[0]: _held(0.05)}
+    for _ in range(5):
+        out = _defensive(holdings, prices=prices)
+        holdings = _after(out)
+    assert out.weights == pytest.approx({NAMES[0]: 0.05, SAFE: 0.95})
+
+
+def test_defensive_mode_leaves_an_unpriced_stock_alone() -> None:
+    holdings = {s: _held(0.04) for s in NAMES[:5]}
+    out = _defensive(holdings, prices=_drop_last(_with_safe(_prices(NAMES)), [NAMES[0]]))
+    assert out.weights == pytest.approx({NAMES[0]: 0.04, SAFE: 0.09})
+    assert out.reasons[NAMES[0]] == ("no_fresh_price",)
+
+
+def test_a_held_safe_etf_without_a_fresh_price_is_not_traded() -> None:
+    prices = _with_safe(_prices(NAMES), days=DAYS - 1)
+    for signals in (_signals(NAMES), _signals([SAFE])):
+        out = _build(signals, prices, holdings={SAFE: _held(0.5)})
+        assert out.weights[SAFE] == 0.5
+        assert out.reasons[SAFE] == ("no_fresh_price",)
+
+
+def test_a_new_name_without_a_price_on_the_latest_session_is_not_bought() -> None:
+    prices = _drop_last(_prices(NAMES), [NAMES[0]])
+    out = _build(prices=prices, config=FREE)
+    assert NAMES[0] not in out.weights
+    assert len(out.weights) == 24
+    assert ewma_covariance(prices, NAMES, ASOF, FREE)[0] == NAMES[1:]
+
+
+@settings(max_examples=40, deadline=None)
+@given(data=st.data())
+def test_unpriced_names_never_trade_and_never_break_the_turnover_limit(
+    data: st.DataObject,
+) -> None:
+    prices = _with_safe(_prices(MANY, data.draw(st.sampled_from([0.005, 0.02, 0.05]))))
+    raw = data.draw(
+        st.dictionaries(st.sampled_from(MANY), st.floats(0.01, 0.10), min_size=1, max_size=30)
+    )
+    missing = data.draw(st.lists(st.sampled_from(sorted(raw)), min_size=1, max_size=4, unique=True))
+    prices = _drop_last(prices, missing, data.draw(st.sampled_from([1, 5, 130])))
+    holdings = {
+        s: _held(h.weight, days_ago=data.draw(st.sampled_from([10, 340])))
+        for s, h in _legal_book(raw, 1.0, prices).items()
+    }
+    first = data.draw(st.integers(0, 20))
+    signals = data.draw(st.sampled_from([_signals(MANY[first : first + 20]), _signals([SAFE])]))
+    out = _many(holdings, signals, prices=prices)
+    assert out.turnover <= 0.25 + EPS
+    for symbol in set(missing) & set(holdings):
+        assert out.weights[symbol] == holdings[symbol].weight
+        assert out.reasons[symbol] == ("no_fresh_price",)
+
+
+# -- the clock: last session and trade date -----------------------------------
+
+
+def test_prices_one_session_old_do_not_trade() -> None:
+    holdings = {s: _held(0.02) for s in NAMES}
+    out = _build(holdings=holdings, asof=ASOF + timedelta(days=1))
+    assert out.trades == {}
+    assert "stale_prices" in out.warnings
+
+
+def test_a_last_session_that_contradicts_the_data_or_the_clock_raises() -> None:
+    with pytest.raises(ValueError, match="last_session"):  # its close is not known yet
+        _build(last_session=TRADE)
+    with pytest.raises(ValueError, match="last_session"):  # the prices hold a later one
+        _build(last_session=LAST - timedelta(days=1))
+
+
+def test_a_trade_date_must_open_soon_after_asof() -> None:
+    early = datetime.combine(TRADE, time(9, 14), tzinfo=IST)
+    at_open = datetime.combine(TRADE, time(9, 15), tzinfo=IST)
+    assert _build(asof=early, trade_date=TRADE).trades
+    for asof, day in [
+        (ASOF, LAST - timedelta(days=1)),
+        (ASOF, LAST),
+        (at_open, TRADE),
+        (ASOF, LAST + timedelta(days=11)),
+    ]:
+        with pytest.raises(ValueError, match="trade_date"):
+            _build(asof=asof, trade_date=day)
+    assert _build(trade_date=LAST + timedelta(days=10)).trades
+
+
+def test_a_negative_round_trip_cost_raises() -> None:
+    bad: list[Any] = [-0.001, {NAMES[0]: -0.001}, {NAMES[0]: 0.01, NAMES[1]: -0.001}]
+    for cost in bad:
+        with pytest.raises(ValueError, match="round_trip_cost"):
+            _build(expected_gain={NAMES[0]: 0.1}, round_trip_cost=cost)
+        with pytest.raises(ValueError, match="round_trip_cost"):
+            _build(round_trip_cost=cost)
+    for slippage in (-0.001, float("nan")):
+        with pytest.raises(ValueError, match="slippage"):
+            round_trip_cost_fraction(
+                "INFY", Decimal(2000), Decimal(100), LAST, slippage_per_side=slippage
+            )
+
+
+# -- one bad price and the names that must still be sold ----------------------
+
+
+def _spoil(symbol: str, day: date, bad: float | None) -> pl.DataFrame:
+    return _with_safe(_prices(NAMES)).with_columns(
+        pl.when((pl.col("symbol") == symbol) & (pl.col("date") == day))
+        .then(pl.lit(bad, dtype=pl.Float64))
+        .otherwise(pl.col("adj_close"))
+        .alias("adj_close")
+    )
+
+
+BAD = [0.0, -1.0, float("nan"), float("inf"), None, 1e300]
+
+
+@pytest.mark.parametrize("bad", BAD)
+@pytest.mark.parametrize("days_back", [0, 1, 40])
+def test_a_bad_price_does_not_block_other_hard_exits(bad: float | None, days_back: int) -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    prices = _spoil(NAMES[0], LAST - timedelta(days=days_back), bad)
+    out = _build(prices=prices, holdings=holdings, hard_exits=frozenset([NAMES[1]]))
+    assert out.weights == pytest.approx({s: 0.04 for s in NAMES if s != NAMES[1]})
+    assert out.trades == pytest.approx({NAMES[1]: -0.04})  # nothing else on a day of bad data
+    assert "bad_prices" in out.warnings
+
+
+@pytest.mark.parametrize("bad", BAD)
+def test_a_bad_price_does_not_block_defensive_mode(bad: float | None) -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    out = _defensive(holdings, prices=_spoil(NAMES[0], LAST, bad))
+    assert out.weights[NAMES[0]] == 0.04
+    assert out.reasons[NAMES[0]] == ("no_fresh_price",)
+    assert out.turnover == pytest.approx(0.25)
+    assert {"bad_prices", "defensive"} <= set(out.warnings)
+
+
+def test_a_hard_exit_is_not_sold_on_its_own_bad_price() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    out = _build(
+        prices=_spoil(NAMES[0], LAST, 0.0), holdings=holdings, hard_exits=frozenset([NAMES[0]])
+    )
+    assert out.trades == {}
+    assert out.reasons[NAMES[0]] == ("hard_exit_blocked_stale_prices",)
+
+
+def test_a_bad_price_still_raises_when_nothing_must_be_sold() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    for bad in BAD:
+        with pytest.raises(ValueError, match="price"):
+            _build(
+                prices=_spoil(NAMES[0], LAST, bad),
+                holdings=holdings,
+                hard_exits=frozenset(["NOT_HELD"]),
+            )
+
+
+# -- rules a mutation once survived -------------------------------------------
+
+
+@pytest.mark.parametrize(("exits", "turnover"), [(2, 0.25), (4, 0.25), (10, 0.40)])
+def test_hard_exits_use_up_the_turnover_limit(exits: int, turnover: float) -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    out = _many(holdings, _signals(MANY[15:40]), hard_exits=frozenset(MANY[:exits]))
+    assert out.turnover == pytest.approx(turnover)
+
+
+def test_a_held_name_without_history_counts_at_forty_percent_volatility() -> None:
+    prices = _prices(NAMES[:1]).tail(20)
+    out = _build(_signals([]), prices, holdings={NAMES[0]: _held(0.05)})
+    assert out.ex_ante_vol == pytest.approx(0.05 * 0.40)
+
+
+def test_a_sector_trim_takes_the_tax_held_name_last() -> None:
+    same = [s for s in NAMES if SPREAD[s] == "IT"][:4]
+    holdings = {s: _held(0.08) for s in same} | {same[0]: _held(0.08, 340)}
+    out = _build(_signals([s for s in NAMES if s != same[0]]), holdings=holdings)
+    assert "tax_hold" in out.reasons[same[0]]
+    assert out.weights[same[0]] == pytest.approx(0.08)
+
+
+def test_the_band_still_buys_the_fifteen_the_sleeve_needs() -> None:
+    gain = {s: 0.001 + i * 1e-5 for i, s in enumerate(NAMES)}
+    out = _build(expected_gain=gain, round_trip_cost=0.006, config=FREE)
+    assert set(out.weights) == set(NAMES[-15:])  # the most worthwhile fifteen
+
+
+def test_round_trip_cost_is_charges_plus_dp_plus_two_slippages() -> None:
+    day, price, cfg = date(2024, 6, 3), Decimal(100), costs.CostsConfig.load()
+    qty = 20
+    orders = sum(
+        costs.charges(
+            side, qty, price, "NSE_EQ_DELIVERY", day, cfg, instrument="share", symbol="INFY"
+        ).total
+        for side in ("buy", "sell")
+    )
+    dp = Decimal("23.60")  # Rs 20 plus 18% GST, once per stock sold
+    raw = yaml.safe_load(VALIDATION_FILE.read_text(encoding="utf-8"))
+    slippage = raw["costs"]["slippage_per_side"]
+    expected = float((orders + dp) / 2000) + 2 * slippage
+    assert round_trip_cost_fraction("INFY", Decimal(2000), price, day) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(("days_left", "kept"), [(-1, False), (0, False), (1, True), (30, True)])
+def test_tax_hold_ends_on_the_first_long_term_day(days_left: int, kept: bool) -> None:
+    _check_tax_hold(days_left, kept)
+
+
+def test_tax_hold_starts_thirty_days_before() -> None:
+    _check_tax_hold(31, False)
+
+
+def _check_tax_hold(days_left: int, kept: bool) -> None:
+    entry = TRADE + timedelta(days=days_left - 1 - 365)
+    assert (long_term_from(entry) - TRADE).days == days_left
+    out = _build(_signals(NAMES[1:]), holdings={NAMES[0]: Holding(0.05, entry, 0.3)}, config=FREE)
+    assert (NAMES[0] in out.weights) is kept
+
+
+# -- selling a hedge ----------------------------------------------------------
+
+
+def test_a_hedge_that_cannot_be_sold_is_reported() -> None:
+    """A (tax-held) and H move against each other. Selling H would put A alone over the
+    volatility target, so H is sold only in part, and then not at all: that must be visible."""
+    rng = np.random.default_rng(3)
+    moves = rng.normal(0, 0.12, DAYS)
+    dates = [START + timedelta(days=i) for i in range(DAYS)]
+    frames = [
+        pl.DataFrame(
+            {"symbol": [name] * DAYS, "date": dates, "adj_close": 100 * np.cumprod(1 + sign * m)}
+        )
+        for name, sign, m in (("A", 1, moves), ("H", -1, moves))
+    ]
+    config = PortfolioConfig(min_holdings=1)
+    holdings = {"A": _held(0.1, 340), "H": _held(0.1, 100)}
+    sectors = {"A": "IT", "H": "BANK"}
+
+    out = _build(_signals(["A"]), pl.concat(frames), sectors, holdings, config=config)
+    assert 0 < out.weights["H"] < 0.1
+    assert out.weights["A"] == pytest.approx(0.1, abs=1e-6)
+    assert out.ex_ante_vol == pytest.approx(0.15, abs=1e-6)
+    assert "sells_held_by_volatility" in out.warnings
+    assert "sell_held_by_volatility" in out.reasons["H"]
+
+    held = {"A": _held(out.weights["A"], 340), "H": _held(out.weights["H"], 100)}
+    stalled = _build(_signals(["A"]), pl.concat(frames), sectors, held, config=config)
+    assert sum(abs(t) for t in stalled.trades.values()) < 1e-6
+    assert "sells_held_by_volatility" in stalled.warnings
+
+
+# -- limits around an unpriced name -------------------------------------------
+
+
+def test_a_sector_trim_leaves_the_unpriced_name_alone() -> None:
+    same = [s for s in NAMES if SPREAD[s] == "IT"][:4]
+    others = [s for s in NAMES if SPREAD[s] != "IT"][:10]
+    holdings = {s: _held(0.08) for s in same} | {s: _held(0.05) for s in others}
+    out = _build(_signals([]), _drop_last(_prices(NAMES), [same[0]]), holdings=holdings)
+    assert out.weights[same[0]] == 0.08
+    assert sum(out.weights[s] for s in same) == pytest.approx(0.299)
+
+
+def test_a_volatility_trim_leaves_the_unpriced_name_alone() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    prices = _drop_last(_prices(NAMES, 0.08), [NAMES[0]])
+    out = _build(_signals([]), prices, holdings=holdings)
+    assert out.weights[NAMES[0]] == 0.04
+    assert out.weights[NAMES[1]] < 0.04
+    assert out.ex_ante_vol == pytest.approx(0.15 - 0.0025, abs=1e-6)
+
+
+def test_a_one_day_gap_keeps_the_names_own_volatility_estimate() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    full = _build(_signals([]), holdings=holdings).ex_ante_vol
+    out = _build(_signals([]), _drop_last(_prices(NAMES), [NAMES[0]]), holdings=holdings)
+    assert out.ex_ante_vol == pytest.approx(full, rel=0.05)  # the 40% fallback adds far more
+
+
+def test_a_last_session_more_than_ten_days_old_makes_no_trades() -> None:
+    out = _build(asof=ASOF + timedelta(days=11), last_session=LAST)
+    assert out.trades == {}
+    assert "stale_prices" in out.warnings

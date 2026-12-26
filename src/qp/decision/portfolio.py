@@ -27,8 +27,20 @@ tax hold and the no-trade band. In every mode `safe_etf` is exempt from the stoc
 the minimum count, averaging-down, the tax hold and the volatility-history rule; it counts to the
 budget and its estimated volatility (0 if flat) counts to the portfolio's.
 
+A held name without a price on `last_session` (suspended, or missing from the data) is not traded
+at all, hard exits included: its weight stays as it is and `reasons` says why. It counts to every
+limit, so it can block buys, but a missing volatility estimate for it never forces a sale of the
+others; `ex_ante_vol` can then be over the target. If more than `MAX_UNPRICED_SHARE` of the held
+book (two names or more) is in that state, or no price at all is from `last_session`, nothing is
+traded.
+
+A bad price in the covariance window raises, unless something must be sold (a held hard exit, or
+defensive mode). Then the bad rows are dropped, those sales go ahead, and no stock is bought.
+
 The caller's duties:
 
+- `last_session` is the last session completed at `asof`: `NseCalendar.last_completed_session` in
+  the daily run, the market's own trading dates in a backtest (the holiday file starts in 2026).
 - Call `construct` every session until the target is reached: one call trades at most the
   turnover limit.
 - Do not feed `IndexTrendFilter` rows in as signals: pass one momentum sleeve's signals.
@@ -40,9 +52,9 @@ from __future__ import annotations
 
 import math
 from calendar import monthrange
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -52,7 +64,7 @@ import numpy.typing as npt
 import polars as pl
 import yaml
 
-from qp.features.compute import CLOSE_KNOWN, IST_OFFSET, TRADING_DAYS_A_YEAR
+from qp.features.compute import CLOSE_KNOWN, IST_OFFSET, TRADING_DAYS_A_YEAR, known_after
 from qp.strategies.base import SIGNAL_SCHEMA
 from qp.validation import costs
 
@@ -69,7 +81,10 @@ _DUST = 1e-9  # weights and differences below this are floating-point noise
 # small drift sells nothing.
 TRIM_TOLERANCE = 0.001
 VOL_TOLERANCE = 0.0025  # annualised volatility, absolute
-MAX_STALE_DAYS = 10  # calendar days; with older prices nothing is traded
+MAX_STALE_DAYS = 10  # calendar days; NSE is never shut this long
+MAX_UNPRICED_SHARE = 0.20  # of the held value, without a fresh price: more is a data fault
+MAX_RETURN = 1e6  # a daily return above this is a bad price, not a move
+_OPEN = time(9, 15)  # IST: the continuous session opens
 
 Matrix = npt.NDArray[np.float64]
 
@@ -142,6 +157,10 @@ def round_trip_cost_fraction(
     slippage_per_side: float | None = None,
 ) -> float:
     """Buy and sell charges, DP charge and slippage on a trade of `value` rupees in `symbol`."""
+    if slippage_per_side is not None and not (
+        math.isfinite(slippage_per_side) and slippage_per_side >= 0
+    ):
+        raise ValueError(f"slippage_per_side must be zero or more, got {slippage_per_side!r}")
     if slippage_per_side is None:
         raw = yaml.safe_load(VALIDATION_FILE.read_text(encoding="utf-8"))
         slippage_per_side = float(raw["costs"]["slippage_per_side"])
@@ -163,10 +182,8 @@ def round_trip_cost_fraction(
     return float(total / (price * qty)) + 2 * slippage_per_side
 
 
-def _known_prices(
-    prices: pl.DataFrame, symbols: list[str], asof: datetime, config: PortfolioConfig
-) -> pl.DataFrame:
-    """The rows of `symbols` known at `asof`. A bad price in the window raises."""
+def _known_at(asof: datetime) -> pl.Expr:
+    """Whether the close of the row's `date` is known at `asof`."""
     if asof.tzinfo is None:
         raise ValueError("asof must be timezone-aware")
     close_known = (
@@ -174,30 +191,73 @@ def _known_prices(
         + pl.duration(hours=CLOSE_KNOWN.hour, minutes=CLOSE_KNOWN.minute)
         - pl.duration(seconds=int(IST_OFFSET.total_seconds()))
     )
-    known = prices.filter(pl.col("symbol").is_in(symbols), close_known <= asof)
+    return close_known <= asof
+
+
+def _known_prices(
+    prices: pl.DataFrame, symbols: list[str], asof: datetime, config: PortfolioConfig
+) -> tuple[pl.DataFrame, list[str]]:
+    """The usable rows of `symbols` known at `asof`, and the names with a bad price in the
+    window."""
+    known = prices.filter(pl.col("symbol").is_in(symbols), _known_at(asof))
     if known.select("symbol", "date").is_duplicated().any():
         raise ValueError("duplicate (symbol, date) rows in prices")
     window = known["date"].unique().sort().tail(config.cov_window + 1)
     price = pl.col("adj_close")
-    bad = known.filter(
-        pl.col("date").is_in(window.implode()),
-        price.is_null() | ~price.is_finite() | (price <= 0),
+    usable = (price.is_finite() & (price > 0)).fill_null(False)
+    bad = known.filter(pl.col("date").is_in(window.implode()), ~usable)
+    return known.filter(usable), sorted(bad["symbol"].unique().to_list())
+
+
+def _absurd_jumps(known: pl.DataFrame, config: PortfolioConfig) -> list[str]:
+    """Names with a return in the window that no market makes: it would overflow the covariance."""
+    window = known["date"].unique().sort().tail(config.cov_window)
+    change = pl.col("adj_close") / pl.col("adj_close").shift(1).over("symbol")
+    jumps = known.sort("symbol", "date").filter(
+        change > MAX_RETURN, pl.col("date").is_in(window.implode())
     )
-    if not bad.is_empty():
-        names = sorted(bad["symbol"].unique().to_list())
-        raise ValueError(f"non-finite or non-positive price for {names}")
-    return known.filter(price > 0)
+    return sorted(jumps["symbol"].unique().to_list())
+
+
+def _bad_price_error(names: list[str]) -> ValueError:
+    return ValueError(f"non-finite, non-positive or absurd price for {names}")
+
+
+def _usable_prices(
+    prices: pl.DataFrame,
+    symbols: list[str],
+    asof: datetime,
+    config: PortfolioConfig,
+    *,
+    selling: bool,
+) -> tuple[pl.DataFrame, bool]:
+    """The known prices, and whether bad ones were left out. Bad ones raise unless `selling`."""
+    known, bad = _known_prices(prices, symbols, asof, config)
+    jumped = _absurd_jumps(
+        known, config
+    )  # which side of the jump is wrong is unknown: drop the name
+    if (bad or jumped) and not selling:
+        raise _bad_price_error(sorted({*bad, *jumped}))
+    return known.filter(~pl.col("symbol").is_in(jumped)), bool(bad or jumped)
 
 
 def ewma_covariance(
-    prices: pl.DataFrame, symbols: list[str], asof: datetime, config: PortfolioConfig
+    prices: pl.DataFrame,
+    symbols: list[str],
+    asof: datetime,
+    config: PortfolioConfig,
+    *,
+    unpriced: frozenset[str] = frozenset(),
 ) -> tuple[list[str], Matrix]:
     """Annualised zero-mean EWMA covariance of daily returns (`symbol`, `date`, `adj_close`).
 
     Returns the symbols it could estimate (enough history and a price on the latest session) and
     their matrix. A missing day inside the window takes that day's mean return of the others.
+    `unpriced` names need the history but not the latest price.
     """
-    known = _known_prices(prices, symbols, asof, config)
+    known, bad = _known_prices(prices, symbols, asof, config)
+    if bad:
+        raise _bad_price_error(bad)
     if known.is_empty():
         return [], np.zeros((0, 0))
     returns = known.sort("symbol", "date").with_columns(
@@ -209,7 +269,10 @@ def ewma_covariance(
     enough = (
         returns.group_by("symbol")
         .agg(pl.col("ret").count().alias("n"), pl.col("date").max().alias("last"))
-        .filter(pl.col("n") >= config.min_observations, pl.col("last") == latest)
+        .filter(
+            pl.col("n") >= config.min_observations,
+            (pl.col("last") == latest) | pl.col("symbol").is_in(sorted(unpriced)),
+        )
     )
     names = sorted(enough["symbol"].to_list())
     if not names:
@@ -246,15 +309,20 @@ def _shrink(
     members: list[str],
     limit: float,
     protected: frozenset[str],
+    *,
     drifted: Mapping[str, float] | None = None,
+    unpriced: frozenset[str] = frozenset(),
 ) -> None:
-    """Bring `members` within `limit`, in place: unprotected names give way first. If the holdings
-    `drifted` are themselves over the limit, cut `TRIM_TOLERANCE` further."""
+    """Bring `members` within `limit`, in place: unprotected names give way first, `unpriced` ones
+    never. If the holdings `drifted` are themselves over the limit, cut `TRIM_TOLERANCE` further."""
     total = sum(out[s] for s in members)
     if total <= limit:
         return
     if drifted and sum(drifted.get(s, 0.0) for s in members) > limit + _DUST:
         limit -= TRIM_TOLERANCE
+    stuck = sum(out[s] for s in members if s in unpriced)
+    limit, total = max(limit - stuck, 0.0), total - stuck
+    members = [s for s in members if s not in unpriced]
     fixed = sum(out[s] for s in members if s in protected)
     free_factor = max(limit - fixed, 0.0) / (total - fixed) if total > fixed else 0.0
     fixed_factor = min(limit / fixed, 1.0) if fixed > 0 else 1.0
@@ -271,50 +339,61 @@ def _limit(
     config: PortfolioConfig,
     protected: frozenset[str] = frozenset(),
     held: Mapping[str, float] | None = None,
+    unpriced: frozenset[str] = frozenset(),
 ) -> dict[str, float]:
     """Cut weights until the stock, sector, budget and volatility limits hold. Never raises one.
-    `held` is the current book, for the drift trims."""
+    `held` is the current book, for the drift trims. `unpriced` weights are never cut."""
     safe = config.safe_etf
     current = held or {}
     most = config.max_weight_per_stock
     out = {s: w for s, w in weights.items() if w > 0}
     for symbol, weight in out.items():
-        if symbol != safe and weight > most:
+        if symbol != safe and symbol not in unpriced and weight > most:
             drifted = current.get(symbol, 0.0) > most + _DUST
             out[symbol] = most - TRIM_TOLERANCE if drifted else most
     cap = config.max_sector_weight
     stocks = [s for s in out if s != safe]
     unknown = [s for s in stocks if not sectors.get(s)]
-    _shrink(out, unknown, cap, protected, current)
+    _shrink(out, unknown, cap, protected, drifted=current, unpriced=unpriced)
     groups: dict[str, list[str]] = {}
     for symbol in stocks:
         sector = sectors.get(symbol)
         if sector:
             groups.setdefault(sector, []).append(symbol)
     for _, members in sorted(groups.items()):
-        _shrink(out, [*members, *unknown], cap, protected, current)
-    _shrink(out, list(out), budget, protected)
-    return _to_target_vol(out, risk, config, protected, current)
+        _shrink(out, [*members, *unknown], cap, protected, drifted=current, unpriced=unpriced)
+    _shrink(out, list(out), budget, protected, unpriced=unpriced)
+    return _to_target_vol(
+        out, risk, config, protected=protected, current=current, unpriced=unpriced
+    )
 
 
 def _to_target_vol(
     weights: dict[str, float],
     risk: tuple[list[str], Matrix],
     config: PortfolioConfig,
+    *,
     protected: frozenset[str],
     current: Mapping[str, float],
+    unpriced: frozenset[str],
 ) -> dict[str, float]:
-    """Scale down to the volatility target. `safe_etf` is never scaled: selling it cuts no risk."""
+    """Scale down to the volatility target. `safe_etf` is never scaled (selling it cuts no risk),
+    nor are `unpriced` names; one of those without an estimate is left out of the measure, so that
+    a gap in the data never sells the rest of the book."""
     names, cov = risk
     safe, target = config.safe_etf, config.target_vol
-    if _volatility(weights, names, cov, safe) <= target:
+    unmeasured = unpriced - set(names)
+
+    def vol(book: Mapping[str, float]) -> float:
+        return _volatility({s: w for s, w in book.items() if s not in unmeasured}, names, cov, safe)
+
+    if vol(weights) <= target:
         return weights
-    if current and _volatility(current, names, cov, safe) > target + _DUST:  # drifted
+    if current and vol(current) > target + _DUST:  # drifted
         target -= VOL_TOLERANCE
-    keep = protected | {safe}
-    kept = {s: w for s, w in weights.items() if s in keep}
-    if _volatility(kept, names, cov, safe) > target:  # protected names alone are too risky
-        keep = frozenset({safe})
+    keep = protected | unpriced | {safe}
+    if vol({s: w for s, w in weights.items() if s in keep}) > target:
+        keep = unpriced | {safe}  # protected names alone are too risky
 
     def scaled(factor: float) -> dict[str, float]:
         return {s: w if s in keep else w * factor for s, w in weights.items()}
@@ -322,7 +401,7 @@ def _to_target_vol(
     low, high = 0.0, 1.0  # `low` is within the target
     for _ in range(50):
         middle = (low + high) / 2
-        if _volatility(scaled(middle), names, cov, safe) <= target:
+        if vol(scaled(middle)) <= target:
             low = middle
         else:
             high = middle
@@ -394,11 +473,13 @@ def _make_affordable(
     risk: tuple[list[str], Matrix],
     config: PortfolioConfig,
     note: Callable[[str, str], None],
-) -> None:
+) -> bool:
     """Shrink, in place, buys that the sells the rules allow cannot make room for.
 
     Without this the last limit pass would sell kept names to pay for them, beyond the turnover
-    limit. Increases only: what is held after the sells is the floor.
+    limit. Increases only: what is held after the sells is the floor. The exception is the sale of
+    a hedge that would put the rest over the volatility target: it is made only as far as it fits,
+    which can be not at all, session after session. Returns whether that happened.
     """
     safe = config.safe_etf
     floor = {s: min(w, current.get(s, 0.0)) for s, w in desired.items()}
@@ -425,7 +506,8 @@ def _make_affordable(
 
     # Selling a hedge can raise volatility: then sell less, if the book as it stands fits.
     now = {s: w for s, w in current.items() if s not in hard_exits}
-    if not fits(floor) and fits(now):
+    hedged = not fits(floor) and fits(now)
+    if hedged:
 
         def sold(share: float) -> dict[str, float]:
             names = set(now) | set(floor)
@@ -439,8 +521,13 @@ def _make_affordable(
     for symbol, weight in desired.items():
         if result.get(symbol, 0.0) < weight - _DUST:
             note(symbol, "limit_cut")
+    if hedged:
+        for symbol in sorted(now):
+            if result[symbol] > desired.get(symbol, 0.0) + _DUST:
+                note(symbol, "sell_held_by_volatility")
     desired.clear()
     desired.update(result)
+    return hedged
 
 
 def _check_inputs(signals: pl.DataFrame, holdings: Mapping[str, Holding], budget: float) -> None:
@@ -463,6 +550,10 @@ def _check_inputs(signals: pl.DataFrame, holdings: Mapping[str, Holding], budget
 def _check_estimates(
     expected_gain: Mapping[str, float] | None, round_trip_cost: float | Mapping[str, float] | None
 ) -> None:
+    given = round_trip_cost if isinstance(round_trip_cost, Mapping) else {"all": round_trip_cost}
+    for symbol, cost in given.items():
+        if cost is not None and not (math.isfinite(cost) and cost >= 0):
+            raise ValueError(f"{symbol}: round_trip_cost must be zero or more, got {cost!r}")
     if expected_gain is None:
         return
     if round_trip_cost is None:
@@ -470,14 +561,24 @@ def _check_estimates(
     for symbol, gain in expected_gain.items():
         if not math.isfinite(gain):
             raise ValueError(f"{symbol}: expected_gain must be finite")
-        if isinstance(round_trip_cost, Mapping):
-            if symbol not in round_trip_cost:
-                raise ValueError(f"{symbol}: no round_trip_cost")
-            cost = round_trip_cost[symbol]
-        else:
-            cost = round_trip_cost
-        if not math.isfinite(cost):
-            raise ValueError(f"{symbol}: round_trip_cost must be finite")
+        if isinstance(round_trip_cost, Mapping) and symbol not in round_trip_cost:
+            raise ValueError(f"{symbol}: no round_trip_cost")
+
+
+def _check_times(
+    asof: datetime, trade_date: date, last_session: date, prices: pl.DataFrame
+) -> None:
+    """`last_session` is the newest session known at `asof`; `trade_date` opens after `asof`."""
+    seen = prices.filter(_known_at(asof))["date"].max()
+    if known_after(last_session) > asof:
+        raise ValueError(f"last_session {last_session} is not complete at {asof}")
+    if isinstance(seen, date) and seen > last_session:
+        raise ValueError(f"last_session is {last_session} but the prices hold {seen}")
+    opens = datetime.combine(trade_date, _OPEN).replace(tzinfo=UTC) - IST_OFFSET
+    if opens <= asof:
+        raise ValueError(f"trade_date {trade_date} has opened by {asof}")
+    if -_days_old(trade_date, asof) > MAX_STALE_DAYS:
+        raise ValueError(f"trade_date {trade_date} is not the next session after {asof}")
 
 
 def _days_old(day: date, asof: datetime) -> int:
@@ -485,12 +586,35 @@ def _days_old(day: date, asof: datetime) -> int:
     return ((asof.astimezone(UTC) + IST_OFFSET).date() - day).days
 
 
-def _stale_book(current: Mapping[str, float], vol: float, hard_exits: frozenset[str]) -> Portfolio:
-    """No trades on stale prices; a hard exit held back by this is recorded."""
-    blocked: dict[str, tuple[str, ...]] = {
-        s: ("hard_exit_blocked_stale_prices",) for s in sorted(set(current) & hard_exits)
+def _unpriced_reasons(names: Iterable[str], hard_exits: frozenset[str]) -> dict[str, list[str]]:
+    return {
+        s: ["hard_exit_blocked_stale_prices" if s in hard_exits else "no_fresh_price"]
+        for s in sorted(names)
     }
-    return Portfolio(dict(sorted(current.items())), {}, blocked, vol, 0.0, ("stale_prices",))
+
+
+def _no_trade_warning(
+    current: Mapping[str, float], unpriced: frozenset[str], *, stale: bool
+) -> str | None:
+    """Why nothing may be traded, or None. One name alone is a suspension, not a data fault."""
+    if stale:
+        return "stale_prices"
+    missing = sum(current[s] for s in unpriced)
+    if len(unpriced) > 1 and missing > MAX_UNPRICED_SHARE * sum(current.values()) + _DUST:
+        return "unpriced_book"
+    return None
+
+
+def _no_trades(
+    current: Mapping[str, float],
+    vol: float,
+    hard_exits: frozenset[str],
+    unpriced: frozenset[str],
+    warnings: list[str],
+) -> Portfolio:
+    """The book as it stands; a hard exit held back by this is recorded."""
+    reasons = _unpriced_reasons(unpriced | (set(current) & hard_exits), hard_exits)
+    return _result(current, current, vol, reasons, warnings)
 
 
 def _signal_target(
@@ -528,6 +652,25 @@ def _book_warnings(
     return out
 
 
+def _result(
+    final: Mapping[str, float],
+    current: Mapping[str, float],
+    vol: float,
+    reasons: Mapping[str, list[str]],
+    warnings: list[str],
+) -> Portfolio:
+    trades = {s: final.get(s, 0.0) - current.get(s, 0.0) for s in sorted({*final, *current})}
+    trades = {s: d for s, d in trades.items() if abs(d) > _DUST}
+    return Portfolio(
+        weights=dict(sorted(final.items())),
+        trades=trades,
+        reasons={s: tuple(r) for s, r in sorted(reasons.items())},
+        ex_ante_vol=vol,
+        turnover=sum(abs(d) for d in trades.values()),
+        warnings=tuple(warnings),
+    )
+
+
 def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
     asof: datetime,
     trade_date: date,
@@ -536,6 +679,7 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
     sectors: Mapping[str, str | None],
     holdings: Mapping[str, Holding] | None = None,
     *,
+    last_session: date,
     hard_exits: frozenset[str] = frozenset(),
     expected_gain: Mapping[str, float] | None = None,
     round_trip_cost: float | Mapping[str, float] | None = None,
@@ -544,6 +688,7 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
 ) -> Portfolio:
     """Target weights for the session `trade_date`, decided with what was known at `asof`.
 
+    `last_session` is the last session completed at `asof`; only its prices are traded on.
     `signals` follows `SIGNAL_SCHEMA`. `expected_gain` is the expected benefit of trading a name,
     and `round_trip_cost` its cost, both as fractions of the traded value; a name without an
     estimate is only held back when it is a resize below `min_resize_weight`. `budget` is the
@@ -554,6 +699,7 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
     held = dict(holdings or {})
     _check_inputs(signals, held, budget)
     _check_estimates(expected_gain, round_trip_cost)
+    _check_times(asof, trade_date, last_session, prices)
     current = {s: h.weight for s, h in held.items() if h.weight > 0}
     positive = {
         str(row["symbol"]): float(row["confidence"])
@@ -563,20 +709,25 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
     defensive = set(positive) == {safe}
     wanted = {s: c for s, c in positive.items() if s not in hard_exits}
     symbols = sorted(set(wanted) | set(current))
-    known = _known_prices(prices, symbols, asof, config)
-    risk = ewma_covariance(known, symbols, asof, config)
+    selling = defensive or bool(hard_exits & set(current))
+    known, bad = _usable_prices(prices, symbols, asof, config, selling=selling)
+    if bad and not defensive:
+        wanted = {}  # the exits only: nothing is bought on a day of bad data
+    fresh = frozenset(known.filter(pl.col("date") == last_session)["symbol"].to_list())
+    unpriced = frozenset(current) - fresh
+    risk = ewma_covariance(known, symbols, asof, config, unpriced=unpriced)
+    warnings = [*(["bad_prices"] if bad else []), *(["no_fresh_price"] if unpriced else [])]
+    stale = (bool(symbols) and not fresh) or _days_old(last_session, asof) > MAX_STALE_DAYS
+    if halt := _no_trade_warning(current, unpriced, stale=stale):
+        vol = _volatility(current, *risk, safe)
+        return _no_trades(current, vol, hard_exits, unpriced, [*warnings, halt])
+
+    reasons = _unpriced_reasons(unpriced, hard_exits)
+    hard_exits -= unpriced  # they wait for a price
     vols = {n: math.sqrt(risk[1][i, i]) for i, n in enumerate(risk[0])}
-    candidates = {s: c for s, c in wanted.items() if s != safe and vols.get(s, 0.0) > 0}
-
-    latest = known.group_by("symbol").agg(pl.col("date").max())
-    last_seen: dict[str, date] = dict(latest.iter_rows())
-    newest = max(last_seen.values(), default=None)
-    if symbols and (newest is None or _days_old(newest, asof) > MAX_STALE_DAYS):
-        return _stale_book(current, _volatility(current, *risk, safe), hard_exits)
-    safe_fresh = safe in last_seen and last_seen[safe] == newest
-
-    reasons: dict[str, list[str]] = {}
-    warnings: list[str] = []
+    candidates = {
+        s: c for s, c in wanted.items() if s != safe and s not in unpriced and vols.get(s, 0.0) > 0
+    }
 
     def note(symbol: str, reason: str) -> None:
         reasons.setdefault(symbol, []).append(reason)
@@ -587,44 +738,29 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
         desired, limited = _defensive_target(
             current,
             hard_exits=hard_exits,
-            safe_fresh=safe_fresh,
+            unpriced=unpriced,
+            safe_fresh=safe in fresh,
             budget=budget,
             config=config,
             note=note,
         )
     else:
-        if len(candidates) < config.min_holdings:  # no view: keep the book
-            warnings.append("too_few_candidates")
-            desired = dict(current)
-        else:
-            desired = _signal_target(
-                candidates, vols, sectors=sectors, budget=budget, risk=risk, config=config
-            )
-            for symbol in desired:
-                note(symbol, "signal")
-        tax_held = _position_rules(desired, held, hard_exits, trade_date, config=config, note=note)
-        _apply_band(
-            desired,
-            current,
+        desired, tax_held, limited = _sleeve_target(
+            candidates,
+            vols,
+            held,
+            trade_date=trade_date,
             hard_exits=hard_exits,
+            unpriced=unpriced,
             expected_gain=expected_gain,
             round_trip_cost=round_trip_cost,
-            config=config,
-            note=note,
-        )
-        if safe in current and not safe_fresh and safe not in hard_exits:
-            desired[safe] = current[safe]  # no fresh price: no trade
-        _make_affordable(
-            desired,
-            current,
-            hard_exits=hard_exits,
             sectors=sectors,
             budget=budget,
             risk=risk,
             config=config,
             note=note,
+            warnings=warnings,
         )
-        limited = _limit_turnover(desired, current, hard_exits, config.max_turnover)
     if limited:
         warnings.append("turnover_limited")
 
@@ -636,6 +772,7 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
         config=config,
         protected=tax_held,
         held=current,
+        unpriced=unpriced,
     )
     if not defensive:  # there every sell is wanted
         _skip_dust_sells(
@@ -650,43 +787,91 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
         )
     for symbol in (s for s, w in desired.items() if final.get(s, 0.0) < w - _DUST):
         note(symbol, "limit_cut")
-    final = {s: w for s, w in sorted(final.items()) if w > _DUST}
-    trades = {
-        s: final.get(s, 0.0) - current.get(s, 0.0)
-        for s in sorted(set(final) | set(current))
-        if abs(final.get(s, 0.0) - current.get(s, 0.0)) > _DUST
-    }
+    final = {s: w for s, w in final.items() if w > _DUST}
     warnings.extend(_book_warnings(symbols, final, sectors, config))
-    return Portfolio(
-        weights=final,
-        trades=trades,
-        reasons={s: tuple(r) for s, r in sorted(reasons.items())},
-        ex_ante_vol=_volatility(final, *risk, safe),
-        turnover=sum(abs(d) for d in trades.values()),
-        warnings=tuple(warnings),
+    return _result(final, current, _volatility(final, *risk, safe), reasons, warnings)
+
+
+def _sleeve_target(
+    candidates: Mapping[str, float],
+    vols: Mapping[str, float],
+    held: Mapping[str, Holding],
+    *,
+    trade_date: date,
+    hard_exits: frozenset[str],
+    unpriced: frozenset[str],
+    expected_gain: Mapping[str, float] | None,
+    round_trip_cost: float | Mapping[str, float] | None,
+    sectors: Mapping[str, str | None],
+    budget: float,
+    risk: tuple[list[str], Matrix],
+    config: PortfolioConfig,
+    note: Callable[[str, str], None],
+    warnings: list[str],
+) -> tuple[dict[str, float], frozenset[str], bool]:
+    """The signals' target after the trading rules and the turnover limit. `unpriced` names stay.
+    Returns the target, the tax-held names and whether the turnover limit bound."""
+    current = {s: h.weight for s, h in held.items() if h.weight > 0}
+    if len(candidates) < config.min_holdings:  # no view: keep the book
+        warnings.append("too_few_candidates")
+        desired = dict(current)
+    else:
+        desired = _signal_target(
+            candidates, vols, sectors=sectors, budget=budget, risk=risk, config=config
+        )
+        for symbol in desired:
+            note(symbol, "signal")
+        desired.update({s: current[s] for s in unpriced})
+    tax_held = _position_rules(desired, held, hard_exits, trade_date, config=config, note=note)
+    _apply_band(
+        desired,
+        current,
+        hard_exits=hard_exits,
+        expected_gain=expected_gain,
+        round_trip_cost=round_trip_cost,
+        config=config,
+        note=note,
     )
+    if _make_affordable(
+        desired,
+        current,
+        hard_exits=hard_exits,
+        sectors=sectors,
+        budget=budget,
+        risk=risk,
+        config=config,
+        note=note,
+    ):
+        warnings.append("sells_held_by_volatility")
+    limited = _limit_turnover(desired, current, hard_exits, config.max_turnover)
+    return desired, tax_held, limited
 
 
 def _defensive_target(
     current: Mapping[str, float],
     *,
     hard_exits: frozenset[str],
+    unpriced: frozenset[str],
     safe_fresh: bool,
     budget: float,
     config: PortfolioConfig,
     note: Callable[[str, str], None],
 ) -> tuple[dict[str, float], bool]:
     """Stocks to 0 and `safe_etf` to `budget`, within the turnover limit: hard exits, then stock
-    sells, then the safe ETF. Returns the target and whether the limit bound."""
+    sells, then the safe ETF. `unpriced` names stay. Returns the target and whether the limit
+    bound."""
     safe = config.safe_etf
-    stocks = {s: w for s, w in current.items() if s != safe and s not in hard_exits}
+    fixed = {s: w for s, w in current.items() if s in unpriced}
+    stocks = {
+        s: w for s, w in current.items() if s != safe and s not in hard_exits and s not in unpriced
+    }
     for symbol in sorted(set(current) & hard_exits):
         note(symbol, "hard_exit")
     room = max(config.max_turnover - sum(current.get(s, 0.0) for s in hard_exits), 0.0)
     selling = sum(stocks.values())
     sold = min(selling, room)
     left = 0.0 if selling <= room + _DUST else 1 - sold / selling
-    desired = {s: w * left for s, w in stocks.items()}
+    desired = {**fixed, **{s: w * left for s, w in stocks.items()}}
     for symbol in stocks:
         note(symbol, "defensive")
     limited = selling > room + _DUST
@@ -694,7 +879,7 @@ def _defensive_target(
         now = current.get(safe, 0.0)
         target = now
         if safe_fresh:
-            asked = budget - sum(desired.values()) - now
+            asked = budget - sum(w for s, w in desired.items() if s != safe) - now
             spare = room - sold
             limited = limited or abs(asked) > spare + _DUST
             target = now + max(min(asked, spare), -spare)
