@@ -8,12 +8,16 @@ feature_name, value, version, as_of (UTC timestamp, see `qp.features.compute`).
 of the previous session is visible and that day's own close is not. Rows are returned only when
 `as_of <= asof`. When unsure, pass the date: it lags by a day.
 
+The full store is tens of millions of rows: pass `symbols` and `feature_names` when only some are
+needed. They are applied to the scan before anything is loaded (`None` means no filter).
+
 `FeatureView.open` refuses a table built by another `FEATURE_VERSION`: the same feature name means
 something else there. Rebuild with `qp features build`.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
@@ -92,25 +96,56 @@ class FeatureView:
             )
         return cls(frame)
 
-    def _known(self, asof: date | datetime) -> pl.LazyFrame:
-        return self._frame.filter(
+    def _known(
+        self,
+        asof: date | datetime,
+        symbols: Collection[str] | None,
+        feature_names: Collection[str] | None,
+    ) -> pl.LazyFrame:
+        rows = self._frame.filter(
             pl.col("as_of") <= pl.lit(_bound(asof), dtype=pl.Datetime("us", "UTC"))
         )
+        if symbols is not None:
+            rows = rows.filter(pl.col("symbol").is_in(list(symbols)))
+        if feature_names is not None:
+            rows = rows.filter(pl.col("feature_name").is_in(list(feature_names)))
+        return rows
 
-    def at(self, asof: date | datetime) -> pl.DataFrame:
+    def at(
+        self,
+        asof: date | datetime,
+        *,
+        symbols: Collection[str] | None = None,
+        feature_names: Collection[str] | None = None,
+    ) -> pl.DataFrame:
         """Every row with `as_of <= asof` (see the module docstring for what a date means)."""
-        return self._known(asof).collect()
+        return self._known(asof, symbols, feature_names).collect()
 
-    def latest(self, asof: date | datetime, *, max_age: timedelta | None = None) -> pl.DataFrame:
-        """The newest known row per symbol and feature, HOWEVER OLD unless `max_age` is given.
+    def latest(
+        self,
+        asof: date | datetime,
+        *,
+        symbols: Collection[str] | None = None,
+        feature_names: Collection[str] | None = None,
+        max_age: timedelta | None = None,
+    ) -> pl.DataFrame:
+        """What is current at `asof`: the rows of the newest session known then, and no others.
 
-        A feature that is absent today (the share stopped trading, left EQ, or its window is null
-        over a gap or a jump) is answered with its last value, which may be years old. With
-        `max_age`, rows whose `as_of` is more than that before `asof` are left out: calendar time,
-        so allow for weekends and holidays (10 days covers any). Or compare the returned `date`.
+        A feature that is absent on that session (the share did not trade, left EQ, or its window
+        is null over a gap or a jump) is absent here: its value from before the gap or the jump is
+        not a current one. The session is the newest `date` among ALL known rows, whatever
+        `symbols` and `feature_names` ask for, so a share that stopped trading does not look
+        current when it is asked for alone. It is the newest session of the TABLE: if the table was
+        not rebuilt since, compare the returned `date` with the session you expect.
+
+        `max_age` asks for older values on purpose: the newest row per symbol and feature whose
+        `as_of` is at most that long (calendar time) before `asof`, each with its own `date`.
         """
-        rows = self._known(asof)
-        if max_age is not None:
+        rows = self._known(asof, symbols, feature_names)
+        if max_age is None:
+            newest = self._known(asof, None, None).select(pl.col("date").max()).collect().item()
+            rows = rows.filter(pl.col("date") == pl.lit(newest, dtype=pl.Date))
+        else:
             if max_age < timedelta(0):
                 raise ValueError(f"max_age must not be negative: {max_age}")
             oldest = _bound(asof) - max_age
