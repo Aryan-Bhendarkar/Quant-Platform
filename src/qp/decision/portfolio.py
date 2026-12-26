@@ -30,9 +30,19 @@ budget and its estimated volatility (0 if flat) counts to the portfolio's.
 A held name without a price on `last_session` (suspended, or missing from the data) is not traded
 at all, hard exits included: its weight stays as it is and `reasons` says why. It counts to every
 limit, so it can block buys, but a missing volatility estimate for it never forces a sale of the
-others; `ex_ante_vol` can then be over the target. If more than `MAX_UNPRICED_SHARE` of the held
-book (two names or more) is in that state, or no price at all is from `last_session`, nothing is
-traded.
+others; `ex_ante_vol` can then be over the target.
+
+A held, priced name that is still signalled but has no volatility estimate (under
+`min_observations` returns, or a flat price) cannot be sized: it is kept, neither bought nor sold
+by the signals. Hard exits, defensive mode and the stock, sector and budget caps still apply; its
+missing estimate forces no sale to meet the volatility target. `prices` should be keyed by
+company, like the features: per-symbol history restarts at a rename.
+
+If more than `MAX_UNPRICED_SHARE` of the held book (two names or more) is unpriced, the book is
+halted: only priced hard exits and, in defensive mode, stock sells go through. No buys and no
+limit trims. Names with no price for over `MAX_STALE_DAYS` (merged, delisted, long suspended) are
+left out of that share and reported as `long_unpriced:<symbol>` warnings. If no price at all is
+from `last_session`, or `last_session` is over `MAX_STALE_DAYS` old, nothing is traded.
 
 A bad price in the covariance window raises, unless something must be sold (a held hard exit, or
 defensive mode). Then the bad rows are dropped, those sales go ahead, and no stock is bought.
@@ -340,9 +350,11 @@ def _limit(
     protected: frozenset[str] = frozenset(),
     held: Mapping[str, float] | None = None,
     unpriced: frozenset[str] = frozenset(),
+    unsized: frozenset[str] = frozenset(),
 ) -> dict[str, float]:
     """Cut weights until the stock, sector, budget and volatility limits hold. Never raises one.
-    `held` is the current book, for the drift trims. `unpriced` weights are never cut."""
+    `held` is the current book, for the drift trims. `unpriced` weights are never cut; `unsized`
+    ones are not measured against the volatility target."""
     safe = config.safe_etf
     current = held or {}
     most = config.max_weight_per_stock
@@ -364,7 +376,13 @@ def _limit(
         _shrink(out, [*members, *unknown], cap, protected, drifted=current, unpriced=unpriced)
     _shrink(out, list(out), budget, protected, unpriced=unpriced)
     return _to_target_vol(
-        out, risk, config, protected=protected, current=current, unpriced=unpriced
+        out,
+        risk,
+        config,
+        protected=protected,
+        current=current,
+        unpriced=unpriced,
+        unsized=unsized,
     )
 
 
@@ -376,13 +394,14 @@ def _to_target_vol(
     protected: frozenset[str],
     current: Mapping[str, float],
     unpriced: frozenset[str],
+    unsized: frozenset[str],
 ) -> dict[str, float]:
     """Scale down to the volatility target. `safe_etf` is never scaled (selling it cuts no risk),
-    nor are `unpriced` names; one of those without an estimate is left out of the measure, so that
-    a gap in the data never sells the rest of the book."""
+    nor are `unpriced` names; one of those, or an `unsized` one, without an estimate is left out of
+    the measure, so that a gap in the data never sells the book."""
     names, cov = risk
     safe, target = config.safe_etf, config.target_vol
-    unmeasured = unpriced - set(names)
+    unmeasured = (unpriced | unsized) - set(names)
 
     def vol(book: Mapping[str, float]) -> float:
         return _volatility({s: w for s, w in book.items() if s not in unmeasured}, names, cov, safe)
@@ -391,9 +410,9 @@ def _to_target_vol(
         return weights
     if current and vol(current) > target + _DUST:  # drifted
         target -= VOL_TOLERANCE
-    keep = protected | unpriced | {safe}
+    keep = protected | unpriced | unmeasured | {safe}
     if vol({s: w for s, w in weights.items() if s in keep}) > target:
-        keep = unpriced | {safe}  # protected names alone are too risky
+        keep = unpriced | unmeasured | {safe}  # protected names alone are too risky
 
     def scaled(factor: float) -> dict[str, float]:
         return {s: w if s in keep else w * factor for s, w in weights.items()}
@@ -593,16 +612,68 @@ def _unpriced_reasons(names: Iterable[str], hard_exits: frozenset[str]) -> dict[
     }
 
 
-def _no_trade_warning(
-    current: Mapping[str, float], unpriced: frozenset[str], *, stale: bool
-) -> str | None:
-    """Why nothing may be traded, or None. One name alone is a suspension, not a data fault."""
-    if stale:
-        return "stale_prices"
-    missing = sum(current[s] for s in unpriced)
-    if len(unpriced) > 1 and missing > MAX_UNPRICED_SHARE * sum(current.values()) + _DUST:
-        return "unpriced_book"
-    return None
+def _long_unpriced(
+    prices: pl.DataFrame, unpriced: frozenset[str], asof: datetime, last_session: date
+) -> frozenset[str]:
+    """The `unpriced` names with no price at all within `MAX_STALE_DAYS` of `last_session`. Bad
+    prices count as prices here: they are a data fault, not a delisting."""
+    recent = prices.filter(
+        pl.col("symbol").is_in(sorted(unpriced)),
+        _known_at(asof),
+        pl.col("adj_close").is_not_null(),
+        pl.col("date") >= last_session - timedelta(days=MAX_STALE_DAYS),
+    )
+    return unpriced - set(recent["symbol"].to_list())
+
+
+def _book_unpriced(
+    current: Mapping[str, float], unpriced: frozenset[str], long_unpriced: frozenset[str]
+) -> bool:
+    """Whether too much of the live book has no fresh price: a data fault. One name alone is a
+    suspension."""
+    recent = unpriced - long_unpriced
+    live = sum(w for s, w in current.items() if s not in long_unpriced)
+    missing = sum(current[s] for s in recent)
+    return len(recent) > 1 and missing > MAX_UNPRICED_SHARE * live + _DUST
+
+
+def _halted(
+    current: Mapping[str, float],
+    risk: tuple[list[str], Matrix],
+    *,
+    defensive: bool,
+    hard_exits: frozenset[str],
+    unpriced: frozenset[str],
+    budget: float,
+    config: PortfolioConfig,
+    warnings: list[str],
+) -> Portfolio:
+    """The halted book: priced hard exits and defensive stock sells only. Nothing is bought."""
+    reasons = _unpriced_reasons(unpriced, hard_exits)
+    exits = hard_exits - unpriced
+
+    def note(symbol: str, reason: str) -> None:
+        reasons.setdefault(symbol, []).append(reason)
+
+    if defensive:
+        warnings.append("defensive")
+        final, limited = _defensive_target(
+            current,
+            hard_exits=exits,
+            unpriced=unpriced,
+            safe_fresh=False,  # holds the safe ETF as it is
+            budget=budget,
+            config=config,
+            note=note,
+        )
+        if limited:
+            warnings.append("turnover_limited")
+    else:
+        final = {s: w for s, w in current.items() if s not in exits}
+        for symbol in sorted(set(current) & exits):
+            note(symbol, "hard_exit")
+    final = {s: w for s, w in final.items() if w > _DUST}
+    return _result(final, current, _volatility(final, *risk, config.safe_etf), reasons, warnings)
 
 
 def _no_trades(
@@ -718,9 +789,22 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
     risk = ewma_covariance(known, symbols, asof, config, unpriced=unpriced)
     warnings = [*(["bad_prices"] if bad else []), *(["no_fresh_price"] if unpriced else [])]
     stale = (bool(symbols) and not fresh) or _days_old(last_session, asof) > MAX_STALE_DAYS
-    if halt := _no_trade_warning(current, unpriced, stale=stale):
+    long_unpriced = _long_unpriced(prices, unpriced, asof, last_session)
+    warnings.extend(f"long_unpriced:{s}" for s in sorted(long_unpriced))
+    if stale:
         vol = _volatility(current, *risk, safe)
-        return _no_trades(current, vol, hard_exits, unpriced, [*warnings, halt])
+        return _no_trades(current, vol, hard_exits, unpriced, [*warnings, "stale_prices"])
+    if _book_unpriced(current, unpriced, long_unpriced):
+        return _halted(
+            current,
+            risk,
+            defensive=defensive,
+            hard_exits=hard_exits,
+            unpriced=unpriced,
+            budget=budget,
+            config=config,
+            warnings=[*warnings, "unpriced_book"],
+        )
 
     reasons = _unpriced_reasons(unpriced, hard_exits)
     hard_exits -= unpriced  # they wait for a price
@@ -731,6 +815,17 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
 
     def note(symbol: str, reason: str) -> None:
         reasons.setdefault(symbol, []).append(reason)
+
+    # Held and still signalled, but it cannot be sized: kept, not sold as if unsignalled.
+    unsized = frozenset(
+        s
+        for s in set(current) & set(wanted)
+        if s != safe and s not in unpriced and not vols.get(s, 0.0) > 0
+    )
+    for symbol in sorted(unsized):
+        note(symbol, "no_volatility_estimate")
+    if unsized:
+        warnings.append("no_volatility_estimate")
 
     tax_held: frozenset[str] = frozenset()
     if defensive:
@@ -752,6 +847,7 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
             trade_date=trade_date,
             hard_exits=hard_exits,
             unpriced=unpriced,
+            unsized=unsized,
             expected_gain=expected_gain,
             round_trip_cost=round_trip_cost,
             sectors=sectors,
@@ -770,9 +866,10 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
         budget=budget,
         risk=risk,
         config=config,
-        protected=tax_held,
+        protected=tax_held | unsized,
         held=current,
         unpriced=unpriced,
+        unsized=unsized,
     )
     if not defensive:  # there every sell is wanted
         _skip_dust_sells(
@@ -800,6 +897,7 @@ def _sleeve_target(
     trade_date: date,
     hard_exits: frozenset[str],
     unpriced: frozenset[str],
+    unsized: frozenset[str],
     expected_gain: Mapping[str, float] | None,
     round_trip_cost: float | Mapping[str, float] | None,
     sectors: Mapping[str, str | None],
@@ -809,7 +907,8 @@ def _sleeve_target(
     note: Callable[[str, str], None],
     warnings: list[str],
 ) -> tuple[dict[str, float], frozenset[str], bool]:
-    """The signals' target after the trading rules and the turnover limit. `unpriced` names stay.
+    """The signals' target after the trading rules and the turnover limit. `unpriced` and `unsized`
+    names stay.
     Returns the target, the tax-held names and whether the turnover limit bound."""
     current = {s: h.weight for s, h in held.items() if h.weight > 0}
     if len(candidates) < config.min_holdings:  # no view: keep the book
@@ -821,7 +920,7 @@ def _sleeve_target(
         )
         for symbol in desired:
             note(symbol, "signal")
-        desired.update({s: current[s] for s in unpriced})
+        desired.update({s: current[s] for s in unpriced | unsized})
     tax_held = _position_rules(desired, held, hard_exits, trade_date, config=config, note=note)
     _apply_band(
         desired,

@@ -750,20 +750,134 @@ def test_a_suspended_hard_exit_waits_and_the_others_are_sold() -> None:
     assert NAMES[1] not in out.weights
 
 
-@pytest.mark.parametrize(("missing", "blocked"), [(5, False), (6, True)])
-def test_a_book_mostly_without_fresh_prices_makes_no_trades(missing: int, blocked: bool) -> None:
+@pytest.mark.parametrize(("missing", "halted"), [(5, False), (6, True)])
+def test_a_book_mostly_without_fresh_prices_only_sells_priced_exits(
+    missing: int, halted: bool
+) -> None:
     holdings = {s: _held(0.04) for s in NAMES}
     prices = _drop_last(_with_safe(_prices(NAMES)), NAMES[:missing])
     exits = frozenset({NAMES[0], NAMES[24]})
     for signals in (_signals(NAMES), _signals([SAFE])):
         out = _build(signals, prices, holdings=holdings, hard_exits=exits)
-        assert ("unpriced_book" in out.warnings) is blocked
-        assert (out.trades == {}) is blocked
-        assert (out.weights == {s: 0.04 for s in NAMES}) is blocked
+        assert ("unpriced_book" in out.warnings) is halted
+        assert NAMES[24] not in out.weights
         assert out.reasons[NAMES[0]] == ("hard_exit_blocked_stale_prices",)
         assert out.reasons[NAMES[1]] == ("no_fresh_price",)
-        last = "hard_exit_blocked_stale_prices" if blocked else "hard_exit"
-        assert out.reasons[NAMES[24]] == (last,)
+        assert out.reasons[NAMES[24]] == ("hard_exit",)
+        assert all(out.weights[s] == 0.04 for s in NAMES[:missing])
+        assert not halted or all(t < 0 for t in out.trades.values())
+
+
+def test_a_halted_book_trades_nothing_but_the_priced_hard_exit() -> None:
+    holdings = {s: _held(0.04) for s in NAMES} | {NAMES[10]: _held(0.14)}  # over its cap
+    prices = _drop_last(_prices(NAMES), NAMES[:8])
+    out = _build(prices=prices, holdings=holdings, hard_exits=frozenset([NAMES[24]]))
+    assert "unpriced_book" in out.warnings
+    assert out.trades == pytest.approx({NAMES[24]: -0.04})
+
+
+def test_a_halted_book_still_sells_in_defensive_mode_but_buys_nothing() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    out = _defensive(holdings, prices=_drop_last(_with_safe(_prices(NAMES)), NAMES[:8]))
+    assert {"unpriced_book", "defensive"} <= set(out.warnings)
+    assert SAFE not in out.weights
+    assert out.turnover == pytest.approx(0.25)
+    assert all(t < 0 for t in out.trades.values())
+    assert all(out.weights[s] == 0.04 for s in NAMES[:8])
+
+
+@pytest.mark.parametrize(("sessions", "halted"), [(10, True), (11, False), (DAYS, False)])
+def test_names_without_a_price_for_long_do_not_halt_the_book(sessions: int, halted: bool) -> None:
+    holdings = {s: _held(0.02) for s in NAMES}  # half in cash: room to buy
+    gone = NAMES[:8]
+    out = _build(prices=_drop_last(_prices(NAMES), gone, sessions), holdings=holdings)
+    assert ("unpriced_book" in out.warnings) is halted
+    assert bool(out.trades) is not halted
+    assert not set(gone) & set(out.trades)
+    reported = {w for w in out.warnings if w.startswith("long_unpriced:")}
+    assert reported == (set() if halted else {f"long_unpriced:{s}" for s in gone})
+
+
+def test_long_unpriced_names_are_left_out_of_the_halt_share() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    prices = _drop_last(_prices(NAMES), NAMES[:10], 30)
+    # 4 of the 15 live names is 27% of the live book, but only 16% of the whole one
+    out = _build(prices=_drop_last(prices, NAMES[10:14]), holdings=holdings)
+    assert "unpriced_book" in out.warnings
+    assert out.trades == {}
+
+
+def test_a_name_dropped_for_a_bad_price_still_counts_towards_the_halt() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    prices = _with_safe(_prices(NAMES)).with_columns(
+        pl.when(pl.col("symbol").is_in(NAMES[:8]) & (pl.col("date") == LAST))
+        .then(1e300)
+        .otherwise(pl.col("adj_close"))
+        .alias("adj_close")
+    )
+    out = _build(prices=prices, holdings=holdings, hard_exits=frozenset([NAMES[24]]))
+    assert "unpriced_book" in out.warnings
+    assert out.trades == pytest.approx({NAMES[24]: -0.04})
+
+
+# -- held, priced names with too little history -------------------------------
+
+
+def _short(symbol: str, rows: int, daily_vol: float = 0.01) -> pl.DataFrame:
+    """MANY and the safe ETF, with only the last `rows` sessions of `symbol`."""
+    prices = _with_safe(_prices(MANY, daily_vol))
+    return prices.filter((pl.col("symbol") != symbol) | (pl.col("date") > LAST - timedelta(rows)))
+
+
+@pytest.mark.parametrize("rows", [1, 20, 60])
+@pytest.mark.parametrize("weight", [0.01, 0.08])
+def test_a_held_signalled_name_with_short_history_is_kept(rows: int, weight: float) -> None:
+    holdings = {s: _held(0.03) for s in MANY[:25]} | {MANY[0]: _held(weight)}
+    out = _many(holdings, _signals(MANY[:30]), prices=_short(MANY[0], rows), config=FREE)
+    assert out.weights[MANY[0]] == weight
+    assert MANY[0] not in out.trades
+    assert out.reasons[MANY[0]] == ("no_volatility_estimate",)
+    assert "no_volatility_estimate" in out.warnings
+    assert out.trades  # the rest of the book still trades
+
+
+def test_a_short_history_name_forces_no_sale_to_meet_the_volatility_target() -> None:
+    prices = _with_safe(_prices(MANY, 0.05))
+    holdings = _legal_book({s: 0.04 for s in MANY[:25]}, 1.0, prices)
+    out = _many(holdings, _signals(MANY[:25]), prices=_short(MANY[0], 20, 0.05))
+    assert out.ex_ante_vol > 0.15  # it counts, at the fallback, in the reported risk
+    assert MANY[0] not in out.trades
+    assert all(t > -0.01 for t in out.trades.values())
+    # too few candidates: the book is kept
+    kept = _many(holdings, _signals(MANY[:10]), prices=_short(MANY[0], 20, 0.05))
+    assert kept.trades == {}
+
+
+def test_a_short_history_name_is_kept_when_tax_held_names_are_too_risky() -> None:
+    holdings = {s: _held(0.04, 340) for s in MANY[:25]} | {MANY[0]: _held(0.04)}
+    signals = _signals([MANY[0], *MANY[25:]])
+    out = _many(holdings, signals, prices=_short(MANY[0], 20, 0.08))
+    assert out.weights[MANY[1]] < 0.04  # the volatility target trims the tax-held names
+    assert MANY[0] not in out.trades
+
+
+def test_a_short_history_name_is_still_sold_by_an_exit_rule() -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    prices = _short(MANY[0], 20)
+    exited = _many(holdings, _signals(MANY[:30]), prices=prices, hard_exits=frozenset([MANY[0]]))
+    dropped = _many(holdings, _signals(MANY[1:30]), prices=prices, config=FREE)
+    defensive = _many(
+        holdings, _signals([SAFE]), prices=prices, config=PortfolioConfig(max_turnover=10.0)
+    )
+    for out in (exited, dropped, defensive):
+        assert MANY[0] not in out.weights
+    capped = _many({MANY[0]: _held(0.14)}, _signals(MANY[:30]), prices=prices, config=FREE)
+    assert capped.weights[MANY[0]] <= 0.10 + EPS
+
+
+def test_a_short_history_name_not_held_is_not_bought() -> None:
+    out = _many({}, _signals(MANY[:30]), prices=_short(MANY[0], 20), config=FREE)
+    assert MANY[0] not in out.weights
 
 
 def test_one_suspended_name_does_not_stop_a_small_book() -> None:
