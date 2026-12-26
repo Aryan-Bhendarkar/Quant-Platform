@@ -62,6 +62,24 @@ def _data_dir() -> Path:
     return Path(data_dir)
 
 
+def _stop_if_nse_blocked(data_dir: Path) -> None:
+    """ADR 0017 clause 6 / ADR 0021: no NSE request while a refusal is in force."""
+    if reason := nse_web.block_reason(data_dir):
+        typer.echo(f"Blocked: {reason}", err=True)
+        typer.echo("Nothing was sent. To allow NSE requests again: qp data nse-clear", err=True)
+        raise typer.Exit(1)
+
+
+def _remember_nse_refusal(data_dir: Path, error: BaseException) -> None:
+    """A refusal (also one wrapped by the circular search) is stored for the next run."""
+    refusal = error if isinstance(error, nse_web.NseBlockedError) else error.__cause__
+    if isinstance(refusal, nse_web.NseBlockedError):
+        if warning := nse_web.remember_refusal(data_dir, refusal):
+            typer.echo(f"Blocked: {warning}", err=True)
+        else:
+            typer.echo("Blocked: recorded; clear with `qp data nse-clear`.", err=True)
+
+
 @history_app.command("download")
 def history_download() -> None:
     """Download TejHQ and NSEDATA4ME data files, pinned and hashed, into raw/third_party/.
@@ -116,6 +134,8 @@ def circulars_search(
     One request per year, paced at 4 a minute. Stops cleanly when the run's budget is spent
     (ADR 0017 allows 60): re-run with a later `--from-year` to continue.
     """
+    data_dir = _data_dir()
+    _stop_if_nse_blocked(data_dir)
     today = datetime.now(IST).date()
     last = to_year or today.year
     transport = nse_web.nse_transport()
@@ -154,6 +174,7 @@ def circulars_search(
         nse_web.NseMovedError,
         nse_web.NseBudgetError,
     ) as error:
+        _remember_nse_refusal(data_dir, error)
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     target = out or Path("docs/research") / f"p0-16-circular-candidates-{today.isoformat()}.md"
@@ -172,12 +193,14 @@ def fetch_files(
 ) -> None:
     """Fetch a short list of NSE files, one at a time (ADR 0017). Safe to run again."""
     data_dir = _data_dir()
+    _stop_if_nse_blocked(data_dir)
     entries = [
         s for line in listing.read_text(encoding="utf-8").splitlines() if (s := line.strip())
     ]
     try:
         result = nse_files.fetch_all(nse_web.nse_transport(), entries, data_dir, data_dir / into)
     except (nse_web.NseBlockedError, nse_web.NseMovedError, ValueError, OSError) as error:
+        _remember_nse_refusal(data_dir, error)
         typer.echo(f"STOPPED: {error}", err=True)
         raise typer.Exit(1) from error
     typer.echo(f"{len(result.saved)} held, {nse_web.requests_made()} requests")
@@ -656,6 +679,11 @@ def daily(
             official=official_bhavcopy.step(
                 Path(data_dir), previous_session=calendar.previous_session
             ),
+            risk_flags=nse_files.reg_ind_step(
+                Path(data_dir),
+                previous_session=calendar.previous_session,
+                next_session=calendar.next_session,
+            ),
         ),
         max_pending=max_pending_sessions(),
         notify=notify.telegram,
@@ -673,14 +701,22 @@ def daily(
 
 @data_app.command("flags")
 def flags_data(
-    asof: Annotated[str, typer.Option(help="Show the flags in force on this date.")] = "",
+    asof: Annotated[
+        str, typer.Option(help="Show the flags in force for trades on this date (YYYY-MM-DD).")
+    ] = "",
 ) -> None:
     """Build the point-in-time risk flags from the held REG_IND files (P1-11)."""
     from qp.data import risk_flags  # noqa: PLC0415
 
     data_dir = _data_dir()
-    calendar = NseCalendar.load()
     try:
+        day = date.fromisoformat(asof) if asof else None
+    except ValueError as error:
+        typer.echo(f"failed: --asof {asof!r} is not a date (YYYY-MM-DD)", err=True)
+        raise typer.Exit(1) from error
+    try:
+        calendar = NseCalendar.load()
+        nse_files.note_first_held(data_dir, datetime.now(IST).date())
         built = risk_flags.build(data_dir, next_session=calendar.next_session)
     except (risk_flags.FlagsUnavailable, risk_flags.RiskFlagError, CalendarError) as error:
         typer.echo(f"failed: {error}", err=True)
@@ -690,8 +726,7 @@ def flags_data(
     typer.echo(f"{built.snapshots.height} snapshot(s), {first!s} to {last!s}")
     for flag, count in built.rows.group_by("flag").len().sort("flag").iter_rows():
         typer.echo(f"  {flag}: {count}")
-    if asof:
-        day = date.fromisoformat(asof)
+    if day:
         try:
             in_force = risk_flags.flags_at(
                 built,
@@ -699,7 +734,7 @@ def flags_data(
                 next_session=calendar.next_session,
                 previous_session=calendar.previous_session,
             )
-        except (risk_flags.FlagsUnavailable, CalendarError) as error:
+        except risk_flags.FlagsUnavailable as error:
             typer.echo(f"unknown on {day}: {error}", err=True)
             raise typer.Exit(1) from error
         typer.echo(f"{in_force.height} flag rows in force on {day}")
@@ -748,6 +783,18 @@ def features_build() -> None:
         f"{report.rows} rows, {report.symbols} symbols, {report.first_date}..{report.last_date}, "
         f"{time.perf_counter() - started:.1f}s"
     )
+
+
+@data_app.command("nse-clear")
+def nse_clear() -> None:
+    """Owner only: allow NSE requests again after a refusal (ADR 0021). Nothing else clears it."""
+    data_dir = _data_dir()
+    if reason := nse_web.block_reason(data_dir):
+        typer.echo(f"was blocked: {reason}")
+    if nse_web.clear_block(data_dir):
+        typer.echo("cleared: NSE requests are allowed again")
+    else:
+        typer.echo("NSE was not blocked; nothing to clear")
 
 
 if __name__ == "__main__":
