@@ -127,3 +127,7 @@ Those are phase 1, and most of phase 1 is in the protected zone (needs owner mod
 - Four stale git worktree registrations (old paths) were pruned; no files were removed.
 - Tests: 860 passed, 3 skipped on main after the merges (825 + 35 new).
 - 2026-12-22 update: Aryan fixed `QP_DATA_DIR` in `.env`. The 07:30 nightly run ended `status=0` (read from the log). The stray `A:\qp-data` is gone (checked). Review of PR #29 by a fresh risk/security reviewer: safe to merge; its findings on `owner_session.ps1` (owner mode stayed on in the launching window; unvalidated parameters) are fixed in this PR.
+
+## Update 2026-12-22 (second run)
+PRs #34-#40 are open and reviewed, none merged. Main is unchanged, so the nightly run is unchanged.
+See HANDOFF "second run" for merge order, the missing 2027 holiday list and the NIFTYBEES split fault.
