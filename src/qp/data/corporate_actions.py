@@ -1,8 +1,10 @@
 """Corporate actions and point-in-time adjusted prices (P0-05, ADR 0014 section 5).
 
 The table (`reference/corporate_actions.parquet`) is built from the NSE corporate-action CSVs filed
-under `raw/corporate_actions/equity`. One CSV row can hold several actions in its free-text
-purpose ("Bonus 1:1 / Face Value Split From Rs 10/- To Re 1/- / Dividend - Rs 2"), so one row may
+under `raw/corporate_actions/equity`, plus the tracked rows of `corporate_actions_recorded.csv`
+for actions those files do not carry (ADR 0022). One CSV row can hold several actions in its
+free-text purpose ("Bonus 1:1 / Face Value Split From Rs 10/- To Re 1/- / Dividend - Rs 2"), so
+one row may
 become several table rows. Columns: see `ACTION_SCHEMA`.
 
 - `kind`: `split`, `bonus`, `dividend`, or `split_or_bonus` (inferred from a price jump).
@@ -80,6 +82,8 @@ INFERRED = "inferred"
 REJECTED = "rejected"
 FACTOR_KINDS = ("split", "bonus")
 RAW_FOLDER = ("raw", "corporate_actions", "equity")
+RECORDED_FILE = Path(__file__).with_name("corporate_actions_recorded.csv")
+RECORDED_TOLERANCE = 0.05  # how far the ex-date price move may be from a recorded factor
 NUMBER = r"(\d+(?:\.\d+)?)"
 TWO_FACE_VALUES = 2
 
@@ -367,6 +371,57 @@ def read_nse_files(data_dir: Path) -> pl.DataFrame:
     if not bad.is_empty():
         raise ActionsError(f"{bad.height} rows have an unreadable EX-DATE, first: {bad.row(0)}")
     return raw
+
+
+def read_recorded(path: Path = RECORDED_FILE) -> pl.DataFrame:
+    """The hand-recorded actions in the shape of `read_nse_files`, so one parser reads both."""
+    frame = pl.read_csv(path, infer_schema=False, comment_prefix="#")
+    return frame.select(
+        "symbol",
+        pl.lit("").alias("company"),
+        pl.lit("EQ").alias("series"),
+        "purpose",
+        pl.lit(None, pl.Float64).alias("face_value"),
+        pl.col("ex_date").str.to_date("%Y-%m-%d"),
+        pl.lit(path.name).alias("source"),
+    )
+
+
+def confirm_recorded(table: pl.DataFrame, prices: pl.DataFrame) -> pl.DataFrame:
+    """A recorded row is a hand transcription, so the stored prices must show it.
+
+    An applied row from `RECORDED_FILE` stays applied only if the close on its ex-date over the
+    close before it is within `RECORDED_TOLERANCE` of its factor; else it is rejected (a dividend
+    has no factor, so it cannot be recorded this way). Rows on a symbol `prices` does not hold are
+    left out. NSE rows pass unchanged. Uses no price after the ex-date."""
+    held = set(prices["symbol"].unique().to_list())
+    recorded = table["source"] == RECORDED_FILE.name
+    out = table.filter(~recorded | table["symbol"].is_in(held))
+    ordered = prices.sort(pl.col("series") != "EQ", maintain_order=True)
+    statuses, reasons = out["status"].to_list(), out["reason"].to_list()
+    for i, row in enumerate(out.iter_rows(named=True)):
+        if row["source"] != RECORDED_FILE.name or row["status"] != APPLIED:
+            continue
+        days = (
+            ordered.filter((pl.col("symbol") == row["symbol"]) & (pl.col("date") <= row["ex_date"]))
+            .unique(subset="date", keep="first", maintain_order=True)
+            .sort("date")
+            .tail(2)
+        )
+        shown = (
+            row["factor"] is not None
+            and row["ex_date"] in days["date"][1:].to_list()  # a close on the day, and one before
+            and math.isclose(
+                days["close"][1] / days["close"][0], row["factor"], rel_tol=RECORDED_TOLERANCE
+            )
+        )
+        if not shown:
+            statuses[i] = REJECTED
+            reasons[i] = "recorded action not shown by the stored prices on its ex-date"
+    return out.with_columns(
+        pl.Series("status", statuses, dtype=pl.String),
+        pl.Series("reason", reasons, dtype=pl.String),
+    )
 
 
 @dataclass(frozen=True)

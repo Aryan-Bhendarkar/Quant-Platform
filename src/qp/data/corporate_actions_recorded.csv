@@ -1,0 +1,6 @@
+# Corporate actions that no NSE corporate-action file we hold carries (ADR 0022). One row per
+# action: the purpose is worded as NSE words it; `evidence` says where the figures come from.
+# `qp data actions` applies a split or bonus only if the stored prices show it on that ex-date.
+# Never add a row from memory or from a price jump alone.
+symbol,ex_date,purpose,evidence
+NIFTYBEES,2019-12-19,FV SPLIT FRM RS 10 TO RS 1,"NOT an official NSE filing. Third-party record: NSEDATA4ME revision fcb37141, data/actions/actions.csv (same ex-date and wording; record date 2019-12-20; its source tag 'pr'). Agrees with stored closes 1292.54 on 2019-12-18 and 130.20 on 2019-12-19, and with official NSE bhavcopy ISIN INF732E01011 (2019-09-03) changing to INF204KB14I2 (2020-01-21)."
