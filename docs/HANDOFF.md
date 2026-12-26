@@ -272,7 +272,7 @@ it). Both reviews were run at the head named; a later commit voids them.
 | PR | Head | Base | verifier | risk-security |
 |---|---|---|---|---|
 | #35 P1-01 features | 52cae4e | main | SIGN-OFF | SAFE |
-| #36 P0-19 NSE refusal | 6ea43d1 | main (contains #35) | SIGN-OFF | gaps, none blocking |
+| #36 P0-19 NSE refusal | 6ea43d1 | main (has an earlier #35 commit) | SIGN-OFF | gaps, none blocking |
 | #37 P1-02 strategy | 66f1109 | #35 | SIGN-OFF | gaps, none blocking |
 | #38 P1-06 momentum | 592028c | #37 | SIGN-OFF | gaps, none blocking |
 | #39 REG_IND download | 91bef1d | #36 | SIGN-OFF | SAFE |
