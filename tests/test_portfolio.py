@@ -1331,6 +1331,47 @@ def test_a_short_history_name_does_not_get_a_hedge_sold() -> None:
     assert out.weights["Z"] == 0.1
 
 
+@pytest.mark.parametrize("signalled", [True, False])
+def test_a_flat_stock_counts_like_a_missing_estimate(signalled: bool) -> None:
+    full = _with_safe(_prices(MANY, 0.02))
+    six = pl.col("symbol").is_in(MANY[:6])
+    flat = full.with_columns(
+        pl.when(six).then(100.0).otherwise(pl.col("adj_close")).alias("adj_close")
+    )
+    short = full.filter(~(six & (pl.col("date") <= LAST - timedelta(days=20))))
+    holdings = {s: _held(0.02) for s in MANY[6:25]} | {s: _held(0.04, 340) for s in MANY[:6]}
+    signals = _signals(MANY[0 if signalled else 6 : 40])
+    out = _many(holdings, signals, prices=flat, config=FREE)
+    same = _many(holdings, signals, prices=short, config=FREE)
+    assert any(t > 0 for t in out.trades.values())
+    assert out.ex_ante_vol <= 0.15 + EPS
+    assert out.trades == pytest.approx(same.trades)
+    assert out.ex_ante_vol == pytest.approx(same.ex_ante_vol)
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.01, 0.08])
+def test_a_priced_delisted_name_is_not_bought_nor_sold_for_it(weight: float) -> None:
+    holdings = {s: _held(0.03) for s in MANY[1:25]}
+    if weight:
+        holdings[MANY[0]] = _held(weight)
+    out = _many(holdings, _signals(MANY[:30]), config=FREE, delisted=frozenset([MANY[0]]))
+    assert out.weights.get(MANY[0], 0.0) == weight
+    assert out.trades  # the rest still trades
+    if weight:
+        assert out.reasons[MANY[0]] == ("delisted",)
+
+
+def test_delisted_does_not_change_how_a_name_is_sold() -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    gone = frozenset([MANY[0]])
+    signals = _signals(MANY[1:30])
+    out = _many(holdings, signals, config=FREE, delisted=gone)
+    assert out == _many(holdings, signals, config=FREE)
+    assert MANY[0] not in out.weights
+    exited = _many(holdings, _signals(MANY[:30]), config=FREE, delisted=gone, hard_exits=gone)
+    assert MANY[0] not in exited.weights
+
+
 # -- limits around an unpriced name -------------------------------------------
 
 
