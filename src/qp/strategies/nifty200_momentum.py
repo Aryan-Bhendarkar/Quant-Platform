@@ -13,7 +13,8 @@ carries its own `coverage` stamp. Never pass today's constituents for a past dat
 the trend filter are never ranked; any other fund in the universe would be.
 
 Eligible: in the universe, with every feature dated the same session as the index features (so a
-halted, delisted or newly listed stock is out), and a volatility above `MIN_VOL`.
+halted, delisted or newly listed stock is out), every feature finite, and a volatility above
+`MIN_VOL`.
 
 Output of `generate` (call it at the monthly rebalance; the cadence is the caller's job):
 
@@ -94,22 +95,23 @@ class Nifty200Momentum:
 
     def _ranked(self, asof: datetime, universe: list[str], features: FeatureView) -> pl.DataFrame:
         """Every eligible name with its score, best first (ties by symbol)."""
-        latest = features.latest(asof)
-        session = latest.filter(pl.col("symbol") == self._trend.risk_on)["date"].max()
         stocks = sorted(set(universe) - set(self._trend.symbols))
         wanted = [*self._features, VOL_FEATURE]
+        # the full store does not fit in memory: ask only for these rows
+        latest = features.latest(asof, symbols=[*stocks, self._trend.risk_on], feature_names=wanted)
+        session = latest.filter(pl.col("symbol") == self._trend.risk_on)["date"].max()
         wide = (
-            latest.filter(
-                (pl.col("date") == session)
-                & pl.col("symbol").is_in(stocks)
-                & pl.col("feature_name").is_in(wanted)
-            )
+            latest.filter((pl.col("date") == session) & pl.col("symbol").is_in(stocks))
             .pivot(on="feature_name", index="symbol", values="value")
             .sort("symbol")
         )
         if not set(wanted) <= set(wide.columns):
             return pl.DataFrame(schema=SIGNAL_SCHEMA)
-        eligible = wide.drop_nulls(wanted).filter(pl.col(VOL_FEATURE) > MIN_VOL)
+        # is_finite is null for a missing feature, so the filter drops those too. NaN must go before
+        # the comparison: Polars orders NaN above every number, so it would pass `> MIN_VOL`.
+        eligible = wide.filter(
+            pl.all_horizontal(pl.col(wanted).is_finite()), pl.col(VOL_FEATURE) > MIN_VOL
+        )
         zscores = []
         for name in self._features:
             ratio = pl.col(name) / pl.col(VOL_FEATURE)

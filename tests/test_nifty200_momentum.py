@@ -6,6 +6,7 @@ known non-zero number and the ranking by drift / wiggle is known in advance.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -79,6 +80,29 @@ def _symbols(signals: pl.DataFrame) -> list[str]:
     return signals["symbol"].to_list()
 
 
+def _table(stocks: dict[str, tuple[float, float, float]]) -> pl.DataFrame:
+    """A one-session feature table with the trend on: symbol to (6m return, 12m return, vol)."""
+    index = {"ma200_dist": 0.1, "ret_12m": 0.1}
+    names = ("ret_6m_skip1", "ret_12m_skip1", "vol_60d")
+    values = {ON: {**index, **dict.fromkeys(names, 0.1)}}
+    values |= {symbol: dict(zip(names, row, strict=True)) for symbol, row in stocks.items()}
+    return pl.DataFrame(
+        [
+            {
+                "symbol": symbol,
+                "date": _day(DAYS - 1),
+                "feature_name": name,
+                "value": value,
+                "version": "v1",
+                "as_of": AT,
+            }
+            for symbol, row in values.items()
+            for name, value in row.items()
+        ],
+        schema_overrides={"as_of": pl.Datetime("us", "UTC")},
+    )
+
+
 def test_parameters_come_from_the_repo_config() -> None:
     strategy: Strategy = Nifty200Momentum()
     assert isinstance(strategy, Nifty200Momentum)
@@ -111,6 +135,92 @@ def test_the_last_month_is_skipped(tmp_path: Path) -> None:
     stocks = {"JUMP": jumped, "STEADY": _path(0.001)}
     strategy = Nifty200Momentum(_config(tmp_path, top_n=1))
     assert _symbols(strategy.generate(AT, list(stocks), _view(stocks))) == ["STEADY"]
+
+
+@pytest.mark.parametrize("decisive", ["12m", "6m"])
+def test_every_lookback_counts_in_the_score(tmp_path: Path, decisive: str) -> None:
+    """XXX leads narrowly on one lookback, YYY widely on the `decisive` one: YYY is first only if
+    the decisive lookback is in the score."""
+    narrow = np.array([0.30, 0.29, 0.10])
+    wide = np.array([0.11, 0.50, 0.10])
+    vol = 0.2
+    six, twelve = (narrow, wide) if decisive == "12m" else (wide, narrow)
+    names = ["XXX", "YYY", "ZZZ"]
+    stocks = {n: (float(a), float(b), vol) for n, a, b in zip(names, six, twelve, strict=True)}
+    strategy = Nifty200Momentum(_config(tmp_path, top_n=3))
+    signals = strategy.generate(AT, names, FeatureView(_table(stocks)))
+    assert _symbols(signals) == ["YYY", "XXX", "ZZZ"]
+    # the mean of the two z-scores, worked out here on its own
+    by_hand = sum((r - r.mean()) / r.std(ddof=1) for r in (narrow / vol, wide / vol)) / 2
+    scores = dict(zip(names, by_hand, strict=True))
+    assert signals["score"].to_list() == pytest.approx([scores[s] for s in _symbols(signals)])
+
+
+@pytest.mark.parametrize("vol", [0.0, 1e-9])
+def test_a_price_that_does_not_move_is_never_ranked(tmp_path: Path, vol: float) -> None:
+    """Dividing by its volatility would put AAA first (1e-9) or make every score NaN (0)."""
+    stocks = {"AAA": (0.2, 0.2, vol), "XXX": (0.1, 0.1, 0.2), "YYY": (0.2, 0.2, 0.2)}
+    stocks["ZZZ"] = (0.3, 0.3, 0.2)
+    strategy = Nifty200Momentum(_config(tmp_path))
+    signals = strategy.generate(AT, list(stocks), FeatureView(_table(stocks)))
+    assert _symbols(signals) == ["ZZZ", "YYY"]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("column", [0, 1, 2], ids=["ret_6m", "ret_12m", "vol"])
+def test_a_stock_with_a_non_finite_feature_is_left_out(
+    tmp_path: Path, column: int, value: float
+) -> None:
+    """One bad value must not reach the z-scores: it would turn every score into NaN and the picks
+    into alphabetical order."""
+    bad = [0.5, 0.5, 0.2]
+    bad[column] = value
+    stocks = {
+        "AAA": (bad[0], bad[1], bad[2]),
+        "XXX": (-0.3, -0.3, 0.2),
+        "YYY": (-0.2, -0.2, 0.2),
+        "ZZZ": (-0.1, -0.1, 0.2),
+    }
+    view = FeatureView(_table(stocks))
+    signals = Nifty200Momentum(_config(tmp_path)).generate(AT, list(stocks), view)
+    assert _symbols(signals) == ["ZZZ", "YYY"]
+    assert signals["score"].is_finite().all()
+    # and it does not count towards top_n
+    assert Nifty200Momentum(_config(tmp_path, top_n=4)).generate(AT, list(stocks), view).is_empty()
+
+
+def test_equal_scores_are_ordered_by_symbol(tmp_path: Path) -> None:
+    stocks = {name: (0.2, 0.2, 0.2) for name in ("CCC", "AAA", "DDD", "BBB")}
+    stocks["ZZZ"] = (0.1, 0.1, 0.2)
+    strategy = Nifty200Momentum(_config(tmp_path, top_n=3))
+    signals = strategy.generate(AT, list(stocks), FeatureView(_table(stocks)))
+    assert signals["score"].n_unique() == 1
+    assert _symbols(signals) == ["AAA", "BBB", "CCC"]
+
+
+def test_only_the_rows_it_needs_are_asked_for(tmp_path: Path) -> None:
+    """The full store does not fit in memory: every read names its symbols and features."""
+    asked: list[tuple[object, object]] = []
+
+    class Spy(FeatureView):
+        def latest(
+            self,
+            asof: date | datetime,
+            *,
+            symbols: Collection[str] | None = None,
+            feature_names: Collection[str] | None = None,
+        ) -> pl.DataFrame:
+            asked.append((symbols, feature_names))
+            return super().latest(asof, symbols=symbols, feature_names=feature_names)
+
+    stocks = {"BBB": (0.2, 0.2, 0.2), "AAA": (0.1, 0.1, 0.2), "OTHER": (0.3, 0.3, 0.2)}
+    strategy = Nifty200Momentum(_config(tmp_path))
+    signals = strategy.generate(AT, ["BBB", "AAA", OFF], Spy(_table(stocks)))
+    assert _symbols(signals) == ["BBB", "AAA"]
+    assert asked == [
+        ([ON], ["ma200_dist", "ret_12m"]),
+        (["AAA", "BBB", ON], ["ret_6m_skip1", "ret_12m_skip1", "vol_60d"]),
+    ]
 
 
 def test_only_the_given_universe_is_ranked_and_never_the_two_etfs(tmp_path: Path) -> None:
