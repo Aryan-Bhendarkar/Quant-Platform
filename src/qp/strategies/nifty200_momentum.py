@@ -23,8 +23,10 @@ Output of `generate` (call it at the monthly rebalance; the cadence is the calle
 - trend off (defensive mode): one row, the trend filter's risk-off ETF with `score` 1.0, whether
   or not it is in `universe`. It means: hold that ETF instead of the stocks.
 - no rows (no view, keep what is held, never "sell all"): the trend is unknown (warm-up, no index
-  data, stale index features), or fewer than `top_n` names are eligible. Unknown is NOT treated as
-  off: missing data must not trigger selling. Stale data is the risk engine's kill switch.
+  data, stale index features), fewer than `top_n` names are eligible, or the eligible names are
+  under `MIN_ELIGIBLE_SHARE` of the stocks in `universe` (a partial data day). Unknown is NOT
+  treated as off: missing data must not trigger selling. Stale data is the risk engine's kill
+  switch.
 
 The trend filter is read at every call, so between monthly calls nothing here goes defensive.
 """
@@ -47,6 +49,9 @@ NAME = "nifty200_momentum"
 VOL_FEATURE = "vol_60d"
 # Annualised. A guard against dividing by a numerically zero volatility (a price that never moves).
 MIN_VOL = 1e-6
+# Below this share of the stocks asked about being eligible, the data is too partial to rank: no
+# view. Measured in docs/tickets/P1-06 (normal month starts are 0.82 or more).
+MIN_ELIGIBLE_SHARE = 0.8
 # The skip-month returns the feature store holds (`qp.features.compute`).
 _RETURN_FEATURES = {3: "ret_3m_skip1", 6: "ret_6m_skip1", 12: "ret_12m_skip1"}
 _SKIP_MONTHS = 1
@@ -90,7 +95,8 @@ class Nifty200Momentum:
             row = {"symbol": held, "score": 1.0, "confidence": 1.0}
             return pl.DataFrame([row], schema=SIGNAL_SCHEMA)
         ranked = self._ranked(asof, universe, features)
-        if ranked.height < self.top_n:
+        asked = len(set(universe) - set(self._trend.symbols))
+        if ranked.height < self.top_n or ranked.height / asked < MIN_ELIGIBLE_SHARE:
             return pl.DataFrame(schema=SIGNAL_SCHEMA)
         return ranked.head(self.top_n)
 
