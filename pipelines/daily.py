@@ -147,8 +147,9 @@ def _joined(notes: Iterable[str]) -> str:
 def _run_session(
     state: State, run_id: str, session: date, steps: Sequence[Step], notes: dict[str, None]
 ) -> str:
-    """Run the steps for one session. Returns a failure description, or "" if all passed. A note
-    from a step that passed is added to `notes`."""
+    """Run the steps for one session. Returns a failure description, or "" if none failed. A note
+    a step returns is recorded and added to `notes`; if it means "degraded", the steps that need
+    that one are skipped, but the session goes on."""
     ok: set[str] = set()
     for step in steps:
         missing = [need for need in step.needs if need not in ok]
@@ -166,9 +167,15 @@ def _run_session(
             state.record_step(run_id, session, step.name, "failed", detail)
             log.exception("step %s failed for %s", step.name, session)
             return f"step {step.name} failed: {detail}"
-        state.record_step(run_id, session, step.name, "ok", note or "")
+        # one mechanism: a step may return a note, and its registry entry says what a note means
+        status = step.note_means if note else "ok"
+        state.record_step(run_id, session, step.name, status, note or "")
         if note:
-            notes[f"{step.name}: {note}"] = None
+            label = step.name if status == "ok" else f"{step.name} {status}"
+            notes[f"{label}: {note}"] = None
+        if status != "ok":
+            log.warning("%s %s %s: %s", session, step.name, status, note)
+            continue
         ok.add(step.name)
         log.info("%s %s ok", session, step.name)
     return ""

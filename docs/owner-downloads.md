@@ -21,7 +21,7 @@ Nothing is deleted. `uv run qp data todo` lists what is outstanding. A repeat do
 | 5 | ETF list, `eq_etfseclist.csv` <!-- todo: reference eq_etfseclist --> | Same page → ETFs |
 | 6 | Corporate actions, equity, one file per year 2005–current (`CF-CA-equities-…csv`; 22 files by 2026; redo the current year monthly) <!-- todo: corporate_actions --> | nseindia.com → Companies → Corporate Actions → Equity → date range = one year → Download CSV |
 | 7 | Trading holidays, current year, `NSE_trading_holidays_<year>.csv` <!-- todo: holidays --> | nseindia.com → Resources → Holidays |
-| 8 | A recent `REG_IND<ddmmyy>.csv` (surveillance flags) <!-- todo: reg_ind --> | nseindia.com → All Reports → REG_IND |
+| 8 | A recent `REG_IND<ddmmyy>.csv` (surveillance flags; the daily run now fetches new days itself, so only older days are by hand. A day from before the nightly download began keeps its own date; a later day, or a second file for a day we hold, counts only from the session after a run first sees it. Never overwrite a filed copy) <!-- todo: reg_ind --> | nseindia.com → All Reports → REG_IND |
 | 9 | Any one day's CM bhavcopy, to top up a missing session (old `cm<ddMMMyyyy>bhav.csv.zip`, or from 8 July 2024 UDiFF `BhavCopy_NSE_CM_0_0_0_<yyyymmdd>_F_0000.csv.zip`). Not tracked by `qp data todo`: the daily run reports a missing session itself | nseindia.com → All Reports → Archives → date → "CM – Bhavcopy" (from 8 July 2024: "CM-UDiFF Common Bhavcopy Final") |
 
 Bhavcopy files are not only filed: `qp data inbox` also imports them into `prices_daily` (it waits

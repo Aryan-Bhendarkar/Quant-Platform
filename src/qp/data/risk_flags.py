@@ -17,20 +17,44 @@ never "clear" (`FlagsUnavailable`).
 
 Reading fails closed. Every `REQUIRED` column must be there (a renamed one is an error), a
 duplicate header or a value in a "filler" column is an error, and a blank cell is the value
-"unknown", which counts as flagged. Each snapshot records which flag names it carried; asking for
-any other name raises `UnknownFlags`. Staleness: for a query day, the newest snapshot must have been
-published on or after the NSE session before the last session on or before that day, i.e. at most
-the one file for the previous session; a weekend or holiday gap is fine, a missed session is not.
+"unknown", which counts as flagged. A file with a header and no rows is an error. Each snapshot
+records which flag names it carried; asking for any other name raises `UnknownFlags`. A date the
+NSE calendar cannot answer for is `FlagsUnavailable`. Staleness: for a query day, the newest
+snapshot must have been published on or after the NSE session before the last session on or before
+that day, i.e. at most the one file for the previous session; a weekend or holiday gap is fine, a
+missed session is not.
+
+When we had each file (`FIRST_HELD`, kept by `qp.data.nse_files.note_first_held` and the nightly
+download). A file is usable from the session after the later of D and the day we first had it:
+
+- downloaded by this program, by any command: the day of the download;
+- saved by a person, for a day from before the nightly download began: D itself. This is history
+  the owner fills in by hand; NSE published it on D, so it keeps its own date;
+- saved by a person, for a later day, or for a day we already hold a file for (a revision): the
+  day a run or `qp data flags` first saw it, because until then we did not have it.
+
+A held file overwritten in place (its SHA-256 changed) is dated like a revision, and what the old
+content said is lost: save the new one beside it instead.
+
+Revisions. One day may have several files, with the names a browser or `qp.data.inbox` gives them
+(`NAME`): `REG_IND211226.csv`, `REG_IND211226 (1).csv`, `REG_IND211226-<sha8>.csv`. Nothing in them
+says which is right, so every version in hand by the query day counts: a symbol flagged in any of
+them is flagged, until the next day's file replaces them all. A symbol flagged in none of them is
+clear only if every one of them lists it, else it is unknown: one of them may be cut off. A flag
+name must be in every one of them. A file with fewer than `MIN_SECURITIES` symbols, or any other
+file named like REG_IND, is an error, never skipped.
 
 Not sourced here, and not held as of 2026-12-22: price bands, pledge percentages, the results
 (board meeting) calendar. See docs/tickets/P1-11.
 """
 
 import hashlib
+import json
 import os
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Final
@@ -41,8 +65,17 @@ NOT_APPLICABLE: Final = "100"
 REG_IND_DIR: Final = Path("raw") / "surveillance" / "reg_ind"
 ROWS_FILE: Final = Path("reference") / "risk_flags.parquet"
 SNAPSHOTS_FILE: Final = Path("reference") / "risk_flag_snapshots.parquet"
-NAME: Final = re.compile(r"^REG_IND(\d{6})\.csv$", re.I)
+# a browser adds " (1)" to a name already taken, `qp.data.inbox` adds "-<sha8>"
+NAME: Final = re.compile(r"^REG_IND(\d{6})(?: \(\d+\))?(?:-[0-9a-f]{8})?\.csv$", re.I)
+UNFINISHED: Final = (".part", ".tmp")  # a copy still being written, or left by a crash
 NORMAL_SERIES: Final = "EQ"
+MIN_SECURITIES: Final = 3000  # a file lists every NSE security, about 3,600: fewer is cut off
+# {file name: last date NSE had no usable file for us}, written by `qp.data.nse_files`
+MISSES: Final = "not_published.json"
+# {"nightly_since": the first session the nightly download asked for, or null,
+#  "files": {file name: {"day": the day we first had it, or null for history dated by its name,
+#                        "sha256": of the content that day is for}}}
+FIRST_HELD: Final = "first_held.json"
 
 ROW_SCHEMA: Final = {
     "symbol": pl.Utf8,
@@ -133,10 +166,115 @@ def _slug(column: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", column.lower()).strip("_")
 
 
-def _read(path: Path) -> pl.DataFrame:
+def read_misses(data_dir: Path) -> dict[str, date]:
+    """For each REG_IND file that was ever missing or damaged: the last day it was."""
+    path = data_dir / REG_IND_DIR / MISSES
+    if not path.exists():
+        return {}
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        return {name: date.fromisoformat(day) for name, day in record.items()}
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise RiskFlagError(f"{path} is unreadable: {error}") from error
+
+
+@dataclass(frozen=True)
+class Arrival:
+    day: date | None  # None: history, dated by its name
+    sha256: str
+
+
+@dataclass
+class FirstHeld:
+    nightly_since: date | None = None
+    files: dict[str, Arrival] = field(default_factory=dict)
+
+
+def read_first_held(data_dir: Path) -> FirstHeld:
+    path = data_dir / REG_IND_DIR / FIRST_HELD
+    if not path.exists():
+        return FirstHeld()
+
+    def day(text: str | None) -> date | None:
+        return None if text is None else date.fromisoformat(text)
+
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        files = {
+            name: Arrival(day(entry["day"]), str(entry["sha256"]))
+            for name, entry in record["files"].items()
+        }
+        return FirstHeld(day(record["nightly_since"]), files)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+        raise RiskFlagError(
+            f"{path} is unreadable ({error}). Restore it from a backup; do not delete it: files "
+            "that arrived late would be backdated to the day in their names"
+        ) from error
+
+
+def write_first_held(data_dir: Path, record: FirstHeld) -> None:
+    def text(day: date | None) -> str | None:
+        return day.isoformat() if day else None
+
+    body = {
+        "nightly_since": text(record.nightly_since),
+        "files": {
+            name: {"day": text(arrival.day), "sha256": arrival.sha256}
+            for name, arrival in sorted(record.files.items())
+        },
+    }
+    write_json(data_dir / REG_IND_DIR / FIRST_HELD, body)
+
+
+def write_json(target: Path, body: object) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".tmp")
+    partial.write_text(json.dumps(body, indent=1), encoding="utf-8")
+    os.replace(partial, target)
+
+
+def file_day(name: str) -> date:
+    match = NAME.match(name)
+    if match is None:
+        raise RiskFlagError(f"not a REG_IND<ddmmyy>.csv file name: {name}")
+    try:
+        return datetime.strptime(match[1], "%d%m%y").date()  # noqa: DTZ007
+    except ValueError as error:
+        raise RiskFlagError(f"{name}: the date in the name is not a date") from error
+
+
+def held_files(data_dir: Path) -> list[Path]:
+    """Every REG_IND file held, by day, the plain name first. A name that looks like REG_IND but
+    is not recognised raises: it may be a correction, and skipping it could read as clear."""
+    folder = data_dir / REG_IND_DIR
+    files = []
+    for path in folder.iterdir() if folder.is_dir() else []:
+        if "reg_ind" not in path.name.lower() or path.name.lower().endswith(UNFINISHED):
+            continue
+        if not NAME.match(path.name):
+            raise RiskFlagError(
+                f"{path}: file name not recognised. Rename it to REG_IND<ddmmyy>.csv (add ' (1)' "
+                "if that name is taken) or move it out of the folder"
+            )
+        files.append(path)
+    return sorted(files, key=lambda path: (file_day(path.name), len(path.name), path.name))
+
+
+def _session(find: Callable[[date], date], day: date) -> date:
+    """A session from the caller's calendar. Whatever stops it answering (`CalendarError` for a
+    year with no holiday list) leaves the flags unknown, so callers have one error to handle."""
+    try:
+        return find(day)
+    except Exception as error:
+        raise FlagsUnavailable(f"the NSE calendar cannot answer for {day}: {error}") from error
+
+
+def read_cells(path: Path) -> pl.DataFrame:
     """The cells of one file, stripped, blank as null, columns named by flag (or identity) name.
 
-    "filler" columns are dropped once shown to be empty.
+    "filler" columns are dropped once shown to be empty. Raises `RiskFlagError` for any content
+    that cannot be read as REG_IND; the file's name is not looked at (a download in progress is
+    checked with this before it is stored).
     """
     try:
         raw = pl.read_csv(path, has_header=False, infer_schema_length=0, encoding="utf8-lossy")
@@ -164,22 +302,33 @@ def _read(path: Path) -> pl.DataFrame:
         if name in keep:
             raise RiskFlagError(f"{path.name}: duplicate column {header!r} ({name})")
         keep[name] = column
-    return cells.select(pl.col(column).alias(name) for name, column in keep.items())
-
-
-def parse_reg_ind(path: Path, *, next_session: Callable[[date], date]) -> Snapshot:
-    """The flagged rows of one REG_IND file. `next_session(D)` is the first session after D."""
-    match = NAME.match(path.name)
-    if match is None:
-        raise RiskFlagError(f"not a REG_IND<ddmmyy>.csv file name: {path.name}")
-    try:
-        day = datetime.strptime(match[1], "%d%m%y").date()  # noqa: DTZ007
-    except ValueError as error:
-        raise RiskFlagError(f"{path.name}: the date in the name is not a date") from error
-    frame = _read(path)
+    frame = cells.select(pl.col(column).alias(name) for name, column in keep.items())
+    if frame.is_empty():
+        raise RiskFlagError(f"{path.name}: no securities below the header")
     if frame["symbol"].null_count():
         raise RiskFlagError(f"{path.name}: a row has no Symbol")
-    valid_from = next_session(day)
+    return frame
+
+
+def check_count(name: str, symbols: Iterable[str]) -> None:
+    """Raise if there are too few symbols for a whole file, downloaded or saved by hand."""
+    if (count := len(set(symbols))) < MIN_SECURITIES:
+        raise RiskFlagError(f"{name}: only {count} securities (cut off?)")
+
+
+def parse_reg_ind(
+    path: Path,
+    *,
+    next_session: Callable[[date], date],
+    had_on: date | None = None,
+) -> Snapshot:
+    """The flagged rows of one REG_IND file. `next_session(D)` is the first session after D.
+
+    `had_on` is the day we first had the file: if that is after D, the flags are usable only from
+    the session after it."""
+    day = file_day(path.name)
+    frame = read_cells(path)
+    valid_from = _session(next_session, max(day, had_on or day))
     # column -> the value that means "nothing to flag"
     normal = {"status": ACTIVE_STATUS, "series": NORMAL_SERIES}
     names = [name for name in frame.columns if name != "symbol" and name not in IGNORED]
@@ -219,16 +368,25 @@ def _digest(rows: pl.DataFrame) -> str:
 
 
 def build(data_dir: Path, *, next_session: Callable[[date], date]) -> RiskFlags:
-    """Every REG_IND file held under `raw/surveillance/reg_ind`."""
-    folder = data_dir / REG_IND_DIR
-    files = sorted(p for p in folder.glob("*.csv") if NAME.match(p.name)) if folder.is_dir() else []
+    """Every REG_IND file held under `raw/surveillance/reg_ind`: one snapshot per file, so a day
+    with a revision has two. Call `nse_files.note_first_held` first."""
+    files = held_files(data_dir)
     if not files:
-        raise FlagsUnavailable(f"no REG_IND files under {folder}")
-    snaps = sorted(
-        (parse_reg_ind(p, next_session=next_session) for p in files), key=lambda s: s.as_of
-    )
-    if len({s.as_of for s in snaps}) != len(snaps):
-        raise RiskFlagError("two REG_IND files for the same day")
+        raise FlagsUnavailable(f"no REG_IND files under {data_dir / REG_IND_DIR}")
+    misses, first_held = read_misses(data_dir), read_first_held(data_dir).files
+    versions = Counter(file_day(path.name) for path in files)
+    snaps = []
+    for path in files:
+        if versions[file_day(path.name)] > 1 and path.name not in first_held:
+            raise RiskFlagError(
+                f"two REG_IND files for the same day, and no record of when {path.name} arrived: "
+                "run `qp data flags`"
+            )
+        arrival = first_held.get(path.name)
+        known = [day for day in (misses.get(path.name), arrival and arrival.day) if day]
+        snap = parse_reg_ind(path, next_session=next_session, had_on=max(known, default=None))
+        check_count(path.name, snap.symbols)
+        snaps.append(snap)
     return RiskFlags(
         rows=pl.concat([s.rows for s in snaps]),
         snapshots=pl.DataFrame(
@@ -270,10 +428,10 @@ def load(data_dir: Path) -> RiskFlags:
         raise FlagsUnavailable(f"risk flags unreadable ({error}): {rebuild}") from error
     if dict(rows.schema) != ROW_SCHEMA or dict(snapshots.schema) != SNAPSHOT_SCHEMA:
         raise FlagsUnavailable(f"risk flags are in an old or wrong format: {rebuild}")
-    dates = snapshots["as_of"].to_list()
-    matches = set(rows["as_of"].to_list()) <= set(dates) and all(
-        _digest(rows.filter(pl.col("as_of") == as_of)) == digest
-        for as_of, digest in zip(dates, snapshots["digest"].to_list(), strict=True)
+    sources = snapshots["source"].to_list()  # one file, one snapshot
+    matches = set(rows["source"].to_list()) <= set(sources) and all(
+        _digest(rows.filter(pl.col("source") == source)) == digest
+        for source, digest in zip(sources, snapshots["digest"].to_list(), strict=True)
     )
     if not matches:
         raise FlagsUnavailable(f"risk flag rows and snapshots are from different builds: {rebuild}")
@@ -287,14 +445,16 @@ def _newest(
     next_session: Callable[[date], date],
     previous_session: Callable[[date], date],
 ) -> pl.DataFrame:
-    """The newest snapshot row usable on `asof`, if it is fresh enough; else `FlagsUnavailable`."""
+    """The snapshots in force on `asof`: of those usable by then, every version of the newest day.
+    `FlagsUnavailable` if there is none or it is not fresh enough."""
     usable = flags.snapshots.filter(pl.col("valid_from") <= asof)
     if usable.is_empty():
         raise FlagsUnavailable(f"no REG_IND snapshot usable on {asof}")
-    newest = usable.sort("as_of").tail(1)
+    newest = usable.filter(pl.col("as_of") == pl.col("as_of").max())
     published = newest["as_of"][0]
-    last_session = previous_session(next_session(asof))  # last session on or before asof
-    needed = previous_session(last_session)  # the file published on the session before it
+    # the last session on or before asof, then the session before it, whose file is needed
+    last_session = _session(previous_session, _session(next_session, asof))
+    needed = _session(previous_session, last_session)
     if published < needed:
         raise FlagsUnavailable(
             f"newest REG_IND snapshot ({published}) is older than the previous session "
@@ -310,7 +470,8 @@ def flags_at(
     next_session: Callable[[date], date],
     previous_session: Callable[[date], date],
 ) -> pl.DataFrame:
-    """Flagged rows in force on `asof`: the latest snapshot usable by then (valid_from <= asof).
+    """Flagged rows in force on `asof`, the trade date (see `flagged_symbols`): the latest snapshot
+    usable by then (valid_from <= asof), with every version of it in hand by then.
 
     A snapshot published on D is invisible on D and earlier. Raises `FlagsUnavailable` if there is
     none, or if it was published before the session preceding the last session on or before
@@ -320,7 +481,11 @@ def flags_at(
     `flagged_symbols`, which checks that.
     """
     newest = _newest(flags, asof, next_session=next_session, previous_session=previous_session)
-    return flags.rows.filter(pl.col("as_of") == newest["as_of"][0])
+    return _in_force(flags, newest).unique(["symbol", "flag", "value"], maintain_order=True)
+
+
+def _in_force(flags: RiskFlags, newest: pl.DataFrame) -> pl.DataFrame:
+    return flags.rows.filter(pl.col("source").is_in(newest["source"].to_list()))
 
 
 def flagged_symbols(
@@ -334,21 +499,24 @@ def flagged_symbols(
 ) -> set[str]:
     """Those of `universe` carrying any of the named flags on `asof`: the risk engine's entry point.
 
+    `asof` is the trade date: the session at whose open the orders would fill. It is not the day
+    the decision is made (the session before). Only files usable by then are read, that is
+    published, and for a late file fetched, on a session before `asof`.
     `names` are flag names (`FLAG_NAMES` values, "status", "series", or the slug of a newer
     column), not REG_IND headers. A blank cell counts as flagged. Raises `FlagsUnavailable` when
     the answer is unknown, never treating it as clear: no fresh snapshot; `UnknownFlags` for no
     names or a name the snapshot in force did not carry; `UnknownSymbols` for a symbol of
-    `universe` that is not in it.
+    `universe` that is not in it. With a revised file for the day, flagged in any version in hand
+    by `asof` is flagged; a name, and a symbol that is not flagged, must be in every version.
     """
     newest = _newest(flags, asof, next_session=next_session, previous_session=previous_session)
-    unknown_names = names - set(newest["flags"][0].to_list())
+    unknown_names = names - set.intersection(*map(set, newest["flags"].to_list()))
     if unknown_names or not names:
         raise UnknownFlags(unknown_names, asof)
-    known = set(newest["symbols"][0].to_list())
     wanted = set(universe)
-    if wanted - known:
-        raise UnknownSymbols(wanted - known, asof)
-    frame = flags.rows.filter(
-        (pl.col("as_of") == newest["as_of"][0]) & pl.col("flag").is_in(sorted(names))
-    )
-    return set(frame["symbol"].to_list()) & wanted
+    frame = _in_force(flags, newest).filter(pl.col("flag").is_in(sorted(names)))
+    flagged = set(frame["symbol"].to_list()) & wanted
+    in_every_version = set.intersection(*map(set, newest["symbols"].to_list()))
+    if unknown := wanted - flagged - in_every_version:
+        raise UnknownSymbols(unknown, asof)
+    return flagged

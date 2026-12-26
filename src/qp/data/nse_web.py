@@ -91,6 +91,9 @@ TEXT_SUFFIXES: Final = frozenset({".csv", ".txt", ".dat", ".json"})
 HTML_START: Final = re.compile(
     rb"(?:\xef\xbb\xbf)?\s*<(?:!--|(?:!doctype\s+html|html|head|body|script)\b)", re.IGNORECASE
 )
+# The one way a real CSV opens with "<": a header such as "<TICKER>,<DATE>". Any other "<", or a
+# "{", at the start of a .csv is some page or error message, HTML or not.
+ANGLE_HEADER: Final = re.compile(rb"<\w+>\s*,")
 # A denial served as JSON with status 200: an error field that says so, in an object with no rows.
 DENIAL_KEYS: Final = frozenset({"message", "msg", "error", "detail", "reason", "title"})
 DENIAL_TEXT: Final = re.compile(
@@ -528,10 +531,12 @@ def _check_body(url: str, destination: Path, size: int) -> None:
     suffix = Path(urlsplit(url).path).suffix.lower()
     if suffix in TEXT_SUFFIXES:
         with destination.open("rb") as handle:
-            if HTML_START.match(handle.read(MIN_BODY_BYTES)):
-                raise _blocked(
-                    url, f"the body is an HTML page, not a {suffix} file (a block page?)"
-                )
+            head = handle.read(MIN_BODY_BYTES)
+        if HTML_START.match(head):
+            raise _blocked(url, f"the body is an HTML page, not a {suffix} file (a block page?)")
+        text = head.removeprefix(b"\xef\xbb\xbf").lstrip()
+        if suffix == ".csv" and text.startswith((b"<", b"{")) and not ANGLE_HEADER.match(text):
+            raise _blocked(url, "the body is a page or an error message, not a CSV file")
     expected = MAGIC_BYTES.get(suffix)
     if expected is None:
         return
@@ -728,10 +733,12 @@ def fetch(
     *,
     name: str | None = None,
     now: datetime | None = None,
+    check: Callable[[Path], None] | None = None,
 ) -> Path:
     """Download `url` into the NSE cache and return the file, or return it without a request if
     we already hold it (ADR 0017 clause 4). Every download appends a manifest row, so a run is
-    auditable afterwards: which file, from which URL, which hash, when."""
+    auditable afterwards: which file, from which URL, which hash, when. `check` sees a new
+    download before it is kept; if it raises, nothing is stored."""
     name = name or Path(urlsplit(url).path).name
     folder = raw_dir(data_dir)
     target = _cache_target(folder, name, url)
@@ -741,6 +748,8 @@ def fetch(
     partial = target.with_name(target.name + ".part")
     try:
         digest, size = transport.download(url, partial)
+        if check is not None:
+            check(partial)
     except BaseException:
         with contextlib.suppress(OSError):  # a locked .part must not replace a refusal
             partial.unlink(missing_ok=True)

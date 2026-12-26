@@ -679,6 +679,11 @@ def daily(
             official=official_bhavcopy.step(
                 Path(data_dir), previous_session=calendar.previous_session
             ),
+            risk_flags=nse_files.reg_ind_step(
+                Path(data_dir),
+                previous_session=calendar.previous_session,
+                next_session=calendar.next_session,
+            ),
         ),
         max_pending=max_pending_sessions(),
         notify=notify.telegram,
@@ -696,14 +701,22 @@ def daily(
 
 @data_app.command("flags")
 def flags_data(
-    asof: Annotated[str, typer.Option(help="Show the flags in force on this date.")] = "",
+    asof: Annotated[
+        str, typer.Option(help="Show the flags in force for trades on this date (YYYY-MM-DD).")
+    ] = "",
 ) -> None:
     """Build the point-in-time risk flags from the held REG_IND files (P1-11)."""
     from qp.data import risk_flags  # noqa: PLC0415
 
     data_dir = _data_dir()
-    calendar = NseCalendar.load()
     try:
+        day = date.fromisoformat(asof) if asof else None
+    except ValueError as error:
+        typer.echo(f"failed: --asof {asof!r} is not a date (YYYY-MM-DD)", err=True)
+        raise typer.Exit(1) from error
+    try:
+        calendar = NseCalendar.load()
+        nse_files.note_first_held(data_dir, datetime.now(IST).date())
         built = risk_flags.build(data_dir, next_session=calendar.next_session)
     except (risk_flags.FlagsUnavailable, risk_flags.RiskFlagError, CalendarError) as error:
         typer.echo(f"failed: {error}", err=True)
@@ -713,8 +726,7 @@ def flags_data(
     typer.echo(f"{built.snapshots.height} snapshot(s), {first!s} to {last!s}")
     for flag, count in built.rows.group_by("flag").len().sort("flag").iter_rows():
         typer.echo(f"  {flag}: {count}")
-    if asof:
-        day = date.fromisoformat(asof)
+    if day:
         try:
             in_force = risk_flags.flags_at(
                 built,
@@ -722,7 +734,7 @@ def flags_data(
                 next_session=calendar.next_session,
                 previous_session=calendar.previous_session,
             )
-        except (risk_flags.FlagsUnavailable, CalendarError) as error:
+        except risk_flags.FlagsUnavailable as error:
             typer.echo(f"unknown on {day}: {error}", err=True)
             raise typer.Exit(1) from error
         typer.echo(f"{in_force.height} flag rows in force on {day}")

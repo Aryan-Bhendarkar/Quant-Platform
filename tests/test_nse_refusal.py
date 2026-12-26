@@ -687,6 +687,20 @@ def test_a_big_html_page_served_for_a_csv_is_a_recorded_refusal(
 
 
 @pytest.mark.parametrize(
+    "start",
+    [b"<?xml version='1.0'?><Error>", b"<table><tr>", b"\xef\xbb\xbf\r\n <div>", b'{"error": "x"}'],
+)
+def test_any_other_page_or_message_served_for_a_csv_is_a_recorded_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float], start: bytes
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    with pytest.raises(NseBlockedError, match="not a CSV file"):
+        web.fetch(_Answer(start + b" " * 4000).transport(), CSV_URL, tmp_path)
+    assert (tmp_path / STATE).exists()
+    assert web.cached(tmp_path, "x.csv") is None
+
+
+@pytest.mark.parametrize(
     ("url", "body"),
     [
         (CSV_URL, CSV),

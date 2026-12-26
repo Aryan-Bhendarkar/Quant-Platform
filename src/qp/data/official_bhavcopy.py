@@ -33,7 +33,7 @@ import polars as pl
 from qp.data import nse_web
 from qp.data.bhavcopy import BhavcopyError
 from qp.data.calendar import IST
-from qp.data.nse_files import fetch_all
+from qp.data.nse_files import NOTE_LENGTH, fetch_all
 from qp.data.smartapi import FINAL_AFTER
 from qp.data.store import has_day
 from qp.data.update import INBOX, find_in_inbox, update_day
@@ -41,7 +41,6 @@ from qp.data.update import INBOX, find_in_inbox, update_day
 log = logging.getLogger("qp.daily")
 
 Outcome = str  # "held", "imported", "not_published", "blocked" or "unavailable"
-NOTE_LENGTH: Final = 300  # as the news step cuts its own
 NAME: Final = "BhavCopy_NSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"
 
 
