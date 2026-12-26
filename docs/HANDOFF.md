@@ -293,3 +293,25 @@ averaging-down choices, and its 20% unpriced-book threshold; a sector data sourc
 
 **Other follow-ups:** P0-25 (NSE MCP retries a 403/429); demergers milder than x0.22 are not caught;
 a full feature build peaks near 3.8 GB.
+
+## Update 2026-12-26 (lead, gaps run)
+
+**Merged by the owner:** #32 to #42, so all of them are on `main` (#38, #39 and #40 by way of their
+base branches). Full check on that `main`: 1737 passed, 3 skipped. This replaces the merge order above.
+
+**Gap fixes, each reviewed by a fresh opus agent, waiting for a PR and the owner's merge:**
+- `fix/review-gaps` (this branch): volatility floor `VOL_FLOOR = 0.10` for sizing; a `safe_etf`
+  passed in `delisted` is not bought; momentum gives no view when under 80% of the universe is
+  eligible; a mistyped REG_IND file name now raises. Full check: 1748 passed, 3 skipped.
+- `fix/niftybees-split` (5fcc202): applies the 2019-12-19 10:1 split from a third-party record
+  (`corporate_actions_recorded.csv`, ADR 0022). Merging it is the owner's confirmation of that
+  record. Afterwards run `uv run qp data actions`, then `uv run qp features build`.
+
+The late-fetched flags file was already dated correctly; no change.
+
+**Still open:**
+- Nothing passes `delisted` to `construct()`: no unprotected code calls it. P1-03 (owner mode) must;
+  `security_master.securities_as_of()` can supply the list.
+- After any flag-file error the previous tables stay in force until stale, so a misnamed correction
+  can read a corrected stock as clear for one session. Names without "reg...ind" are ignored.
+- Momentum and the trend filter give no reason with "no view", so repeated partial data is silent.
