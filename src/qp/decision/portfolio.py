@@ -32,11 +32,12 @@ at all, hard exits included: its weight stays as it is and `reasons` says why. I
 limit, so it can block buys, but a missing volatility estimate for it never forces a sale of the
 others; `ex_ante_vol` can then be over the target.
 
-A held, priced name that is still signalled but has no volatility estimate (under
-`min_observations` returns, or a flat price) cannot be sized: it is kept, neither bought nor sold
-by the signals. Hard exits, defensive mode and the stock, sector and budget caps still apply; its
-missing estimate forces no sale to meet the volatility target. `prices` should be keyed by
-company, like the features: per-symbol history restarts at a rename.
+A held, priced name with no volatility estimate (under `min_observations` returns, or a flat
+price) cannot be sized. If it is still signalled, or there is no view (no signals, too few
+candidates, or a day of bad prices), it is kept, neither bought nor sold by the signals. Hard
+exits, defensive mode and the stock, sector and budget caps still apply; its missing estimate
+forces no sale to meet the volatility target. `prices` should be keyed by company, like the
+features: per-symbol history restarts at a rename.
 
 If more than `MAX_UNPRICED_SHARE` of the held book (two names or more) is unpriced, the book is
 halted: only priced hard exits and, in defensive mode, stock sells go through. No buys and no
@@ -397,8 +398,8 @@ def _to_target_vol(
     unsized: frozenset[str],
 ) -> dict[str, float]:
     """Scale down to the volatility target. `safe_etf` is never scaled (selling it cuts no risk),
-    nor are `unpriced` names; one of those, or an `unsized` one, without an estimate is left out of
-    the measure, so that a gap in the data never sells the book."""
+    nor are `unpriced` or `unsized` names; one of those without an estimate is left out of the
+    measure, so that a gap in the data never sells the book."""
     names, cov = risk
     safe, target = config.safe_etf, config.target_vol
     unmeasured = (unpriced | unsized) - set(names)
@@ -410,9 +411,10 @@ def _to_target_vol(
         return weights
     if current and vol(current) > target + _DUST:  # drifted
         target -= VOL_TOLERANCE
-    keep = protected | unpriced | unmeasured | {safe}
+    never = unpriced | unsized | {safe}
+    keep = protected | never
     if vol({s: w for s, w in weights.items() if s in keep}) > target:
-        keep = unpriced | unmeasured | {safe}  # protected names alone are too risky
+        keep = never  # protected names alone are too risky
 
     def scaled(factor: float) -> dict[str, float]:
         return {s: w if s in keep else w * factor for s, w in weights.items()}
@@ -676,6 +678,31 @@ def _halted(
     return _result(final, current, _volatility(final, *risk, config.safe_etf), reasons, warnings)
 
 
+def _unsized(
+    current: Mapping[str, float],
+    vols: Mapping[str, float],
+    wanted: Mapping[str, float],
+    unpriced: frozenset[str],
+    safe: str,
+    *,
+    no_view: bool,
+    note: Callable[[str, str], None],
+    warnings: list[str],
+) -> frozenset[str]:
+    """Held, priced names that cannot be sized and are kept. With a view, only those still
+    signalled: the others are exits."""
+    unsized = frozenset(
+        s
+        for s in current
+        if s != safe and s not in unpriced and not vols.get(s, 0.0) > 0 and (no_view or s in wanted)
+    )
+    for symbol in sorted(unsized):
+        note(symbol, "no_volatility_estimate")
+    if unsized:
+        warnings.append("no_volatility_estimate")
+    return unsized
+
+
 def _no_trades(
     current: Mapping[str, float],
     vol: float,
@@ -816,16 +843,10 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
     def note(symbol: str, reason: str) -> None:
         reasons.setdefault(symbol, []).append(reason)
 
-    # Held and still signalled, but it cannot be sized: kept, not sold as if unsignalled.
-    unsized = frozenset(
-        s
-        for s in set(current) & set(wanted)
-        if s != safe and s not in unpriced and not vols.get(s, 0.0) > 0
+    no_view = not defensive and len(candidates) < config.min_holdings
+    unsized = _unsized(
+        current, vols, wanted, unpriced, safe, no_view=no_view, note=note, warnings=warnings
     )
-    for symbol in sorted(unsized):
-        note(symbol, "no_volatility_estimate")
-    if unsized:
-        warnings.append("no_volatility_estimate")
 
     tax_held: frozenset[str] = frozenset()
     if defensive:

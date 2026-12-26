@@ -53,8 +53,9 @@ Second review round (2026-12-26), missing and bad prices:
 - `construct` now requires `last_session`; only prices of that session are traded on. The caller
   gets it from `NseCalendar` (daily run) or the market's own dates (backtest: P1-03 must pass it).
 - A held name without a price on `last_session` is not traded, hard exits included, and
-  `reasons` says so. Over 20% of the held value like that (two names or more): no trades at all,
-  warning `unpriced_book`.
+  `reasons` says so. Over 20% of the held value like that (two names or more): only priced hard
+  exits and defensive stock sells, no buys or trims, warning `unpriced_book`. Names with no price
+  for over 10 days are left out of that share (warning `long_unpriced:<symbol>`).
 - A bad price still raises, unless a held hard exit or defensive mode must sell: then only those
   sales (and the limits) act, with the warning `bad_prices`.
 - `trade_date` must open after `asof`, within 10 calendar days. Negative costs raise.

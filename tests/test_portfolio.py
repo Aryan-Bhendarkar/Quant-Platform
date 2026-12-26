@@ -861,6 +861,57 @@ def test_a_short_history_name_is_kept_when_tax_held_names_are_too_risky() -> Non
     assert MANY[0] not in out.trades
 
 
+def _short_many(count: int) -> pl.DataFrame:
+    """MANY and the safe ETF, with only 20 sessions of the first `count` names."""
+    prices = _with_safe(_prices(MANY))
+    early = pl.col("date") <= LAST - timedelta(days=20)
+    return prices.filter(~(pl.col("symbol").is_in(MANY[:count]) & early))
+
+
+@pytest.mark.parametrize("short", [12, 25])
+@pytest.mark.parametrize("signalled", [0, 10])
+def test_no_view_sells_nothing_for_want_of_an_estimate(short: int, signalled: int) -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    signals = _signals(MANY[30 : 30 + signalled])
+    out = _many(holdings, signals, prices=_short_many(short))
+    assert out.trades == {}
+    assert "too_few_candidates" in out.warnings
+    assert out.ex_ante_vol > 0.15
+    assert all("no_volatility_estimate" in out.reasons[s] for s in MANY[:short])
+
+
+def test_a_bad_price_day_sells_only_the_hard_exit_among_short_history_names() -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    prices = _short_many(12).with_columns(
+        pl.when((pl.col("symbol") == MANY[24]) & (pl.col("date") == LAST - timedelta(days=40)))
+        .then(0.0)
+        .otherwise(pl.col("adj_close"))
+        .alias("adj_close")
+    )
+    exits = frozenset([MANY[0]])  # a short-history name: the exit still applies
+    out = _many(holdings, _signals(MANY[:30]), prices=prices, hard_exits=exits)
+    assert "bad_prices" in out.warnings
+    assert out.trades == pytest.approx({MANY[0]: -0.04})
+
+
+def test_no_view_still_caps_a_short_history_name() -> None:
+    out = _many({MANY[0]: _held(0.14)}, _signals([]), prices=_short_many(1))
+    assert out.weights[MANY[0]] <= 0.10 + EPS
+
+
+def test_a_flat_name_is_kept_when_tax_held_names_are_too_risky() -> None:
+    holdings = {s: _held(0.04, 340) for s in MANY[:25]} | {MANY[0]: _held(0.04)}
+    prices = _with_safe(_prices(MANY, 0.08)).with_columns(
+        pl.when(pl.col("symbol") == MANY[0])
+        .then(100.0)
+        .otherwise(pl.col("adj_close"))
+        .alias("adj_close")
+    )
+    out = _many(holdings, _signals([MANY[0], *MANY[25:]]), prices=prices)
+    assert out.weights[MANY[1]] < 0.04
+    assert MANY[0] not in out.trades
+
+
 def test_a_short_history_name_is_still_sold_by_an_exit_rule() -> None:
     holdings = {s: _held(0.04) for s in MANY[:25]}
     prices = _short(MANY[0], 20)

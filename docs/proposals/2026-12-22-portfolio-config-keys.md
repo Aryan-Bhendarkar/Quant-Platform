@@ -14,7 +14,7 @@ portfolio:
   trim_tolerance: 0.001    # weight: smaller partial sells skipped; drifted caps trimmed this far under
   vol_tolerance: 0.0025    # a held book over the vol target is trimmed this far under it
   max_price_stale_days: 10 # calendar days from the last session to the decision, and to the trade
-  max_unpriced_share: 0.20 # of the held value without a last-session price; more: no trades
+  max_unpriced_share: 0.20 # of the held value unpriced; more: priced exits only, no buys
 ```
 
 Also for the owner to decide:
