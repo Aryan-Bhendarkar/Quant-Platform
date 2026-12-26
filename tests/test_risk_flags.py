@@ -1,5 +1,6 @@
 """Point-in-time risk flags from REG_IND files (P1-11)."""
 
+import json
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -8,7 +9,9 @@ import pytest
 from typer.testing import CliRunner
 
 from qp.cli import app
+from qp.data import nse_files
 from qp.data import risk_flags as rf
+from qp.data.calendar import CalendarError
 
 HEADER = (
     "ScripCode,Symbol,Nse Exclusive,Status,Series,GSM,"
@@ -354,3 +357,129 @@ def test_interrupted_save_keeps_the_old_build(
     assert replaced == [rf.ROWS_FILE.name]  # rows first, snapshots last
     monkeypatch.undo()
     assert rf.load(tmp_path).snapshots.equals(flags.snapshots)
+
+
+# ---- more than one file for a day -----------------------------------------------------------
+
+D8, D9, D10 = date(2026, 12, 8), date(2026, 12, 9), date(2026, 12, 10)
+CLEAR_A, FLAGGED_A = ROWS[0], ROWS[0].replace(",EQ,100,", ",EQ,3,")
+REVISED = ["081226 (1)", "081226-0a1b2c3d", "081226 (2)-0a1b2c3d"]
+
+
+def _held(tmp_path: Path, files: dict[str, date | None]) -> None:
+    record = {f"REG_IND{k}.csv": v.isoformat() if v else None for k, v in files.items()}
+    (tmp_path / rf.REG_IND_DIR / rf.FIRST_HELD).write_text(
+        json.dumps({"nightly_since": None, "files": record}), encoding="utf-8"
+    )
+
+
+@pytest.mark.leakage
+@pytest.mark.parametrize("name", REVISED)
+def test_a_revised_file_counts_from_the_session_after_it_arrived(tmp_path: Path, name: str) -> None:
+    folder = tmp_path / rf.REG_IND_DIR
+    _file(folder, "081226", [CLEAR_A])
+    _file(folder, name, [FLAGGED_A])
+    ask = {"names": {"gsm_stage"}, "universe": {"AAA"}, **CAL}
+    _held(tmp_path, {"081226": None, name: D8})  # the revision came the same evening
+    rf.save(rf.build(tmp_path, next_session=_next), tmp_path)
+    assert rf.flagged_symbols(rf.load(tmp_path), D9, **ask) == {"AAA"}
+    _held(tmp_path, {"081226": None, name: D9})  # a day later: the 9th could not know
+    rf.save(rf.build(tmp_path, next_session=_next), tmp_path)
+    assert rf.flagged_symbols(rf.load(tmp_path), D9, **ask) == set()
+
+
+def test_a_flag_in_any_version_of_the_day_counts_until_the_next_day(tmp_path: Path) -> None:
+    """The original flags it and the revision does not: still flagged, not cleared early."""
+    folder = tmp_path / rf.REG_IND_DIR
+    _file(folder, "081226", [FLAGGED_A, ROWS[1]])
+    _file(folder, "081226 (1)", [CLEAR_A, ROWS[1], ROWS[2]])
+    _file(folder, "091226", [CLEAR_A])
+    _held(tmp_path, {"081226": D8, "081226 (1)": D8, "091226": D9})
+    flags = rf.build(tmp_path, next_session=_next)
+    ask = {"names": {"gsm_stage"}, **CAL}
+    assert rf.flagged_symbols(flags, D9, universe={"AAA", "BBB", "CCC"}, **ask) == {"AAA", "BBB"}
+    assert rf.flagged_symbols(flags, D10, universe={"AAA"}, **ask) == set()
+    listed = rf.flags_at(flags, D9, **CAL)
+    assert listed.select("symbol", "flag", "value").is_duplicated().sum() == 0
+    assert set(listed["symbol"]) == {"AAA", "BBB", "CCC"}
+
+
+def test_a_flag_name_must_be_in_every_version_of_the_day(tmp_path: Path) -> None:
+    folder = tmp_path / rf.REG_IND_DIR
+    _file(folder, "081226 (1)", [ROWS[0]])
+    columns = [*COLUMNS, "New Measure"]
+    _raw(folder, columns, [[*_row(COLUMNS), "100"]])
+    _held(tmp_path, {"081226": D8, "081226 (1)": D8})
+    flags = rf.build(tmp_path, next_session=_next)
+    with pytest.raises(rf.UnknownFlags):
+        rf.flagged_symbols(flags, D9, {"new_measure"}, universe={"AAA"}, **CAL)
+
+
+def test_two_files_for_a_day_without_a_record_of_arrival_raise(tmp_path: Path) -> None:
+    folder = tmp_path / rf.REG_IND_DIR
+    _file(folder, "081226", [CLEAR_A])
+    _file(folder, "081226 (1)", [FLAGGED_A])
+    with pytest.raises(rf.RiskFlagError, match="two REG_IND files for the same day"):
+        rf.build(tmp_path, next_session=_next)
+    nse_files.note_first_held(tmp_path, D10)  # what `qp data flags` and the daily run do first
+    snaps = rf.build(tmp_path, next_session=_next).snapshots
+    assert dict(zip(snaps["source"], snaps["valid_from"], strict=True)) == {
+        "REG_IND081226.csv": D9,
+        "REG_IND081226 (1).csv": date(2026, 12, 11),
+    }
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "REG_IND081226_revised.csv",
+        "REG_IND081226 - Copy.csv",
+        "Copy of REG_IND081226.csv",
+        "reg_ind_081226.csv",
+        "REG_IND081226.csv.zip",
+        "REG_IND08122026.csv",
+    ],
+)
+def test_an_unrecognised_reg_ind_file_raises(tmp_path: Path, name: str) -> None:
+    _flags(tmp_path)
+    (tmp_path / rf.REG_IND_DIR / name).write_text("x", encoding="utf-8")
+    with pytest.raises(rf.RiskFlagError, match="not recognised"):
+        rf.build(tmp_path, next_session=_next)
+
+
+def test_an_unfinished_copy_is_not_a_file_yet(tmp_path: Path) -> None:
+    _flags(tmp_path)
+    (tmp_path / rf.REG_IND_DIR / "REG_IND101226.csv.part").write_text("x", encoding="utf-8")
+    assert rf.build(tmp_path, next_session=_next).snapshots.height == 2
+
+
+def test_a_header_only_file_is_not_a_snapshot(tmp_path: Path) -> None:
+    path = _file(tmp_path, "081226", [])
+    with pytest.raises(rf.RiskFlagError, match="no securities"):
+        rf.parse_reg_ind(path, next_session=_next)
+
+
+def test_a_calendar_that_cannot_answer_is_flags_unavailable(tmp_path: Path) -> None:
+    def cannot(day: date) -> date:
+        raise CalendarError(f"no NSE holiday list for {day.year}")
+
+    flags = _flags(tmp_path)
+    for calendar in ({**CAL, "next_session": cannot}, {**CAL, "previous_session": cannot}):
+        with pytest.raises(rf.FlagsUnavailable, match="holiday list"):
+            rf.flags_at(flags, D9, **calendar)
+        with pytest.raises(rf.FlagsUnavailable, match="holiday list"):
+            rf.flagged_symbols(flags, D9, {"gsm_stage"}, universe={"AAA"}, **calendar)
+    with pytest.raises(rf.FlagsUnavailable, match="holiday list"):
+        rf.build(tmp_path, next_session=cannot)
+
+
+def test_cli_rejects_a_bad_asof_before_saving_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _file(tmp_path / rf.REG_IND_DIR, "081226", ROWS)
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    result = CliRunner().invoke(app, ["data", "flags", "--asof", "09-12-2026"])
+    assert result.exit_code == 1
+    assert "YYYY-MM-DD" in result.output
+    assert isinstance(result.exception, SystemExit)
+    assert not (tmp_path / rf.SNAPSHOTS_FILE).exists()

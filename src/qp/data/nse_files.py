@@ -8,21 +8,26 @@ Its URL is the one NSE's own "All Reports" listing gives for "Surveillance Indic
 (`/api/daily-reports?key=CM`, read 2026-12-22). For the session and the one before it:
 
 - A file not published yet (404) or a network fault never fails the run; the next run asks again.
-  The date of each miss is kept (`risk_flags.MISSES`), and replaced by the day the file is first
-  fetched, so a late file is usable only from the session after we got it.
+  The date of each miss is kept (`risk_flags.MISSES`).
+- The day each file is fetched is recorded (`risk_flags.FIRST_HELD`), whatever kept it from being
+  fetched sooner (a miss, a refusal, the laptop being off): it is usable only from the session
+  after we got it. Files saved by hand: see `risk_flags`.
+- A server error (HTTP 5xx) on one file does not stop the next one being asked for. A refusal or a
+  network fault does.
 - A refusal (401, 403, 429, 451, or a page where the CSV should be) is recorded and stops every NSE
   request until the owner runs `qp data nse-clear` (ADR 0017 clause 6, ADR 0021).
 - A damaged file (cut off, far too few rows, or one the parser cannot read) is not stored, and
   counts as a miss like a 404. A damaged copy already in the NSE cache is moved to `bad/` there
   and asked for again; it is not an answer from NSE, so never a refusal.
 - No other fault here (calendar, damaged held file or record, disk) fails the daily run: the old
-  tables are kept and go stale. Only a refusal that cannot be recorded does.
+  tables are kept and go stale, and the step returns what went wrong, so that the run records it
+  as "degraded", not "ok". Only a refusal that cannot be recorded fails the run.
 """
 
 import csv
+import hashlib
 import http.client
 import io
-import json
 import logging
 import os
 import re
@@ -93,7 +98,9 @@ def fetch_all(
     return result
 
 
-RegIndOutcome = str  # "held", "saved", "not_published", "blocked", "unavailable" or "rejected"
+# "held", "saved", "not_published", "blocked", "rejected", "unavailable" (an HTTP error for this
+# file) or "offline" (nothing can be fetched now: network fault, spent budget, moved host)
+RegIndOutcome = str
 REG_IND_NAME: Final = "REG_IND{day:%d%m%y}.csv"
 PUBLISHED_AFTER: Final = time(18, 0)  # as for the closes: today's file is not asked for before
 MIN_SECURITIES: Final = 3000  # the file lists every NSE security, about 3,600
@@ -125,13 +132,7 @@ def _record_miss(data_dir: Path, name: str, day: date) -> None:
     misses = risk_flags.read_misses(data_dir)
     misses[name] = max(day, misses.get(name, day))
     target = data_dir / risk_flags.REG_IND_DIR / risk_flags.MISSES
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(target.name + ".tmp")
-    partial.write_text(
-        json.dumps({k: v.isoformat() for k, v in sorted(misses.items())}, indent=1),
-        encoding="utf-8",
-    )
-    os.replace(partial, target)
+    risk_flags.write_json(target, {k: v.isoformat() for k, v in sorted(misses.items())})
 
 
 def _set_aside(data_dir: Path, copy: Path, when: datetime) -> None:
@@ -151,6 +152,10 @@ def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
     """Make sure `day`'s file is under `raw/surveillance/reg_ind`."""
     name = REG_IND_NAME.format(day=day)
     target = data_dir / risk_flags.REG_IND_DIR / name
+    record = risk_flags.read_first_held(data_dir)
+    if record.nightly_since is None:  # from here on, a file saved by hand is late, not history
+        record.nightly_since = day
+        risk_flags.write_first_held(data_dir, record)
     if target.is_file():
         return "held"
     moment = now()
@@ -172,8 +177,8 @@ def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
             transport(), f"{ARCHIVE}/cm/{name}", data_dir, now=moment, check=check_reg_ind
         )
         target.parent.mkdir(parents=True, exist_ok=True)
-        if name in risk_flags.read_misses(data_dir):  # late: dated from today, recorded first
-            _record_miss(data_dir, name, moment.date())
+        record.files[name] = max(moment, now()).date()  # recorded before the file is in place
+        risk_flags.write_first_held(data_dir, record)
         partial = target.with_name(target.name + ".part")
         shutil.copyfile(cached, partial)
         os.replace(partial, target)
@@ -202,8 +207,50 @@ def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
         nse_web.NseConcurrencyError,
     ) as error:
         log.warning("%s unavailable (%s: %s)", name, type(error).__name__, error)
-        return "unavailable"
+        return "offline"
     return "saved"
+
+
+def _downloads(data_dir: Path) -> dict[tuple[date, str], date]:
+    """(the file's D, SHA-256) -> the day this program first downloaded that file from NSE."""
+    path = nse_web.manifest_path(data_dir)
+    if not path.exists():
+        return {}
+    days: dict[tuple[date, str], date] = {}
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if risk_flags.NAME.match(row["path"]):
+                    got = datetime.fromisoformat(row["retrieved_at"]).astimezone(IST).date()
+                    key = (risk_flags.file_day(row["path"]), row["sha256"])
+                    days[key] = min(got, days.get(key, got))
+    except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
+        raise risk_flags.RiskFlagError(f"{path} is unreadable: {error}") from error
+    return days
+
+
+def note_first_held(data_dir: Path, today: date) -> None:
+    """Record when each held file not yet in the record was first had (rules: `risk_flags`).
+    Run before `risk_flags.build`. A file no longer held is forgotten, so putting it back dates it
+    afresh."""
+    before = risk_flags.read_first_held(data_dir)
+    held = risk_flags.held_files(data_dir)
+    names = {path.name for path in held}
+    record = risk_flags.FirstHeld(
+        before.nightly_since, {name: day for name, day in before.files.items() if name in names}
+    )
+    new = [path for path in held if path.name not in record.files]
+    downloads = _downloads(data_dir) if new else {}
+    days_held = {risk_flags.file_day(name) for name in record.files}
+    for path in new:
+        day = risk_flags.file_day(path.name)
+        nightly = record.nightly_since is not None and day >= record.nightly_since
+        downloaded = downloads.get((day, hashlib.sha256(path.read_bytes()).hexdigest()))
+        late = today if nightly or day in days_held else None
+        record.files[path.name] = downloaded or late
+        days_held.add(day)
+    if record != before:
+        risk_flags.write_first_held(data_dir, record)
 
 
 def reg_ind_step(
@@ -213,18 +260,23 @@ def reg_ind_step(
     next_session: Callable[[date], date],
     transport: Callable[[], Any] = nse_web.nse_transport,
     now: Callable[[], datetime] = lambda: datetime.now(IST),
-) -> Callable[[date], None]:
-    """The daily-run step: fetch the files, then rebuild the flags from every file held."""
+) -> Callable[[date], str]:
+    """The daily-run step: fetch the files, then rebuild the flags from every file held. It
+    returns what went wrong, or "" if nothing did; a file not published yet is not a fault."""
 
-    def risk_flags_step(session: date) -> None:
+    def risk_flags_step(session: date) -> str:
         # nothing here may end the session: the old tables stay, and go stale if this persists.
         # `NseRecordError` is deliberately not caught.
+        problems: list[str] = []
         try:
             for day in (previous_session(session), session):
                 outcome = ensure_reg_ind(data_dir, day, transport=transport, now=now)
                 log.info("REG_IND %s: %s", day, outcome)
-                if outcome in ("blocked", "unavailable"):
+                if outcome not in ("held", "saved", "not_published"):
+                    problems.append(f"REG_IND {day}: {outcome}")
+                if outcome in ("blocked", "offline"):
                     break
+            note_first_held(data_dir, now().date())
             risk_flags.save(risk_flags.build(data_dir, next_session=next_session), data_dir)
         except (
             risk_flags.FlagsUnavailable,
@@ -234,5 +286,7 @@ def reg_ind_step(
             pl.exceptions.PolarsError,
         ) as error:
             log.warning("risk flags not updated (%s: %s)", type(error).__name__, error)
+            problems.append(f"risk flags not updated ({type(error).__name__}: {error})")
+        return "; ".join(problems)
 
     return risk_flags_step

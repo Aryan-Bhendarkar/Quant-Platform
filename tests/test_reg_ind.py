@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 import urllib.error
 from collections.abc import Iterator
 from dataclasses import replace
@@ -9,6 +10,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import polars as pl
 import pytest
 
@@ -136,7 +138,8 @@ def test_it_fetches_both_sessions_from_the_archive_and_builds_the_flags(tmp_path
     assert held(tmp_path) == ["REG_IND071226.csv", "REG_IND081226.csv"]
     built = rf.load(tmp_path)
     assert built.snapshots["as_of"].to_list() == [PREV, DAY]
-    assert built.snapshots["valid_from"].to_list() == [DAY, date(2026, 12, 9)]
+    # the 7 December file was first fetched on the evening of the 8th: never usable on the 8th
+    assert built.snapshots["valid_from"].to_list() == [date(2026, 12, 9), date(2026, 12, 9)]
     assert web.manifest_path(tmp_path).is_file()
 
 
@@ -332,9 +335,11 @@ def test_a_same_evening_rejection_keeps_the_next_session(tmp_path: Path) -> None
     assert snaps["valid_from"].to_list() == [date(2026, 12, 9)]
 
 
-def daily(data_dir: Path, archive: Archive, now: datetime) -> tuple[Outcome, list[date]]:
+def daily(
+    data_dir: Path, archive: Archive, now: datetime, calendar: NseCalendar | None = None
+) -> tuple[Outcome, list[date]]:
     """The whole daily run with the real calendar and flags step; prices are a stand-in."""
-    calendar = NseCalendar.load()
+    calendar = calendar or NseCalendar.load()
     priced: list[date] = []
     flagging = nse_files.reg_ind_step(
         data_dir,
@@ -360,7 +365,10 @@ def daily(data_dir: Path, archive: Archive, now: datetime) -> tuple[Outcome, lis
 
 def test_the_last_session_of_a_year_without_the_next_list_still_runs(tmp_path: Path) -> None:
     archive = Archive()
-    outcome, priced = daily(tmp_path, archive, datetime(2026, 12, 31, 20, 0, tzinfo=IST))
+    real = NseCalendar.load()  # without 2027, whether or not its list has been added since
+    calendar = replace(real, holidays={y: d for y, d in real.holidays.items() if y < 2027})
+    now = datetime(2026, 12, 31, 20, 0, tzinfo=IST)
+    outcome, priced = daily(tmp_path, archive, now, calendar)
     assert outcome.status == "success", outcome.detail
     assert priced == [date(2026, 12, 31)]
     assert len(archive.calls) == 2  # published and fetched; only its usable date is unknown
@@ -440,3 +448,164 @@ def test_a_file_fetched_days_after_a_miss_is_dated_from_the_fetch(tmp_path: Path
     run(tmp_path, Archive(), DAY, datetime(2026, 12, 11, 19, 30, tzinfo=IST))
     snaps = rf.load(tmp_path).snapshots.filter(rf.pl.col("as_of") == DAY)
     assert snaps["valid_from"].to_list() == [date(2026, 12, 14)]
+
+
+def evening(day: int) -> datetime:
+    return datetime(2026, 12, day, 19, 30, tzinfo=IST)
+
+
+def usable_from(data_dir: Path, source: str) -> date:
+    snaps = rf.load(data_dir).snapshots.filter(pl.col("source") == source)
+    (found,) = snaps["valid_from"].to_list()
+    assert isinstance(found, date)
+    return found
+
+
+def drop(data_dir: Path, name: str, body: bytes | None = None) -> None:
+    """The owner files one by hand."""
+    folder = data_dir / rf.REG_IND_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(body or csv_body())
+
+
+@pytest.mark.leakage
+@pytest.mark.parametrize(
+    "first",
+    [
+        Archive(status={"REG_IND081226.csv": 503}),
+        Archive(error=urllib.error.URLError("down")),
+        Archive(status={"REG_IND081226.csv": 403}),
+        None,
+    ],
+    ids=["http_503", "network_fault", "cleared_refusal", "laptop_off"],
+)
+def test_a_file_first_fetched_late_is_dated_from_the_fetch(
+    tmp_path: Path, first: Archive | None
+) -> None:
+    """Published on Tuesday 8th, first in hand on Wednesday evening: usable from Thursday."""
+    if first is not None:
+        run(tmp_path, first)
+        web.clear_block(tmp_path)
+    assert "REG_IND081226.csv" not in held(tmp_path)
+    run(tmp_path, Archive(), date(2026, 12, 9), evening(9))
+    assert usable_from(tmp_path, "REG_IND081226.csv") == date(2026, 12, 10)
+    flags = rf.load(tmp_path)
+    calendar = {"next_session": next_session, "previous_session": previous_session}
+    with pytest.raises(rf.FlagsUnavailable):
+        rf.flags_at(flags, date(2026, 12, 9), **calendar)
+    run(tmp_path, Archive(), date(2026, 12, 10), evening(10))  # later runs do not move the date
+    assert usable_from(tmp_path, "REG_IND081226.csv") == date(2026, 12, 10)
+
+
+def test_history_the_owner_drops_in_by_hand_keeps_its_own_date(tmp_path: Path) -> None:
+    run(tmp_path, Archive())
+    drop(tmp_path, "REG_IND041226.csv")  # Friday, before the nightly download began
+    run(tmp_path, Archive(), date(2026, 12, 9), evening(9))
+    assert usable_from(tmp_path, "REG_IND041226.csv") == PREV
+    run(tmp_path, Archive(), date(2026, 12, 10), evening(10))
+    assert usable_from(tmp_path, "REG_IND041226.csv") == PREV
+
+
+@pytest.mark.leakage
+@pytest.mark.parametrize("status", [403, 503, 404])
+def test_a_missed_night_filled_by_hand_is_dated_from_when_it_was_seen(
+    tmp_path: Path, status: int
+) -> None:
+    run(tmp_path, Archive(status={"REG_IND071226.csv": status, "REG_IND081226.csv": status}))
+    drop(tmp_path, "REG_IND081226.csv")
+    run(tmp_path, Archive(), date(2026, 12, 11), evening(11))  # Friday
+    assert usable_from(tmp_path, "REG_IND081226.csv") == date(2026, 12, 14)
+
+
+@pytest.mark.leakage
+def test_a_revision_dropped_in_later_is_dated_from_when_it_was_seen(tmp_path: Path) -> None:
+    drop(tmp_path, "REG_IND041226.csv")
+    run(tmp_path, Archive())
+    drop(tmp_path, "REG_IND041226 (1).csv", csv_body().replace(b"S0007", b"NEWCO"))
+    run(tmp_path, Archive(), date(2026, 12, 9), evening(9))
+    assert usable_from(tmp_path, "REG_IND041226.csv") == PREV
+    assert usable_from(tmp_path, "REG_IND041226 (1).csv") == date(2026, 12, 10)
+    drop(tmp_path, "REG_IND031226.csv")  # older history is still history after that
+    run(tmp_path, Archive(), date(2026, 12, 10), evening(10))
+    assert usable_from(tmp_path, "REG_IND031226.csv") == date(2026, 12, 4)
+
+
+@pytest.mark.leakage
+def test_a_file_an_earlier_command_downloaded_is_dated_from_that_download(tmp_path: Path) -> None:
+    """No first-held record, but the NSE manifest says when we downloaded these very bytes."""
+    name = "REG_IND041226.csv"
+    transport = web.ThrottledTransport(Archive())
+    copy = web.fetch(transport, f"{nse_files.ARCHIVE}/cm/{name}", tmp_path, now=evening(7))
+    folder = tmp_path / rf.REG_IND_DIR
+    folder.mkdir(parents=True)
+    shutil.copyfile(copy, folder / name)
+    archive = Archive(body=csv_body(rows=3300))
+    run(tmp_path, archive)
+    assert usable_from(tmp_path, name) == DAY
+
+
+def test_a_file_removed_and_dropped_in_again_is_dated_afresh(tmp_path: Path) -> None:
+    run(tmp_path, Archive())
+    (tmp_path / rf.REG_IND_DIR / "REG_IND071226.csv").unlink()
+    run(tmp_path, Archive(), date(2026, 12, 9), evening(9))
+    drop(tmp_path, "REG_IND071226.csv", csv_body(rows=3300))
+    run(tmp_path, Archive(), date(2026, 12, 10), evening(10))
+    assert usable_from(tmp_path, "REG_IND071226.csv") == date(2026, 12, 11)
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", '{"files": {"REG_IND081226.csv": 5}}'])
+def test_an_unreadable_first_held_record_is_an_error_not_ignored(
+    tmp_path: Path, content: str
+) -> None:
+    run(tmp_path, Archive())
+    (tmp_path / rf.REG_IND_DIR / rf.FIRST_HELD).write_text(content, encoding="utf-8")
+    with pytest.raises(rf.RiskFlagError):
+        rf.build(tmp_path, next_session=next_session)
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_a_server_fault_on_one_file_does_not_skip_the_next(tmp_path: Path, status: int) -> None:
+    archive = Archive(status={"REG_IND071226.csv": status})
+    run(tmp_path, archive)
+    assert len(archive.calls) == 2
+    assert held(tmp_path) == ["REG_IND081226.csv"]
+
+
+def flags_step(data_dir: Path) -> tuple[str, str]:
+    with duckdb.connect(str(data_dir / "state.duckdb"), read_only=True) as con:
+        row = con.execute(
+            "select status, detail from run_steps where step = 'risk_flags'"
+        ).fetchone()
+    assert row is not None
+    return row[0], row[1]
+
+
+@pytest.mark.parametrize(
+    ("archive", "stray", "words"),
+    [
+        (Archive(), "REG_IND081226 final.csv", "RiskFlagError"),
+        (Archive(status={"REG_IND081226.csv": 503}), None, "2026-12-08: unavailable"),
+        (Archive(status={"REG_IND081226.csv": 403}), None, "2026-12-08: blocked"),
+        (Archive(body=csv_body(rows=300)), None, "2026-12-08: rejected"),
+    ],
+    ids=["fault", "unavailable", "blocked", "rejected"],
+)
+def test_a_flags_fault_is_recorded_and_reported_but_not_as_ok(
+    tmp_path: Path, archive: Archive, stray: str | None, words: str
+) -> None:
+    if stray:
+        drop(tmp_path, stray)
+    outcome, priced = daily(tmp_path, archive, NOW)
+    assert outcome.status == "success", outcome.detail
+    assert priced == [DAY]
+    status, detail = flags_step(tmp_path)
+    assert status == "degraded"
+    assert words in detail
+    assert "risk_flags" in outcome.detail and words in outcome.detail
+
+
+@pytest.mark.parametrize("missing", [{}, {"REG_IND081226.csv": 404}], ids=["both", "not_yet"])
+def test_a_normal_night_is_ok(tmp_path: Path, missing: dict[str, int]) -> None:
+    outcome, _ = daily(tmp_path, Archive(status=missing), NOW)
+    assert flags_step(tmp_path) == ("ok", "")
+    assert "risk_flags" not in outcome.detail

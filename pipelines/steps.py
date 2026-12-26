@@ -60,7 +60,8 @@ class StepDeferred(Exception):  # noqa: N818 (a signal, not an error)
 @dataclass(frozen=True)
 class Step:
     name: str
-    run: Callable[[date], None] | None
+    # may return what went wrong without failing the run: recorded as "degraded", never "ok"
+    run: Callable[[date], str | None] | None
     needs: tuple[str, ...] = ()
 
 
@@ -175,7 +176,7 @@ def default_steps(
     previous_session: Callable[[date], date] | None = None,
     latest: Callable[[], date] | None = None,
     official: Callable[[date], None] | None = None,
-    risk_flags: Callable[[date], None] | None = None,
+    risk_flags: Callable[[date], str | None] | None = None,
 ) -> list[Step]:
     """`sessions_through(day)` gives `day` and every later completed session, so one SmartAPI
     request per symbol covers a whole catch-up."""
