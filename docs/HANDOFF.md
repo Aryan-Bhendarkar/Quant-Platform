@@ -276,7 +276,7 @@ it). Both reviews were run at the head named; a later commit voids them.
 | #37 P1-02 strategy | 66f1109 | #35 | SIGN-OFF | gaps, none blocking |
 | #38 P1-06 momentum | 592028c | #37 | SIGN-OFF | gaps, none blocking |
 | #39 REG_IND download | 91bef1d | #36 | SIGN-OFF | SAFE |
-| #40 P1-07 portfolio | f0c1b83 | #37 | SIGN-OFF | gaps, low only |
+| #40 P1-07 portfolio | 813d101 | #37 | SIGN-OFF | gaps, low only |
 
 **Merge order:** #35, then #36 and #37. Then #39 (after #36), #38 and #40 (after #37). Before merging
 a stacked PR, check its base says `main`. After #35, run `uv run qp features build` if the store is
@@ -286,7 +286,8 @@ not `v3` (it was rebuilt from 52cae4e: 69,647,721 rows).
 gives no view for 252 sessions, including March 2020.
 
 **Before paper trading:** #38 needs a minimum eligible share of the universe (a partial data day can
-still give a top 25); #40 needs the two low gaps in its description settled.
+still give a top 25); #40 needs a volatility floor, the daily run must pass `delisted` to `construct()`, and the safe ETF
+must not be bought when listed there.
 
 **Owner decisions:** ADR 0021 (a refusal never expires); P1-07's defensive-mode, exemption and
 averaging-down choices, and its 20% unpriced-book threshold; a sector data source.
