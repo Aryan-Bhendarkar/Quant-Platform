@@ -1,5 +1,6 @@
 """Point-in-time risk flags from REG_IND files (P1-11)."""
 
+import hashlib
 import json
 from datetime import date, timedelta
 from pathlib import Path
@@ -37,9 +38,16 @@ REST = [
 COLUMNS = [*HEADER.split(","), *REST]
 
 
+def _fill(folder: Path) -> list[str]:
+    """Unflagged symbols, so that a file `build` will read is as long as a real one."""
+    held = folder.parts[-3:] == rf.REG_IND_DIR.parts
+    return [f"Z{i:04d}" for i in range(rf.MIN_SECURITIES)] if held else []
+
+
 def _file(folder: Path, day: str, rows: list[str]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"REG_IND{day}.csv"
+    rows = [*rows, *(ROWS[0].replace("AAA", symbol) for symbol in _fill(folder))]
     padded = [",".join([row, *["100"] * len(REST)]) for row in rows]
     path.write_text("\n".join([",".join(COLUMNS), *padded]) + "\n", encoding="utf-8")
     return path
@@ -47,6 +55,7 @@ def _file(folder: Path, day: str, rows: list[str]) -> Path:
 
 def _raw(folder: Path, columns: list[str], rows: list[list[str]]) -> Path:
     path = folder / "REG_IND081226.csv"
+    rows = [*rows, *(_row(columns, Symbol=symbol) for symbol in _fill(folder))]
     lines = [",".join(f'"{cell}"' for cell in line) for line in [columns, *rows]]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
@@ -367,7 +376,11 @@ REVISED = ["081226 (1)", "081226-0a1b2c3d", "081226 (2)-0a1b2c3d"]
 
 
 def _held(tmp_path: Path, files: dict[str, date | None]) -> None:
-    record = {f"REG_IND{k}.csv": v.isoformat() if v else None for k, v in files.items()}
+    record = {}
+    for key, day in files.items():
+        name = f"REG_IND{key}.csv"
+        digest = hashlib.sha256((tmp_path / rf.REG_IND_DIR / name).read_bytes()).hexdigest()
+        record[name] = {"day": day.isoformat() if day else None, "sha256": digest}
     (tmp_path / rf.REG_IND_DIR / rf.FIRST_HELD).write_text(
         json.dumps({"nightly_since": None, "files": record}), encoding="utf-8"
     )
@@ -397,11 +410,45 @@ def test_a_flag_in_any_version_of_the_day_counts_until_the_next_day(tmp_path: Pa
     _held(tmp_path, {"081226": D8, "081226 (1)": D8, "091226": D9})
     flags = rf.build(tmp_path, next_session=_next)
     ask = {"names": {"gsm_stage"}, **CAL}
-    assert rf.flagged_symbols(flags, D9, universe={"AAA", "BBB", "CCC"}, **ask) == {"AAA", "BBB"}
+    assert rf.flagged_symbols(flags, D9, universe={"AAA", "BBB"}, **ask) == {"AAA", "BBB"}
+    # CCC is in the revision only. Not flagged there is not proof of clear; flagged there counts.
+    with pytest.raises(rf.UnknownSymbols) as caught:
+        rf.flagged_symbols(flags, D9, universe={"AAA", "BBB", "CCC"}, **ask)
+    assert caught.value.symbols == {"CCC"}
+    irp = {"names": {"irp"}, "universe": {"AAA", "CCC"}, **CAL}
+    assert rf.flagged_symbols(flags, D9, **irp) == {"CCC"}
     assert rf.flagged_symbols(flags, D10, universe={"AAA"}, **ask) == set()
     listed = rf.flags_at(flags, D9, **CAL)
     assert listed.select("symbol", "flag", "value").is_duplicated().sum() == 0
     assert set(listed["symbol"]) == {"AAA", "BBB", "CCC"}
+
+
+@pytest.mark.parametrize("cut", ["081226", "081226 (1)"], ids=["original_cut", "revision_cut"])
+def test_a_stock_missing_from_one_version_is_unknown_not_clear(tmp_path: Path, cut: str) -> None:
+    folder = tmp_path / rf.REG_IND_DIR
+    for name in ("081226", "081226 (1)"):
+        _file(folder, name, [ROWS[1]] if name == cut else [CLEAR_A, ROWS[1]])
+    _held(tmp_path, {"081226": D8, "081226 (1)": D8})
+    flags = rf.build(tmp_path, next_session=_next)
+    ask = {"names": {"gsm_stage"}, **CAL}
+    with pytest.raises(rf.UnknownSymbols) as caught:
+        rf.flagged_symbols(flags, D9, universe={"AAA", "BBB"}, **ask)
+    assert caught.value.symbols == {"AAA"}
+    assert rf.flagged_symbols(flags, D9, universe={"BBB"}, **ask) == {"BBB"}
+
+
+@pytest.mark.parametrize("name", ["081226", "081226 (1)"], ids=["only_file", "revision"])
+def test_a_hand_saved_file_with_too_few_securities_is_not_used(tmp_path: Path, name: str) -> None:
+    folder = tmp_path / rf.REG_IND_DIR
+    _file(folder, "081226", [CLEAR_A])
+    path = _file(folder, name, [CLEAR_A])  # AAA and MIN_SECURITIES others
+    _held(tmp_path, {"081226": D8, name: D8})
+    rf.build(tmp_path, next_session=_next)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    path.write_text("\n".join(lines[: rf.MIN_SECURITIES]) + "\n", encoding="utf-8")  # one short
+    _held(tmp_path, {"081226": D8, name: D8})
+    with pytest.raises(rf.RiskFlagError, match="only 2999 securities"):
+        rf.build(tmp_path, next_session=_next)
 
 
 def test_a_flag_name_must_be_in_every_version_of_the_day(tmp_path: Path) -> None:

@@ -33,13 +33,16 @@ download). A file is usable from the session after the later of D and the day we
 - saved by a person, for a later day, or for a day we already hold a file for (a revision): the
   day a run or `qp data flags` first saw it, because until then we did not have it.
 
-Never overwrite a held file in place: its date would not move. Save the new one beside it.
+A held file overwritten in place (its SHA-256 changed) is dated like a revision, and what the old
+content said is lost: save the new one beside it instead.
 
 Revisions. One day may have several files, with the names a browser or `qp.data.inbox` gives them
 (`NAME`): `REG_IND211226.csv`, `REG_IND211226 (1).csv`, `REG_IND211226-<sha8>.csv`. Nothing in them
 says which is right, so every version in hand by the query day counts: a symbol flagged in any of
-them is flagged, until the next day's file replaces them all. A flag name must be in every one of
-them. Any other file named like REG_IND is an error, never skipped.
+them is flagged, until the next day's file replaces them all. A symbol flagged in none of them is
+clear only if every one of them lists it, else it is unknown: one of them may be cut off. A flag
+name must be in every one of them. A file with fewer than `MIN_SECURITIES` symbols, or any other
+file named like REG_IND, is an error, never skipped.
 
 Not sourced here, and not held as of 2026-12-22: price bands, pledge percentages, the results
 (board meeting) calendar. See docs/tickets/P1-11.
@@ -66,10 +69,12 @@ SNAPSHOTS_FILE: Final = Path("reference") / "risk_flag_snapshots.parquet"
 NAME: Final = re.compile(r"^REG_IND(\d{6})(?: \(\d+\))?(?:-[0-9a-f]{8})?\.csv$", re.I)
 UNFINISHED: Final = (".part", ".tmp")  # a copy still being written, or left by a crash
 NORMAL_SERIES: Final = "EQ"
+MIN_SECURITIES: Final = 3000  # a file lists every NSE security, about 3,600: fewer is cut off
 # {file name: last date NSE had no usable file for us}, written by `qp.data.nse_files`
 MISSES: Final = "not_published.json"
 # {"nightly_since": the first session the nightly download asked for, or null,
-#  "files": {file name: the day we first had it, or null for history dated by its name}}
+#  "files": {file name: {"day": the day we first had it, or null for history dated by its name,
+#                        "sha256": of the content that day is for}}}
 FIRST_HELD: Final = "first_held.json"
 
 ROW_SCHEMA: Final = {
@@ -173,10 +178,16 @@ def read_misses(data_dir: Path) -> dict[str, date]:
         raise RiskFlagError(f"{path} is unreadable: {error}") from error
 
 
+@dataclass(frozen=True)
+class Arrival:
+    day: date | None  # None: history, dated by its name
+    sha256: str
+
+
 @dataclass
 class FirstHeld:
     nightly_since: date | None = None
-    files: dict[str, date | None] = field(default_factory=dict)
+    files: dict[str, Arrival] = field(default_factory=dict)
 
 
 def read_first_held(data_dir: Path) -> FirstHeld:
@@ -189,10 +200,16 @@ def read_first_held(data_dir: Path) -> FirstHeld:
 
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        files = {name: day(text) for name, text in record["files"].items()}
+        files = {
+            name: Arrival(day(entry["day"]), str(entry["sha256"]))
+            for name, entry in record["files"].items()
+        }
         return FirstHeld(day(record["nightly_since"]), files)
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
-        raise RiskFlagError(f"{path} is unreadable: {error}") from error
+        raise RiskFlagError(
+            f"{path} is unreadable ({error}). Restore it from a backup; do not delete it: files "
+            "that arrived late would be backdated to the day in their names"
+        ) from error
 
 
 def write_first_held(data_dir: Path, record: FirstHeld) -> None:
@@ -201,7 +218,10 @@ def write_first_held(data_dir: Path, record: FirstHeld) -> None:
 
     body = {
         "nightly_since": text(record.nightly_since),
-        "files": {name: text(day) for name, day in sorted(record.files.items())},
+        "files": {
+            name: {"day": text(arrival.day), "sha256": arrival.sha256}
+            for name, arrival in sorted(record.files.items())
+        },
     }
     write_json(data_dir / REG_IND_DIR / FIRST_HELD, body)
 
@@ -290,6 +310,12 @@ def read_cells(path: Path) -> pl.DataFrame:
     return frame
 
 
+def check_count(name: str, symbols: Iterable[str]) -> None:
+    """Raise if there are too few symbols for a whole file, downloaded or saved by hand."""
+    if (count := len(set(symbols))) < MIN_SECURITIES:
+        raise RiskFlagError(f"{name}: only {count} securities (cut off?)")
+
+
 def parse_reg_ind(
     path: Path,
     *,
@@ -356,10 +382,11 @@ def build(data_dir: Path, *, next_session: Callable[[date], date]) -> RiskFlags:
                 f"two REG_IND files for the same day, and no record of when {path.name} arrived: "
                 "run `qp data flags`"
             )
-        known = [day for day in (misses.get(path.name), first_held.get(path.name)) if day]
-        snaps.append(
-            parse_reg_ind(path, next_session=next_session, had_on=max(known, default=None))
-        )
+        arrival = first_held.get(path.name)
+        known = [day for day in (misses.get(path.name), arrival and arrival.day) if day]
+        snap = parse_reg_ind(path, next_session=next_session, had_on=max(known, default=None))
+        check_count(path.name, snap.symbols)
+        snaps.append(snap)
     return RiskFlags(
         rows=pl.concat([s.rows for s in snaps]),
         snapshots=pl.DataFrame(
@@ -480,15 +507,16 @@ def flagged_symbols(
     the answer is unknown, never treating it as clear: no fresh snapshot; `UnknownFlags` for no
     names or a name the snapshot in force did not carry; `UnknownSymbols` for a symbol of
     `universe` that is not in it. With a revised file for the day, flagged in any version in hand
-    by `asof` is flagged, and a name must be in every version.
+    by `asof` is flagged; a name, and a symbol that is not flagged, must be in every version.
     """
     newest = _newest(flags, asof, next_session=next_session, previous_session=previous_session)
     unknown_names = names - set.intersection(*map(set, newest["flags"].to_list()))
     if unknown_names or not names:
         raise UnknownFlags(unknown_names, asof)
-    known = set().union(*newest["symbols"].to_list())
     wanted = set(universe)
-    if wanted - known:
-        raise UnknownSymbols(wanted - known, asof)
     frame = _in_force(flags, newest).filter(pl.col("flag").is_in(sorted(names)))
-    return set(frame["symbol"].to_list()) & wanted
+    flagged = set(frame["symbol"].to_list()) & wanted
+    in_every_version = set.intersection(*map(set, newest["symbols"].to_list()))
+    if unknown := wanted - flagged - in_every_version:
+        raise UnknownSymbols(unknown, asof)
+    return flagged

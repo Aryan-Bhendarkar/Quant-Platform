@@ -103,7 +103,7 @@ def fetch_all(
 RegIndOutcome = str
 REG_IND_NAME: Final = "REG_IND{day:%d%m%y}.csv"
 PUBLISHED_AFTER: Final = time(18, 0)  # as for the closes: today's file is not asked for before
-MIN_SECURITIES: Final = 3000  # the file lists every NSE security, about 3,600
+NOTE_LENGTH: Final = 300  # the longest note a daily-run step returns; the log has it in full
 REQUIRED_COLUMNS: Final = frozenset({"symbol", "status", "series", "gsm"})
 
 
@@ -123,9 +123,8 @@ def check_reg_ind(path: Path) -> None:
         )
     if any(len(row) != len(rows[0]) for row in rows):
         raise risk_flags.RiskFlagError("a row has the wrong number of fields (cut off?)")
-    if len(rows) - 1 < MIN_SECURITIES:
-        raise risk_flags.RiskFlagError(f"only {len(rows) - 1} securities (cut off?)")
-    risk_flags.read_cells(path)  # never store what `build` could not read
+    # never store what `build` could not read
+    risk_flags.check_count(path.name, risk_flags.read_cells(path)["symbol"])
 
 
 def _record_miss(data_dir: Path, name: str, day: date) -> None:
@@ -177,7 +176,8 @@ def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
             transport(), f"{ARCHIVE}/cm/{name}", data_dir, now=moment, check=check_reg_ind
         )
         target.parent.mkdir(parents=True, exist_ok=True)
-        record.files[name] = max(moment, now()).date()  # recorded before the file is in place
+        # recorded before the file is in place
+        record.files[name] = risk_flags.Arrival(max(moment, now()).date(), _sha256(cached))
         risk_flags.write_first_held(data_dir, record)
         partial = target.with_name(target.name + ".part")
         shutil.copyfile(cached, partial)
@@ -211,6 +211,10 @@ def ensure_reg_ind(  # noqa: PLR0911 (one return per outcome)
     return "saved"
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def _downloads(data_dir: Path) -> dict[tuple[date, str], date]:
     """(the file's D, SHA-256) -> the day this program first downloaded that file from NSE."""
     path = nse_web.manifest_path(data_dir)
@@ -230,24 +234,26 @@ def _downloads(data_dir: Path) -> dict[tuple[date, str], date]:
 
 
 def note_first_held(data_dir: Path, today: date) -> None:
-    """Record when each held file not yet in the record was first had (rules: `risk_flags`).
-    Run before `risk_flags.build`. A file no longer held is forgotten, so putting it back dates it
-    afresh."""
+    """Record when each held file not yet in the record, or changed since, was first had (rules:
+    `risk_flags`). Run before `risk_flags.build`. A file no longer held is forgotten, so putting it
+    back dates it afresh."""
     before = risk_flags.read_first_held(data_dir)
-    held = risk_flags.held_files(data_dir)
-    names = {path.name for path in held}
+    digests = {path.name: _sha256(path) for path in risk_flags.held_files(data_dir)}
+    recorded = {name: seen for name, seen in before.files.items() if name in digests}
     record = risk_flags.FirstHeld(
-        before.nightly_since, {name: day for name, day in before.files.items() if name in names}
+        before.nightly_since,
+        {name: seen for name, seen in recorded.items() if seen.sha256 == digests[name]},
     )
-    new = [path for path in held if path.name not in record.files]
+    new = [name for name in digests if name not in record.files]
     downloads = _downloads(data_dir) if new else {}
-    days_held = {risk_flags.file_day(name) for name in record.files}
-    for path in new:
-        day = risk_flags.file_day(path.name)
+    # a changed file is a revision of the one it replaced, so its day counts as already held
+    days_held = {risk_flags.file_day(name) for name in recorded}
+    for name in new:
+        day = risk_flags.file_day(name)
         nightly = record.nightly_since is not None and day >= record.nightly_since
-        downloaded = downloads.get((day, hashlib.sha256(path.read_bytes()).hexdigest()))
         late = today if nightly or day in days_held else None
-        record.files[path.name] = downloaded or late
+        first = downloads.get((day, digests[name])) or late
+        record.files[name] = risk_flags.Arrival(first, digests[name])
         days_held.add(day)
     if record != before:
         risk_flags.write_first_held(data_dir, record)
@@ -262,7 +268,8 @@ def reg_ind_step(
     now: Callable[[], datetime] = lambda: datetime.now(IST),
 ) -> Callable[[date], str]:
     """The daily-run step: fetch the files, then rebuild the flags from every file held. It
-    returns what went wrong, or "" if nothing did; a file not published yet is not a fault."""
+    returns what went wrong, or "" if nothing did. Today's file not published yet is not a fault;
+    an earlier day's is, because the flags have a gap."""
 
     def risk_flags_step(session: date) -> str:
         # nothing here may end the session: the old tables stay, and go stale if this persists.
@@ -272,7 +279,8 @@ def reg_ind_step(
             for day in (previous_session(session), session):
                 outcome = ensure_reg_ind(data_dir, day, transport=transport, now=now)
                 log.info("REG_IND %s: %s", day, outcome)
-                if outcome not in ("held", "saved", "not_published"):
+                late = outcome == "not_published" and day < now().date()
+                if late or outcome not in ("held", "saved", "not_published"):
                     problems.append(f"REG_IND {day}: {outcome}")
                 if outcome in ("blocked", "offline"):
                     break
@@ -287,6 +295,6 @@ def reg_ind_step(
         ) as error:
             log.warning("risk flags not updated (%s: %s)", type(error).__name__, error)
             problems.append(f"risk flags not updated ({type(error).__name__}: {error})")
-        return "; ".join(problems)
+        return "; ".join(problems)[:NOTE_LENGTH]
 
     return risk_flags_step

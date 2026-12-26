@@ -559,8 +559,25 @@ def test_an_unreadable_first_held_record_is_an_error_not_ignored(
 ) -> None:
     run(tmp_path, Archive())
     (tmp_path / rf.REG_IND_DIR / rf.FIRST_HELD).write_text(content, encoding="utf-8")
-    with pytest.raises(rf.RiskFlagError):
+    with pytest.raises(rf.RiskFlagError, match="do not delete it"):  # that would backdate files
         rf.build(tmp_path, next_session=next_session)
+
+
+@pytest.mark.leakage
+@pytest.mark.parametrize("name", ["REG_IND041226.csv", "REG_IND071226.csv"])
+def test_a_file_overwritten_in_place_is_dated_from_when_the_change_was_seen(
+    tmp_path: Path, name: str
+) -> None:
+    """History saved by hand, or our own download: the new content was not in hand before."""
+    drop(tmp_path, "REG_IND041226.csv")
+    run(tmp_path, Archive())
+    first = usable_from(tmp_path, name)
+    drop(tmp_path, name)  # the same content again is not a change
+    run(tmp_path, Archive(), date(2026, 12, 9), evening(9))
+    assert usable_from(tmp_path, name) == first
+    drop(tmp_path, name, csv_body(rows=3300))
+    run(tmp_path, Archive(), date(2026, 12, 10), evening(10))
+    assert usable_from(tmp_path, name) == date(2026, 12, 11)
 
 
 @pytest.mark.parametrize("status", [500, 503])
@@ -587,8 +604,9 @@ def flags_step(data_dir: Path) -> tuple[str, str]:
         (Archive(status={"REG_IND081226.csv": 503}), None, "2026-12-08: unavailable"),
         (Archive(status={"REG_IND081226.csv": 403}), None, "2026-12-08: blocked"),
         (Archive(body=csv_body(rows=300)), None, "2026-12-08: rejected"),
+        (Archive(status={"REG_IND071226.csv": 404}), None, "2026-12-07: not_published"),
     ],
-    ids=["fault", "unavailable", "blocked", "rejected"],
+    ids=["fault", "unavailable", "blocked", "rejected", "previous_never_published"],
 )
 def test_a_flags_fault_is_recorded_and_reported_but_not_as_ok(
     tmp_path: Path, archive: Archive, stray: str | None, words: str
@@ -659,3 +677,29 @@ def test_a_refused_night_notes_both_steps_and_still_takes_the_prices(tmp_path: P
             "where step in ('official_bhavcopy', 'market_data', 'risk_flags') order by step"
         ).fetchall()
     assert rows == [("market_data", "ok"), ("official_bhavcopy", "ok"), ("risk_flags", "degraded")]
+
+
+def test_a_session_caught_up_later_and_still_not_published_is_degraded(tmp_path: Path) -> None:
+    """Tuesday's file still missing on Wednesday evening is not a file that is merely late."""
+    step = nse_files.reg_ind_step(
+        tmp_path,
+        previous_session=previous_session,
+        next_session=next_session,
+        transport=lambda: web.ThrottledTransport(Archive(status={"REG_IND081226.csv": 404})),
+        now=lambda: evening(9),
+    )
+    assert step(DAY) == "REG_IND 2026-12-08: not_published"
+
+
+def test_the_step_note_is_cut_to_the_same_length_as_the_bhavcopy_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_: object) -> None:
+        raise OSError("x" * 5000)
+
+    monkeypatch.setattr(rf, "save", broken)
+    outcome, _ = daily(tmp_path, Archive(), NOW)
+    status, detail = flags_step(tmp_path)
+    assert status == "degraded"
+    assert len(detail) == nse_files.NOTE_LENGTH == official_bhavcopy.NOTE_LENGTH == 300
+    assert detail in outcome.detail
