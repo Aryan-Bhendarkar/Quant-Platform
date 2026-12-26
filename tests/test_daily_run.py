@@ -2,6 +2,7 @@
 
 from datetime import date, datetime
 from pathlib import Path
+from typing import Literal
 
 import duckdb
 import pytest
@@ -93,6 +94,36 @@ def test_unbuilt_step_and_its_dependants_are_skipped(tmp_path: Path) -> None:
     assert query(tmp_path, "select step, status from run_steps order by step") == [
         ("data", "skipped"),
         ("features", "skipped"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("means", "label", "later_status"),
+    [("ok", "source: old file", "ok"), ("degraded", "source degraded: old file", "skipped")],
+)
+def test_a_note_never_fails_the_run_and_its_step_says_what_it_means(
+    tmp_path: Path, means: Literal["ok", "degraded"], label: str, later_status: str
+) -> None:
+    run(tmp_path, at(2), [Step("source", Recorder())])
+    later, messages = Recorder(), list[str]()
+    steps = [
+        Step("source", lambda _: "old file", note_means=means),
+        Step("later", later, needs=("source",)),
+        Step("unrelated", Recorder()),
+    ]
+    outcome = run(tmp_path, at(4), steps, messages=messages)  # two sessions
+    assert outcome.status == "success"
+    assert outcome.detail.count(label) == 1  # once, however many sessions repeat it
+    assert label in messages[-1]
+    assert bool(later.seen) == (later_status == "ok")
+    assert query(
+        tmp_path,
+        "select distinct step, status, detail from run_steps where session > '2030-01-02' "
+        "order by step",
+    ) == [
+        ("later", later_status, "" if later_status == "ok" else "needs source"),
+        ("source", means, "old file"),
+        ("unrelated", "ok", ""),
     ]
 
 

@@ -754,8 +754,18 @@ def features_build() -> None:
 
     data_dir = _data_dir()
     history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
-    history = pl.read_parquet(history_file) if history_file.exists() else None
-    actions = read_actions(data_dir)
+    if not history_file.exists():
+        typer.echo(f"FAILED: no {history_file}: run `qp data security-master`", err=True)
+        raise typer.Exit(1)
+    try:
+        history = pl.read_parquet(history_file)
+        actions = read_actions(data_dir)
+    except (corporate_actions.ActionsError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    if history.is_empty():
+        typer.echo(f"FAILED: {history_file} is empty: renames would be lost", err=True)
+        raise typer.Exit(1)
     started = time.perf_counter()
 
     def adjust(prices: pl.DataFrame) -> pl.DataFrame:

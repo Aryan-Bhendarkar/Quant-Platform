@@ -2,7 +2,7 @@
 
 import logging
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
@@ -125,32 +125,31 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
         if context.now < deadline:
             return Outcome("deferred", f"Eco mode; runs by {deadline:%Y-%m-%d %H:%M} IST")
 
-    notes: list[str] = []
+    notes: dict[str, None] = {}  # in order, each once, however many sessions repeat it
     for session in pending:
         try:
             failure = _run_session(state, run_id, session, context.steps, notes)
-        except StepDeferred as wait:
-            return Outcome("deferred", f"{session}: {wait}")  # the next run does the news
+        except StepDeferred as wait:  # the next run does the news
+            return Outcome("deferred", f"{session}: {wait}{_joined(notes)}")
         if failure:
-            return Outcome("failed", f"{session}: {failure}{_degraded(notes)}{_news(context)}")
+            return Outcome("failed", f"{session}: {failure}{_joined(notes)}{_news(context)}")
         state.complete_session(run_id, session)
     return Outcome(
         "success",
-        f"processed {len(pending)} session(s) up to {pending[-1]}{_degraded(notes)}"
-        + _news(context),
+        f"processed {len(pending)} session(s) up to {pending[-1]}{_joined(notes)}{_news(context)}",
     )
 
 
-def _degraded(notes: Sequence[str]) -> str:
-    return f" Degraded: {'; '.join(notes)}." if notes else ""
+def _joined(notes: Iterable[str]) -> str:
+    return "".join(f" {note}." for note in notes)
 
 
 def _run_session(
-    state: State, run_id: str, session: date, steps: Sequence[Step], notes: list[str]
+    state: State, run_id: str, session: date, steps: Sequence[Step], notes: dict[str, None]
 ) -> str:
-    """Run the steps for one session. Returns a failure description, or "" if all passed.
-    A step that returns a problem is "degraded": added to `notes`, and steps that need it are
-    skipped, but the session goes on."""
+    """Run the steps for one session. Returns a failure description, or "" if none failed. A note
+    a step returns is recorded and added to `notes`; if it means "degraded", the steps that need
+    that one are skipped, but the session goes on."""
     ok: set[str] = set()
     for step in steps:
         missing = [need for need in step.needs if need not in ok]
@@ -159,7 +158,7 @@ def _run_session(
             state.record_step(run_id, session, step.name, "skipped", reason)
             continue
         try:
-            problem = step.run(session)
+            note = step.run(session)
         except StepDeferred as wait:
             state.record_step(run_id, session, step.name, "deferred", str(wait))
             raise
@@ -168,12 +167,15 @@ def _run_session(
             state.record_step(run_id, session, step.name, "failed", detail)
             log.exception("step %s failed for %s", step.name, session)
             return f"step {step.name} failed: {detail}"
-        if problem:
-            state.record_step(run_id, session, step.name, "degraded", problem)
-            notes.append(f"{session} {step.name}: {problem}")
-            log.warning("%s %s degraded: %s", session, step.name, problem)
+        # one mechanism: a step may return a note, and its registry entry says what a note means
+        status = step.note_means if note else "ok"
+        state.record_step(run_id, session, step.name, status, note or "")
+        if note:
+            label = step.name if status == "ok" else f"{step.name} {status}"
+            notes[f"{label}: {note}"] = None
+        if status != "ok":
+            log.warning("%s %s %s: %s", session, step.name, status, note)
             continue
-        state.record_step(run_id, session, step.name, "ok")
         ok.add(step.name)
         log.info("%s %s ok", session, step.name)
     return ""

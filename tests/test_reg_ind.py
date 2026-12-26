@@ -16,7 +16,7 @@ import pytest
 
 from pipelines.daily import Outcome, RunContext, run_daily
 from pipelines.steps import default_steps
-from qp.data import nse_files
+from qp.data import nse_files, official_bhavcopy
 from qp.data import nse_web as web
 from qp.data import risk_flags as rf
 from qp.data.calendar import IST, NseCalendar
@@ -609,3 +609,53 @@ def test_a_normal_night_is_ok(tmp_path: Path, missing: dict[str, int]) -> None:
     outcome, _ = daily(tmp_path, Archive(status=missing), NOW)
     assert flags_step(tmp_path) == ("ok", "")
     assert "risk_flags" not in outcome.detail
+
+
+def test_a_refused_night_notes_both_steps_and_still_takes_the_prices(tmp_path: Path) -> None:
+    """One mechanism, two meanings: the blocked bhavcopy step passes (the broker's prices serve
+    the day), the flags step is degraded. One request in all, over two runs."""
+    calendar = NseCalendar.load()
+    archive = Archive(error=urllib.error.HTTPError("u", 403, "no", None, None))  # type: ignore[arg-type]
+    priced: list[date] = []
+    for day in (8, 10):  # the second run has two sessions pending
+        web.forget_refusal_in_memory()
+        steps = default_steps(
+            tmp_path,
+            official=official_bhavcopy.step(
+                tmp_path,
+                previous_session=calendar.previous_session,
+                transport=lambda: web.ThrottledTransport(archive),
+                now=lambda day=day: evening(day),  # type: ignore[misc]
+            ),
+            risk_flags=nse_files.reg_ind_step(
+                tmp_path,
+                previous_session=calendar.previous_session,
+                next_session=calendar.next_session,
+                transport=lambda: web.ThrottledTransport(archive),
+                now=lambda day=day: evening(day),  # type: ignore[misc]
+            ),
+        )
+        steps = [replace(s, run=priced.append) if s.name == "market_data" else s for s in steps]
+        sent: list[str] = []
+        outcome = run_daily(
+            RunContext(
+                data_dir=tmp_path,
+                now=evening(day),
+                calendar=calendar,
+                steps=steps,
+                max_pending=5,
+                notify=sent.append,
+            )
+        )
+        assert outcome.status == "success", outcome.detail
+        for text in (outcome.detail, *sent):
+            assert text.count("official_bhavcopy: blocked") == 1
+            assert "risk_flags degraded: REG_IND" in text
+    assert len(archive.calls) == 1
+    assert priced == [date(2026, 12, day) for day in (8, 9, 10)]
+    with duckdb.connect(str(tmp_path / "state.duckdb"), read_only=True) as con:
+        rows = con.execute(
+            "select distinct step, status from run_steps "
+            "where step in ('official_bhavcopy', 'market_data', 'risk_flags') order by step"
+        ).fetchall()
+    assert rows == [("market_data", "ok"), ("official_bhavcopy", "ok"), ("risk_flags", "degraded")]

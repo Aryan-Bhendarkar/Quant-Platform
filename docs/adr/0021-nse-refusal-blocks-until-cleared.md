@@ -34,8 +34,13 @@ Scope: NSE and NSE Indices **website** requests made through `qp.data.nse_web`. 
    the record but changes nothing about who may clear it.
 4. **Fail safe:** a state file that is missing fields or cannot be parsed counts as blocked. A
    legacy `nse_blocked.txt` found alone blocks too.
-5. A block is reported as `Blocked: ...` on the CLI, in the run log (warning) and, by the session,
-   under "Blocked" in `docs/HANDOFF.md`.
+5. A block is reported as `Blocked: ...` on the CLI, in the run log (warning), in the daily run's
+   result and alert (from the news step and the bhavcopy step; the run still succeeds) and, by the
+   session, under "Blocked" in `docs/HANDOFF.md`.
+6. These also count as a refusal: a status-200 answer that is not JSON or cannot be decoded, a JSON
+   object with no rows whose error field says access was denied, an HTML page served for a `.csv`,
+   `.txt`, `.dat` or `.json` file, and a redirect off NSE or with no usable target. A redirect to
+   another NSE host is not one (`NseMovedError`): NSE moves files between its hosts.
 
 ## Consequences
 

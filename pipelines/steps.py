@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from typing import Literal
 
 import polars as pl
 import yaml
@@ -60,9 +61,13 @@ class StepDeferred(Exception):  # noqa: N818 (a signal, not an error)
 @dataclass(frozen=True)
 class Step:
     name: str
-    # may return what went wrong without failing the run: recorded as "degraded", never "ok"
+    # may return a note, which the owner sees in the run's result and alert; it never fails the run
     run: Callable[[date], str | None] | None
     needs: tuple[str, ...] = ()
+    # what a note means: "ok", the step still did its job and steps that need it run (a blocked
+    # bhavcopy: the broker's prices serve the day); "degraded", its output is missing or stale, so
+    # it is not recorded as "ok" and steps that need it are skipped
+    note_means: Literal["ok", "degraded"] = "ok"
 
 
 def allowed_etfs(config_dir: Path = CONFIG_DIR) -> list[str]:
@@ -175,7 +180,7 @@ def default_steps(
     nse: Callable[[], NseMcp] | None = None,
     previous_session: Callable[[date], date] | None = None,
     latest: Callable[[], date] | None = None,
-    official: Callable[[date], None] | None = None,
+    official: Callable[[date], str | None] | None = None,
     risk_flags: Callable[[date], str | None] | None = None,
 ) -> list[Step]:
     """`sessions_through(day)` gives `day` and every later completed session, so one SmartAPI
@@ -215,7 +220,11 @@ def default_steps(
     checking = nse is not None and previous_session is not None
     fetching = [Step("official_bhavcopy", official, needs=("health_check",))] if official else []
     # nothing needs the flags yet, so they run after prices and their check
-    flagging = [Step("risk_flags", risk_flags, needs=("health_check",))] if risk_flags else []
+    flagging = (
+        [Step("risk_flags", risk_flags, needs=("health_check",), note_means="degraded")]
+        if risk_flags
+        else []
+    )
     return [
         Step("health_check", health_check),
         *fetching,

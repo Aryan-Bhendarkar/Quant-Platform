@@ -40,3 +40,6 @@ ADR 0017 clause 6 forbids.
 - Review fixes: the transport records refusals itself; a process-wide latch; a flag-file fallback
   and a loud `NOT recorded` failure; a re-check after the pacing wait; `nse-clear` works on an
   unreadable record.
+- Second review (PR #36): a block page that is not UTF-8, a JSON denial, HTML served for a text
+  file and a redirect with no usable target are recorded too; a blocked bhavcopy step is named in
+  the run's result and alert.
