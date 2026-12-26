@@ -705,5 +705,50 @@ def flags_data(
         typer.echo(f"{in_force.height} flag rows in force on {day}")
 
 
+features_app = typer.Typer(help="Feature store (P1-01).", no_args_is_help=True)
+app.add_typer(features_app, name="features")
+
+
+@features_app.command("build")
+def features_build() -> None:
+    """Build the feature table for all research history (before the holdout)."""
+    import time  # noqa: PLC0415
+
+    from qp.data.corporate_actions import adjusted_prices, read_actions  # noqa: PLC0415
+    from qp.features.build import BuildError, build_features  # noqa: PLC0415
+
+    data_dir = _data_dir()
+    history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
+    if not history_file.exists():
+        typer.echo(f"FAILED: no {history_file}: run `qp data security-master`", err=True)
+        raise typer.Exit(1)
+    try:
+        history = pl.read_parquet(history_file)
+        actions = read_actions(data_dir)
+    except (corporate_actions.ActionsError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    if history.is_empty():
+        typer.echo(f"FAILED: {history_file} is empty: renames would be lost", err=True)
+        raise typer.Exit(1)
+    started = time.perf_counter()
+
+    def adjust(prices: pl.DataFrame) -> pl.DataFrame:
+        return adjusted_prices(prices, actions, prices["date"].max(), history, keep_key=True)  # type: ignore[arg-type]
+
+    try:
+        report = build_features(data_dir, adjust)
+    except Timeout as error:
+        typer.echo("FAILED: another `qp features build` is running", err=True)
+        raise typer.Exit(1) from error
+    except BuildError as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(
+        f"{report.rows} rows, {report.symbols} symbols, {report.first_date}..{report.last_date}, "
+        f"{time.perf_counter() - started:.1f}s"
+    )
+
+
 if __name__ == "__main__":
     app()
