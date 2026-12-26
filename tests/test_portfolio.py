@@ -786,25 +786,61 @@ def test_a_halted_book_still_sells_in_defensive_mode_but_buys_nothing() -> None:
     assert all(out.weights[s] == 0.04 for s in NAMES[:8])
 
 
-@pytest.mark.parametrize(("sessions", "halted"), [(10, True), (11, False), (DAYS, False)])
-def test_names_without_a_price_for_long_do_not_halt_the_book(sessions: int, halted: bool) -> None:
+@pytest.mark.parametrize("sessions", [1, 10, 11, DAYS])
+def test_the_halt_never_lifts_by_the_passage_of_time(sessions: int) -> None:
     holdings = {s: _held(0.02) for s in NAMES}  # half in cash: room to buy
     gone = NAMES[:8]
     out = _build(prices=_drop_last(_prices(NAMES), gone, sessions), holdings=holdings)
-    assert ("unpriced_book" in out.warnings) is halted
-    assert bool(out.trades) is not halted
-    assert not set(gone) & set(out.trades)
+    assert "unpriced_book" in out.warnings
+    assert out.trades == {}
     reported = {w for w in out.warnings if w.startswith("long_unpriced:")}
-    assert reported == (set() if halted else {f"long_unpriced:{s}" for s in gone})
+    assert reported == ({f"long_unpriced:{s}" for s in gone} if sessions > 10 else set())
 
 
-def test_long_unpriced_names_are_left_out_of_the_halt_share() -> None:
+@pytest.mark.parametrize("sessions", [1, DAYS])
+def test_names_the_caller_knows_are_delisted_do_not_halt_the_book(sessions: int) -> None:
+    holdings = {s: _held(0.02) for s in NAMES}
+    gone = NAMES[:8]
+    prices = _drop_last(_prices(NAMES), gone, sessions)
+    out = _build(prices=prices, holdings=holdings, delisted=frozenset(gone))
+    assert "unpriced_book" not in out.warnings
+    assert out.trades
+    assert not set(gone) & set(out.trades)
+
+
+def test_delisted_names_are_left_out_of_the_halt_share() -> None:
     holdings = {s: _held(0.04) for s in NAMES}
     prices = _drop_last(_prices(NAMES), NAMES[:10], 30)
     # 4 of the 15 live names is 27% of the live book, but only 16% of the whole one
-    out = _build(prices=_drop_last(prices, NAMES[10:14]), holdings=holdings)
+    out = _build(
+        prices=_drop_last(prices, NAMES[10:14]),
+        holdings=holdings,
+        delisted=frozenset(NAMES[:10]),
+    )
     assert "unpriced_book" in out.warnings
     assert out.trades == {}
+
+
+def test_a_priced_name_called_delisted_still_counts_in_the_halt_share() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    prices = _drop_last(_prices(NAMES), NAMES[:6])
+    # 6 of 25 is 24%; dropping the 19 priced names from the share would change nothing to halt,
+    # dropping 6 named ones that are unpriced would
+    out = _build(prices=prices, holdings=holdings, delisted=frozenset(NAMES[6:]))
+    assert "unpriced_book" in out.warnings
+
+
+@pytest.mark.parametrize("defensive", [False, True])
+def test_unnamed_dead_holdings_block_buys_but_never_exits(defensive: bool) -> None:
+    holdings = {s: _held(0.02) for s in NAMES}
+    prices = _drop_last(_with_safe(_prices(NAMES)), NAMES[:8], DAYS)
+    signals = _signals([SAFE] if defensive else NAMES)
+    exits = frozenset([NAMES[0], NAMES[24]])
+    out = _build(signals, prices, holdings=holdings, hard_exits=exits)
+    assert NAMES[24] not in out.weights
+    assert out.reasons[NAMES[0]] == ("hard_exit_blocked_stale_prices",)
+    assert all(t < 0 for t in out.trades.values())
+    assert (len(out.trades) > 1) is defensive
 
 
 def test_a_name_dropped_for_a_bad_price_still_counts_towards_the_halt() -> None:
@@ -910,6 +946,96 @@ def test_a_flat_name_is_kept_when_tax_held_names_are_too_risky() -> None:
     out = _many(holdings, _signals([MANY[0], *MANY[25:]]), prices=prices)
     assert out.weights[MANY[1]] < 0.04
     assert MANY[0] not in out.trades
+
+
+# -- a missing estimate never sells another name ------------------------------
+
+
+def test_tax_held_short_history_names_force_no_sale_with_a_view() -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]} | {s: _held(0.04, 340) for s in MANY[:12]}
+    out = _many(holdings, _signals(MANY[12:40]), prices=_short_many(12))
+    assert all("tax_hold" in out.reasons[s] for s in MANY[:12])
+    assert out.ex_ante_vol > 0.15
+    assert out.turnover <= 0.25 + EPS
+    # counted at 40% the book is over the target, so nothing is bought
+    assert all(t < 0 for t in out.trades.values())
+    assert all(out.weights[s] == 0.04 for s in MANY[:12])
+
+
+@pytest.mark.parametrize("signals", [_signals(MANY[12:40]), _signals([SAFE])])
+def test_unsignalled_short_history_names_are_sold_within_the_turnover_limit(
+    signals: pl.DataFrame,
+) -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    out = _many(holdings, signals, prices=_short_many(12))
+    assert 0 < out.turnover <= 0.25 + EPS
+    assert all(out.weights[s] < 0.04 for s in MANY[:12])
+
+
+def test_a_sector_trim_treats_a_short_history_name_like_the_others() -> None:
+    same = [s for s in MANY if MANY_SECTORS[s] == "IT"][:4]
+    holdings = {s: _held(0.08) for s in same}
+    prices = _with_safe(_prices(MANY))
+    full = _many(holdings, _signals([]), prices=prices)
+    early = pl.col("date") <= LAST - timedelta(days=20)
+    short = _many(
+        holdings, _signals([]), prices=prices.filter(~((pl.col("symbol") == same[0]) & early))
+    )
+    assert short.weights == pytest.approx(full.weights)
+
+
+def test_a_short_history_name_does_not_stop_a_dust_trim_being_skipped() -> None:
+    prices = _short_many(1)  # MANY[0]: 20 sessions
+    signals = _signals(MANY[1:25])
+    config = PortfolioConfig(max_turnover=10.0, target_vol=0.045)
+    target = _many({}, signals, prices=prices, config=config).weights
+    holdings = {s: _held(w * 0.9) for s, w in target.items()}
+    holdings[MANY[1]] = _held(target[MANY[1]] + 0.0005)
+    holdings[MANY[0]] = _held(0.05, 340)
+    gain = {s: 1.0 for s in MANY}
+    out = _many(
+        holdings,
+        signals,
+        prices=prices,
+        config=config,
+        expected_gain=gain,
+        round_trip_cost=0.0,
+    )
+    assert out.ex_ante_vol > config.target_vol
+    assert out.trades == {}
+
+
+@settings(max_examples=60, deadline=None)
+@given(data=st.data())
+def test_missing_estimates_never_push_a_legal_book_past_the_turnover_limit(
+    data: st.DataObject,
+) -> None:
+    prices = _with_safe(_prices(MANY, data.draw(st.sampled_from([0.005, 0.02]))))
+    raw = data.draw(
+        st.dictionaries(st.sampled_from(MANY), st.floats(0.02, 0.10), min_size=15, max_size=30)
+    )
+    holdings = {
+        s: _held(
+            h.weight,
+            days_ago=data.draw(st.sampled_from([10, 340])),
+            ret=data.draw(st.sampled_from([-0.2, 0.2])),
+        )
+        for s, h in _legal_book(raw, 1.0, prices).items()
+    }
+    short = data.draw(st.permutations(sorted(raw)))[: data.draw(st.integers(8, len(raw)))]
+    early = pl.col("date") <= LAST - timedelta(days=20)
+    first = data.draw(st.integers(0, 20))
+    signals = data.draw(
+        st.sampled_from(
+            [
+                _signals(MANY[first : first + data.draw(st.integers(10, 25))]),
+                _signals([SAFE]),
+                _signals([]),
+            ]
+        )
+    )
+    out = _many(holdings, signals, prices=prices.filter(~(pl.col("symbol").is_in(short) & early)))
+    assert out.turnover <= 0.25 + EPS
 
 
 def test_a_short_history_name_is_still_sold_by_an_exit_rule() -> None:
@@ -1181,6 +1307,69 @@ def test_a_hedge_that_cannot_be_sold_is_reported() -> None:
     stalled = _build(_signals(["A"]), pl.concat(frames), sectors, held, config=config)
     assert sum(abs(t) for t in stalled.trades.values()) < 1e-6
     assert "sells_held_by_volatility" in stalled.warnings
+
+
+def test_a_short_history_name_does_not_get_a_hedge_sold() -> None:
+    rng = np.random.default_rng(3)
+    moves = rng.normal(0, 0.12, DAYS)
+    dates = [START + timedelta(days=i) for i in range(DAYS)]
+    pair = [
+        pl.DataFrame(
+            {"symbol": [name] * DAYS, "date": dates, "adj_close": 100 * np.cumprod(1 + sign * m)}
+        )
+        for name, sign, m in (("A", 1, moves), ("H", -1, moves))
+    ]
+    prices = pl.concat([*pair, _prices(["Z"]).tail(20)])
+    config = PortfolioConfig(min_holdings=1)
+    holdings = {"A": _held(0.1, 340), "H": _held(0.1, 100)}
+    sectors = {"A": "IT", "H": "BANK", "Z": "AUTO"}
+    without = _build(_signals(["A"]), prices, sectors, holdings, config=config)
+    holdings["Z"] = _held(0.1, 340)
+    out = _build(_signals(["A"]), prices, sectors, holdings, config=config)
+    assert out.weights["H"] == pytest.approx(without.weights["H"])
+    assert out.weights["A"] == pytest.approx(without.weights["A"])
+    assert out.weights["Z"] == 0.1
+
+
+@pytest.mark.parametrize("signalled", [True, False])
+def test_a_flat_stock_counts_like_a_missing_estimate(signalled: bool) -> None:
+    full = _with_safe(_prices(MANY, 0.02))
+    six = pl.col("symbol").is_in(MANY[:6])
+    flat = full.with_columns(
+        pl.when(six).then(100.0).otherwise(pl.col("adj_close")).alias("adj_close")
+    )
+    short = full.filter(~(six & (pl.col("date") <= LAST - timedelta(days=20))))
+    holdings = {s: _held(0.02) for s in MANY[6:25]} | {s: _held(0.04, 340) for s in MANY[:6]}
+    signals = _signals(MANY[0 if signalled else 6 : 40])
+    out = _many(holdings, signals, prices=flat, config=FREE)
+    same = _many(holdings, signals, prices=short, config=FREE)
+    assert any(t > 0 for t in out.trades.values())
+    assert out.ex_ante_vol <= 0.15 + EPS
+    assert out.trades == pytest.approx(same.trades)
+    assert out.ex_ante_vol == pytest.approx(same.ex_ante_vol)
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.01, 0.08])
+def test_a_priced_delisted_name_is_not_bought_nor_sold_for_it(weight: float) -> None:
+    holdings = {s: _held(0.03) for s in MANY[1:25]}
+    if weight:
+        holdings[MANY[0]] = _held(weight)
+    out = _many(holdings, _signals(MANY[:30]), config=FREE, delisted=frozenset([MANY[0]]))
+    assert out.weights.get(MANY[0], 0.0) == weight
+    assert out.trades  # the rest still trades
+    if weight:
+        assert out.reasons[MANY[0]] == ("delisted",)
+
+
+def test_delisted_does_not_change_how_a_name_is_sold() -> None:
+    holdings = {s: _held(0.04) for s in MANY[:25]}
+    gone = frozenset([MANY[0]])
+    signals = _signals(MANY[1:30])
+    out = _many(holdings, signals, config=FREE, delisted=gone)
+    assert out == _many(holdings, signals, config=FREE)
+    assert MANY[0] not in out.weights
+    exited = _many(holdings, _signals(MANY[:30]), config=FREE, delisted=gone, hard_exits=gone)
+    assert MANY[0] not in exited.weights
 
 
 # -- limits around an unpriced name -------------------------------------------

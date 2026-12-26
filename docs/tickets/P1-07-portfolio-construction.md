@@ -54,8 +54,15 @@ Second review round (2026-12-26), missing and bad prices:
   gets it from `NseCalendar` (daily run) or the market's own dates (backtest: P1-03 must pass it).
 - A held name without a price on `last_session` is not traded, hard exits included, and
   `reasons` says so. Over 20% of the held value like that (two names or more): only priced hard
-  exits and defensive stock sells, no buys or trims, warning `unpriced_book`. Names with no price
-  for over 10 days are left out of that share (warning `long_unpriced:<symbol>`).
+  exits and defensive stock sells, no buys, signal sells or trims, warning `unpriced_book`. Time
+  never lifts this: only names the caller passes as `delisted` (merged or delisted, known at
+  `asof`) are never bought and are left out of that share. The daily run and the P1-03 backtest
+  must pass it; an unnamed dead holding over the share keeps buys blocked, never exits by hard
+  exit or defensive mode. Names with no price for over 10 days get the warning
+  `long_unpriced:<symbol>`.
+- A held name without a volatility estimate (a stock with a flat price included) counts at 40%
+  against buys only: it never causes another name to be sold or turnover past the limit, so
+  ex-ante volatility can be over target.
 - A bad price still raises, unless a held hard exit or defensive mode must sell: then only those
   sales (and the limits) act, with the warning `bad_prices`.
 - `trade_date` must open after `asof`, within 10 calendar days. Negative costs raise.
