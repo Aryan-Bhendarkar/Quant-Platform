@@ -23,24 +23,30 @@ Three things are deliberate, because each was a way the limit could have been de
   "going through nse_web".
 - **A refusal is a stop, including an HTTP 200 refusal.** NSE serves its interstitial and
   "resource not found" pages as HTML with status 200, so a body that is too small, or that does
-  not start with the magic bytes its extension promises, or JSON that does not parse, raises
-  `NseBlockedError` as well. Redirects are refused outright rather than followed, because a
-  followed redirect leaves the host check behind.
+  not start with the magic bytes its extension promises, or HTML served for a text file, or JSON
+  that does not decode, does not parse or only says "denied", raises `NseBlockedError` as well.
+  Redirects are refused outright rather than followed, because a followed redirect leaves the
+  host check behind.
 
 `NseBlockedError` must not be caught and retried. A block is not transient: stop the run, write
 it under "Blocked" in `docs/HANDOFF.md`, and let the owner fetch the file by hand.
 """
 
+import contextlib
 import csv
 import hashlib
 import json
+import logging
 import os
 import re
+import shutil
+import stat
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -50,6 +56,8 @@ from urllib.parse import urlsplit
 from filelock import FileLock, Timeout
 
 from qp.data.third_party import Transport, UrllibTransport
+
+log = logging.getLogger("qp.data.nse_web")
 
 # ADR 0017 clause 2. A change to these needs a new ADR, not an argument at a call site.
 MAX_REQUESTS_PER_MINUTE: Final = 4
@@ -73,6 +81,23 @@ BLOCKED_STATUSES: Final = frozenset({401, 403, 429, 451})
 # The smallest real file seen so far is a 176 KB circular PDF.
 MIN_BODY_BYTES: Final = 2048
 MAGIC_BYTES: Final = {".pdf": b"%PDF", ".zip": b"PK\x03\x04", ".xlsx": b"PK\x03\x04"}
+# urllib raises these as plain HTTP errors when it cannot build a target (no Location header, or
+# an odd scheme), so `_NoRedirects` never sees them. We asked for a file and were sent nowhere.
+REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
+STOP_STATUSES: Final = BLOCKED_STATUSES | REDIRECT_STATUSES
+# Text files have no magic bytes, so for these a body that opens with an HTML tag is the block page.
+# A short allowlist on purpose: some .xls files are HTML tables, and an .html page may be wanted.
+TEXT_SUFFIXES: Final = frozenset({".csv", ".txt", ".dat", ".json"})
+HTML_START: Final = re.compile(
+    rb"(?:\xef\xbb\xbf)?\s*<(?:!--|(?:!doctype\s+html|html|head|body|script)\b)", re.IGNORECASE
+)
+# A denial served as JSON with status 200: an error field that says so, in an object with no rows.
+DENIAL_KEYS: Final = frozenset({"message", "msg", "error", "detail", "reason", "title"})
+DENIAL_TEXT: Final = re.compile(
+    r"\b(?:(?:access|request|permission)\s+(?:is\s+|was\s+|has\s+been\s+)?(?:denied|blocked)"
+    r"|forbidden|unauthori[sz]ed|too\s+many\s+requests|rate\s+limit|captcha)\b",
+    re.IGNORECASE,
+)
 
 RAW_SUBDIR: Final = "nse"
 # A cached file name is often NSE's own `circFilename`: remote, untrusted, and used as a
@@ -114,10 +139,24 @@ USER_AGENT: Final = _user_agent()
 class NseBlockedError(Exception):
     """NSE refused the request. Do not retry, back off or change headers: stop and tell the owner.
 
-    Raised for HTTP 401, 403, 429 and 451, for a redirect, and for a status-200 body that is not
-    what was asked for (ADR 0017 clause 6). Callers may add context, but must never treat it as
-    transient.
+    Raised for HTTP 401, 403, 429 and 451, for a redirect (except `NseMovedError`), and
+    for a status-200 body that is not what was asked for (ADR 0017 clause 6). Callers may add
+    context, but must never treat it as transient.
     """
+
+    def __init__(self, message: str = "", *, host: str = "", status: int | None = None) -> None:
+        super().__init__(message)
+        self.host = host
+        self.status = status
+
+
+class NseNotSentError(NseBlockedError):
+    """We sent nothing because an earlier refusal is in force. It carries no new information."""
+
+
+class NseRecordError(Exception):
+    """A refusal could not be written anywhere, so the next run would not know about it.
+    Deliberately not an `OSError`: no caller's network or disk handling may swallow it."""
 
 
 class NseBudgetError(Exception):
@@ -204,25 +243,185 @@ def is_nse(url: str) -> bool:
     return any(host == domain or host.endswith(f".{domain}") for domain in NSE_DOMAINS)
 
 
-# One flag for the daily run's NSE steps (the news step and the official bhavcopy step): once NSE
-# refuses us, no scheduled run sends NSE another request until the owner deletes this file. Nothing
-# deletes it automatically. The owner-run commands (`qp data fetch`, circular search) do not check
-# it yet: that is P0-19.
+# A refusal is remembered on disk so the next scheduled run (a new process) does not ask again
+# (ADR 0017 clause 6, P0-19, ADR 0021). The record is `state/nse_refusal.json`: host, status, time
+# and run id, written atomically. It blocks every NSE caller until the owner runs
+# `qp data nse-clear`; nothing expires it, because a refusal is a stop and the scheduler must never
+# retry (CLAUDE.md, ADR 0017). An unreadable record counts as blocked, never as clear.
+# `nse_blocked.txt` is the older one-line flag the news and bhavcopy steps used; it is
+# still written alongside, and a flag found alone still blocks.
 BLOCK_FLAG: Final = "nse_blocked.txt"
+REFUSAL_STATE: Final = Path("state") / "nse_refusal.json"
+_RUN_ID: Final = uuid.uuid4().hex  # one id per process, i.e. per command run
+_REPLACE_ATTEMPTS: Final = 5
+_REPLACE_PAUSE_SECONDS: Final = 0.05
+
+# The same refusal, held in this process. It is set before anything is written to disk, so a write
+# that fails cannot let a later step, or a transport with no data folder, send again. Only
+# `clear_block` ends it.
+_refused: str | None = None
 
 
-def block_reason(data_dir: Path) -> str | None:
-    """Why NSE is blocked for this data folder, or None if it is not."""
-    flag = data_dir / BLOCK_FLAG
-    if not flag.exists():
+def _latch(reason: str) -> None:
+    global _refused  # noqa: PLW0603 (process-wide, on purpose)
+    _refused = reason
+
+
+def forget_refusal_in_memory() -> None:
+    """Drop the in-process latch, as a new process would. The record on disk is untouched.
+    For `clear_block` and tests only."""
+    global _refused  # noqa: PLW0603
+    _refused = None
+
+
+def _refusal_file(data_dir: Path) -> Path:
+    return data_dir / REFUSAL_STATE
+
+
+def block_reason(data_dir: Path, now: datetime | None = None) -> str | None:
+    """Why NSE is blocked for this data folder, or None if it was never refused or the owner
+    cleared it. `now` is accepted for callers' clocks but never matters: a block does not expire.
+    Fails safe: a record that cannot be read or understood is a block, and so is a refusal this
+    process has seen, whether or not it reached the disk."""
+    del now
+    if reason := _reason_on_disk(data_dir):
+        return reason
+    if _refused is None:
         return None
-    return flag.read_text(encoding="utf-8", errors="replace").strip() or "NSE refused earlier"
+    return f"NSE refused us earlier in this run ({_refused}); nothing more is sent"
 
 
-def record_block(data_dir: Path, reason: str, when: str) -> None:
-    """Remember a refusal so the next scheduled run does not send another request."""
-    data_dir.mkdir(parents=True, exist_ok=True)
-    (data_dir / BLOCK_FLAG).write_text(f"{when} {reason}\n", encoding="utf-8")
+def _reason_on_disk(data_dir: Path) -> str | None:
+    unreadable = (
+        "{} is unreadable, so NSE is treated as blocked (run `qp data nse-clear` after checking it)"
+    )
+    state = _refusal_file(data_dir)
+    try:
+        if state.exists():
+            record = json.loads(state.read_text(encoding="utf-8"))
+            refused_at = datetime.fromisoformat(record["refused_at"])
+            host, status, run_id = record["host"], record["status"], record["run_id"]
+            return (
+                f"NSE refused us (host {host}, HTTP {status}, run {run_id}) at "
+                f"{refused_at.isoformat()}; no request is sent until the owner runs "
+                "`qp data nse-clear`"
+            )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return unreadable.format(REFUSAL_STATE.as_posix())
+    flag = data_dir / BLOCK_FLAG
+    try:
+        if not flag.exists():
+            return None
+        return flag.read_text(encoding="utf-8", errors="replace").strip() or "NSE refused earlier"
+    except OSError:
+        return unreadable.format(BLOCK_FLAG)
+
+
+def require_not_blocked(data_dir: Path, now: datetime | None = None) -> None:
+    """Raise `NseBlockedError` before any request is made if a refusal is still in force."""
+    if reason := block_reason(data_dir, now):
+        raise NseNotSentError(f"Blocked: {reason}. Nothing was sent (ADR 0017 clause 6).")
+
+
+def _write_atomic(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        partial.write_text(text, encoding="utf-8")
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(partial, target)
+                return
+            except PermissionError:  # Windows: a scanner or reader holds the file for a moment
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                _sleep(_REPLACE_PAUSE_SECONDS)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def record_block(
+    data_dir: Path,
+    reason: str,
+    when: str,
+    *,
+    error: NseBlockedError | None = None,
+    run_id: str | None = None,
+) -> None:
+    """Remember a refusal so no later run sends another request until the owner clears it.
+
+    The in-process latch is set first. If the state file cannot be written the one-line flag, which
+    blocks on its own, is written directly. Raises `NseRecordError` if neither reaches the disk.
+    Callers handling a refusal use `remember_refusal`, which never raises."""
+    _latch(reason)
+    record = {
+        "host": error.host if error else "",
+        "status": error.status if error else None,
+        "refused_at": when,
+        "run_id": run_id or _RUN_ID,
+        "reason": reason,
+    }
+    flag, line = data_dir / BLOCK_FLAG, f"{when} {reason}\n"
+    stored = False
+    try:
+        _write_atomic(_refusal_file(data_dir), json.dumps(record, indent=2) + "\n")
+        stored = True
+    except OSError as problem:
+        log.error("could not write %s: %s", REFUSAL_STATE.as_posix(), problem)
+    try:
+        _write_atomic(flag, line)
+        return
+    except OSError as problem:
+        log.error("could not write %s: %s", BLOCK_FLAG, problem)
+    if stored:
+        return
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        flag.write_text(line, encoding="utf-8")  # plain write: the rename may be what fails
+    except OSError as problem:
+        raise NseRecordError(
+            f"the NSE refusal was NOT recorded under {data_dir} ({problem}). The next run will "
+            "not know about it: stop the scheduled task and fix the data folder before any run."
+        ) from problem
+
+
+def remember_refusal(
+    data_dir: Path, error: NseBlockedError, when: datetime | None = None
+) -> str | None:
+    """The one way to record a refusal while handling it: it never raises, so nothing can replace
+    the refusal. Returns None when it is on disk, else a warning the caller must show.
+    A "nothing was sent" error never replaces the record of the refusal that caused it."""
+    if isinstance(error, NseNotSentError) and _reason_on_disk(data_dir):
+        return None
+    try:
+        record_block(data_dir, str(error), (when or datetime.now(UTC)).isoformat(), error=error)
+    except NseRecordError as problem:
+        log.critical("%s", problem)
+        return str(problem)
+    return None
+
+
+def _remove(path: Path) -> None:
+    """Delete a record whatever state it is in: read-only, or a folder where a file should be."""
+    if path.is_dir():
+        shutil.rmtree(path)
+        return
+    try:
+        path.unlink()
+    except PermissionError:  # read-only on Windows
+        path.chmod(stat.S_IWRITE | stat.S_IREAD)
+        path.unlink()
+
+
+def clear_block(data_dir: Path) -> bool:
+    """The owner's way out (`qp data nse-clear`). True if there was anything to clear."""
+    found = False
+    for path in (_refusal_file(data_dir), data_dir / BLOCK_FLAG):
+        if path.exists():
+            _remove(path)
+            found = True
+    forget_refusal_in_memory()
+    return found
 
 
 def raw_dir(data_dir: Path) -> Path:
@@ -231,6 +430,32 @@ def raw_dir(data_dir: Path) -> Path:
 
 
 # --- the throttle ------------------------------------------------------------------------------
+
+
+def _require_clear() -> None:
+    """Stop every NSE request after a refusal, even from a caller that forgot to ask: the latch,
+    and the record under `QP_DATA_DIR`; callers keep their own earlier check (ADR 0021)."""
+    if folder := os.environ.get("QP_DATA_DIR"):
+        require_not_blocked(Path(folder))
+    elif _refused is not None:
+        raise NseNotSentError(
+            f"Blocked: NSE refused us earlier in this run ({_refused}). Nothing was sent "
+            "(ADR 0017 clause 6)."
+        )
+
+
+@contextlib.contextmanager
+def _remembering_refusals() -> Iterator[None]:
+    """The transport records a refusal itself, so no caller can forget to."""
+    try:
+        yield
+    except NseBlockedError as error:
+        _latch(str(error))
+        if folder := os.environ.get("QP_DATA_DIR"):
+            remember_refusal(Path(folder), error)  # logs critically if it cannot be written
+        else:
+            log.error("QP_DATA_DIR is not set: the NSE refusal is held for this run only")
+        raise
 
 
 class _Turn:
@@ -268,6 +493,7 @@ class _Turn:
                 _sleep(MIN_INTERVAL_SECONDS - waited)
             if _last_request is None:  # first request of this process
                 _wait_for_other_processes(_state_dir() / "last_request")
+            _require_clear()  # again: a refusal may have arrived while we waited
             _last_request = _monotonic()
             _requests_made += 1
             partial = _state_dir() / f"last_request.{os.getpid()}"
@@ -284,11 +510,13 @@ class _Turn:
         _guard.release()
 
 
-def _blocked(url: str, why: str) -> NseBlockedError:
+def _blocked(url: str, why: str, status: int | None = None) -> NseBlockedError:
     return NseBlockedError(
         f"NSE refused {url}: {why}. Stop: do not retry, back off or change headers (ADR 0017 "
         "clause 6). Write it under 'Blocked' in docs/HANDOFF.md and let the owner fetch the file "
-        "by hand."
+        "by hand.",
+        host=(urlsplit(url).hostname or "").lower(),
+        status=status,
     )
 
 
@@ -297,13 +525,32 @@ def _check_body(url: str, destination: Path, size: int) -> None:
     as small HTML documents with status 200, so size and magic bytes decide, not the status."""
     if size < MIN_BODY_BYTES:
         raise _blocked(url, f"the body is {size} bytes, below {MIN_BODY_BYTES} (a block page?)")
-    expected = MAGIC_BYTES.get(Path(urlsplit(url).path).suffix.lower())
+    suffix = Path(urlsplit(url).path).suffix.lower()
+    if suffix in TEXT_SUFFIXES:
+        with destination.open("rb") as handle:
+            if HTML_START.match(handle.read(MIN_BODY_BYTES)):
+                raise _blocked(
+                    url, f"the body is an HTML page, not a {suffix} file (a block page?)"
+                )
+    expected = MAGIC_BYTES.get(suffix)
     if expected is None:
         return
     with destination.open("rb") as handle:
         start = handle.read(len(expected))
     if start != expected:
         raise _blocked(url, f"the body does not begin with {expected!r} (HTML instead of a file?)")
+
+
+def _check_payload(url: str, payload: Any) -> None:
+    """Refuse a JSON denial such as {"message": "Access Denied"}. Only an object that carries no
+    rows or nested data can be one, so an answer with content is never refused."""
+    if not isinstance(payload, dict) or any(
+        isinstance(value, dict | list) and value for value in payload.values()
+    ):
+        return
+    for key, value in payload.items():
+        if key.lower() in DENIAL_KEYS and isinstance(value, str) and DENIAL_TEXT.search(value):
+            raise _blocked(url, f"the body is a JSON denial ({value[:100]!r})")
 
 
 class ThrottledTransport:
@@ -321,25 +568,29 @@ class ThrottledTransport:
     def get_json(self, url: str) -> Any:
         if not is_nse(url):
             return self._inner.get_json(url)
-        with _Turn(url):
+        _require_clear()
+        with _Turn(url), _remembering_refusals():
             try:
-                return self._inner.get_json(url)
+                payload = self._inner.get_json(url)
             except urllib.error.HTTPError as error:
-                if error.code in BLOCKED_STATUSES:
-                    raise _blocked(url, f"HTTP {error.code} {error.reason}") from error
+                if error.code in STOP_STATUSES:
+                    raise _blocked(url, f"HTTP {error.code} {error.reason}", error.code) from error
                 raise
-            except json.JSONDecodeError as error:
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 raise _blocked(url, "the body is not JSON (a block page?)") from error
+            _check_payload(url, payload)
+            return payload
 
     def download(self, url: str, destination: Path) -> tuple[str, int]:
         if not is_nse(url):
             return self._inner.download(url, destination)
-        with _Turn(url):
+        _require_clear()
+        with _Turn(url), _remembering_refusals():
             try:
                 digest, size = self._inner.download(url, destination)
             except urllib.error.HTTPError as error:
-                if error.code in BLOCKED_STATUSES:
-                    raise _blocked(url, f"HTTP {error.code} {error.reason}") from error
+                if error.code in STOP_STATUSES:
+                    raise _blocked(url, f"HTTP {error.code} {error.reason}", error.code) from error
                 raise
             _check_body(url, destination, size)
             return digest, size
@@ -374,7 +625,8 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
                 "another NSE host; we are not blocked. We do not follow redirects (that would "
                 "leave the host check behind), so point the caller at the new URL and run again."
             )
-        raise _blocked(req.full_url, f"HTTP {code} redirect to {newurl}, which we do not follow")
+        why = f"HTTP {code} redirect to {newurl}, which we do not follow"
+        raise _blocked(req.full_url, why, code)
 
 
 class _NseUrllibTransport(UrllibTransport):
@@ -490,7 +742,8 @@ def fetch(
     try:
         digest, size = transport.download(url, partial)
     except BaseException:
-        partial.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):  # a locked .part must not replace a refusal
+            partial.unlink(missing_ok=True)
         raise
     on_disk = hashlib.sha256(partial.read_bytes()).hexdigest()
     if on_disk != digest:

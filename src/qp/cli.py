@@ -62,6 +62,24 @@ def _data_dir() -> Path:
     return Path(data_dir)
 
 
+def _stop_if_nse_blocked(data_dir: Path) -> None:
+    """ADR 0017 clause 6 / ADR 0021: no NSE request while a refusal is in force."""
+    if reason := nse_web.block_reason(data_dir):
+        typer.echo(f"Blocked: {reason}", err=True)
+        typer.echo("Nothing was sent. To allow NSE requests again: qp data nse-clear", err=True)
+        raise typer.Exit(1)
+
+
+def _remember_nse_refusal(data_dir: Path, error: BaseException) -> None:
+    """A refusal (also one wrapped by the circular search) is stored for the next run."""
+    refusal = error if isinstance(error, nse_web.NseBlockedError) else error.__cause__
+    if isinstance(refusal, nse_web.NseBlockedError):
+        if warning := nse_web.remember_refusal(data_dir, refusal):
+            typer.echo(f"Blocked: {warning}", err=True)
+        else:
+            typer.echo("Blocked: recorded; clear with `qp data nse-clear`.", err=True)
+
+
 @history_app.command("download")
 def history_download() -> None:
     """Download TejHQ and NSEDATA4ME data files, pinned and hashed, into raw/third_party/.
@@ -116,6 +134,8 @@ def circulars_search(
     One request per year, paced at 4 a minute. Stops cleanly when the run's budget is spent
     (ADR 0017 allows 60): re-run with a later `--from-year` to continue.
     """
+    data_dir = _data_dir()
+    _stop_if_nse_blocked(data_dir)
     today = datetime.now(IST).date()
     last = to_year or today.year
     transport = nse_web.nse_transport()
@@ -154,6 +174,7 @@ def circulars_search(
         nse_web.NseMovedError,
         nse_web.NseBudgetError,
     ) as error:
+        _remember_nse_refusal(data_dir, error)
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     target = out or Path("docs/research") / f"p0-16-circular-candidates-{today.isoformat()}.md"
@@ -172,12 +193,14 @@ def fetch_files(
 ) -> None:
     """Fetch a short list of NSE files, one at a time (ADR 0017). Safe to run again."""
     data_dir = _data_dir()
+    _stop_if_nse_blocked(data_dir)
     entries = [
         s for line in listing.read_text(encoding="utf-8").splitlines() if (s := line.strip())
     ]
     try:
         result = nse_files.fetch_all(nse_web.nse_transport(), entries, data_dir, data_dir / into)
     except (nse_web.NseBlockedError, nse_web.NseMovedError, ValueError, OSError) as error:
+        _remember_nse_refusal(data_dir, error)
         typer.echo(f"STOPPED: {error}", err=True)
         raise typer.Exit(1) from error
     typer.echo(f"{len(result.saved)} held, {nse_web.requests_made()} requests")
@@ -703,6 +726,56 @@ def flags_data(
             typer.echo(f"unknown on {day}: {error}", err=True)
             raise typer.Exit(1) from error
         typer.echo(f"{in_force.height} flag rows in force on {day}")
+
+
+features_app = typer.Typer(help="Feature store (P1-01).", no_args_is_help=True)
+app.add_typer(features_app, name="features")
+
+
+@features_app.command("build")
+def features_build() -> None:
+    """Build the feature table for all research history (before the holdout)."""
+    import time  # noqa: PLC0415
+
+    from qp.data.corporate_actions import adjusted_prices, read_actions  # noqa: PLC0415
+    from qp.features.build import build_features  # noqa: PLC0415
+
+    data_dir = _data_dir()
+    history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
+    if not history_file.exists():
+        typer.echo(f"FAILED: no {history_file}: run `qp data security-master`", err=True)
+        raise typer.Exit(1)
+    try:
+        history = pl.read_parquet(history_file)
+        actions = read_actions(data_dir)
+    except (corporate_actions.ActionsError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    if history.is_empty():
+        typer.echo(f"FAILED: {history_file} is empty: renames would be lost", err=True)
+        raise typer.Exit(1)
+    started = time.perf_counter()
+
+    def adjust(prices: pl.DataFrame) -> pl.DataFrame:
+        return adjusted_prices(prices, actions, prices["date"].max(), history, keep_key=True)  # type: ignore[arg-type]
+
+    report = build_features(data_dir, adjust)
+    typer.echo(
+        f"{report.rows} rows, {report.symbols} symbols, {report.first_date}..{report.last_date}, "
+        f"{time.perf_counter() - started:.1f}s"
+    )
+
+
+@data_app.command("nse-clear")
+def nse_clear() -> None:
+    """Owner only: allow NSE requests again after a refusal (ADR 0021). Nothing else clears it."""
+    data_dir = _data_dir()
+    if reason := nse_web.block_reason(data_dir):
+        typer.echo(f"was blocked: {reason}")
+    if nse_web.clear_block(data_dir):
+        typer.echo("cleared: NSE requests are allowed again")
+    else:
+        typer.echo("NSE was not blocked; nothing to clear")
 
 
 if __name__ == "__main__":

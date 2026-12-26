@@ -8,8 +8,10 @@ time, 60 a run), imported with the same `update_day` the owner's hand downloads 
 What this step never does:
 - fail the run because NSE is unreachable, slow, has not published yet, or refused us: the broker's
   prices still serve the day and the next run tries again (a refusal is the exception: see below);
-- retry after a refusal. A 401, 403, 429 or 451 writes `nse_blocked.txt` and nothing more is sent
-  by any step until the owner deletes the file (ADR 0017 clause 6).
+- retry after a refusal. A 401, 403, 429 or 451 is recorded under `state/` and nothing more is sent
+  by any step until the owner runs `qp data nse-clear` (ADR 0017 clause 6, ADR 0021). Nothing
+  expires the block by itself. While it is in force the step still succeeds, and says so in the
+  run's result and alert, as the news step does.
 
 What it does fail on: a file that downloads but cannot be read, or that disagrees with a stored
 day. That is a data problem, not a network one.
@@ -39,6 +41,7 @@ from qp.data.update import INBOX, find_in_inbox, update_day
 log = logging.getLogger("qp.daily")
 
 Outcome = str  # "held", "imported", "not_published", "blocked" or "unavailable"
+NOTE_LENGTH: Final = 300  # as the news step cuts its own
 NAME: Final = "BhavCopy_NSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"
 
 
@@ -46,7 +49,7 @@ def _download(
     data_dir: Path, day: date, transport: Callable[[], Any], now: Callable[[], datetime]
 ) -> Outcome | None:
     """Put `day`'s file in the inbox. Returns why there is none, or None when it is there."""
-    if reason := nse_web.block_reason(data_dir):
+    if reason := nse_web.block_reason(data_dir, now()):
         log.warning("official bhavcopy %s not asked: NSE refused us earlier (%s)", day, reason)
         return "blocked"
     moment = now()
@@ -55,8 +58,9 @@ def _download(
     try:
         result = fetch_all(transport(), [NAME.format(day=day)], data_dir, data_dir / INBOX)
     except nse_web.NseBlockedError as error:
-        nse_web.record_block(data_dir, str(error), now().isoformat())
         log.warning("official bhavcopy %s: NSE refused us, nothing more is sent: %s", day, error)
+        if warning := nse_web.remember_refusal(data_dir, error, now()):
+            raise nse_web.NseRecordError(f"{warning} Refusal: {error}") from error
         return "blocked"
     except (
         urllib.error.URLError,  # includes HTTP errors other than the 404 handled by fetch_all
@@ -144,14 +148,19 @@ def step(
     previous_session: Callable[[date], date],
     transport: Callable[[], Any] = nse_web.nse_transport,
     now: Callable[[], datetime] = lambda: datetime.now(IST),
-) -> Callable[[date], None]:
-    """The daily-run step: the session before `session`, then `session` itself."""
+) -> Callable[[date], str | None]:
+    """The daily-run step: the session before `session`, then `session` itself. Returns a note
+    for the run's result when NSE has refused us, else None."""
 
-    def official_bhavcopy(session: date) -> None:
+    def official_bhavcopy(session: date) -> str | None:
         for day in (previous_session(session), session):
             outcome = ensure_official(data_dir, day, transport=transport, now=now)
             log.info("official bhavcopy %s: %s", day, outcome)
-            if outcome in ("blocked", "unavailable"):
+            if outcome == "blocked":
+                reason = nse_web.block_reason(data_dir, now())
+                return f"blocked, `qp data nse-clear` to retry ({reason})"[:NOTE_LENGTH]
+            if outcome == "unavailable":
                 break  # nothing more is asked of NSE this run, the network may be down
+        return None
 
     return official_bhavcopy
