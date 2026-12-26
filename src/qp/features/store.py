@@ -7,22 +7,29 @@ feature_name, value, version, as_of (UTC timestamp, see `qp.features.compute`).
 `date` means 00:00 IST of that day, i.e. the decision taken before that day's open, so the close
 of the previous session is visible and that day's own close is not. Rows are returned only when
 `as_of <= asof`. When unsure, pass the date: it lags by a day.
+
+`FeatureView.open` refuses a table built by another `FEATURE_VERSION`: the same feature name means
+something else there. Rebuild with `qp features build`.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
 import polars as pl
 
-from qp.features.compute import CLOSE_KNOWN, IST_OFFSET
+from qp.features.compute import CLOSE_KNOWN, FEATURE_VERSION, IST_OFFSET
 
 FOLDER = "features"
 
 
 class AsOfError(ValueError):
     """An as_of that is naive, or a feature stamped before it could be known."""
+
+
+class FeatureVersionError(ValueError):
+    """The stored table was built by another version of the feature definitions."""
 
 
 def _bound(asof: date | datetime) -> datetime:
@@ -76,7 +83,14 @@ class FeatureView:
             raise FileNotFoundError(
                 f"no feature files in {data_dir / FOLDER}: run `qp features build`"
             )
-        return cls(pl.scan_parquet(files))
+        frame = pl.scan_parquet(files)
+        found = frame.select(pl.col("version").unique()).collect()["version"].to_list()
+        if found != [FEATURE_VERSION]:
+            raise FeatureVersionError(
+                f"features in {data_dir / FOLDER} are version {sorted(map(str, found))}, this code "
+                f"needs {FEATURE_VERSION}: run `qp features build`"
+            )
+        return cls(frame)
 
     def _known(self, asof: date | datetime) -> pl.LazyFrame:
         return self._frame.filter(
@@ -87,11 +101,22 @@ class FeatureView:
         """Every row with `as_of <= asof` (see the module docstring for what a date means)."""
         return self._known(asof).collect()
 
-    def latest(self, asof: date | datetime) -> pl.DataFrame:
-        """The newest known row per symbol and feature."""
+    def latest(self, asof: date | datetime, *, max_age: timedelta | None = None) -> pl.DataFrame:
+        """The newest known row per symbol and feature, HOWEVER OLD unless `max_age` is given.
+
+        A feature that is absent today (the share stopped trading, left EQ, or its window is null
+        over a gap or a jump) is answered with its last value, which may be years old. With
+        `max_age`, rows whose `as_of` is more than that before `asof` are left out: calendar time,
+        so allow for weekends and holidays (10 days covers any). Or compare the returned `date`.
+        """
+        rows = self._known(asof)
+        if max_age is not None:
+            if max_age < timedelta(0):
+                raise ValueError(f"max_age must not be negative: {max_age}")
+            oldest = _bound(asof) - max_age
+            rows = rows.filter(pl.col("as_of") >= pl.lit(oldest, dtype=pl.Datetime("us", "UTC")))
         return (
-            self._known(asof)
-            .sort("date")
+            rows.sort("date")
             .group_by("symbol", "feature_name", maintain_order=True)
             .last()
             .select("symbol", "date", "feature_name", "value", "version", "as_of")
