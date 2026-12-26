@@ -129,15 +129,23 @@ class FeatureView:
         feature_names: Collection[str] | None = None,
         max_age: timedelta | None = None,
     ) -> pl.DataFrame:
-        """The newest known row per symbol and feature, HOWEVER OLD unless `max_age` is given.
+        """What is current at `asof`: the rows of the newest session known then, and no others.
 
-        A feature that is absent today (the share stopped trading, left EQ, or its window is null
-        over a gap or a jump) is answered with its last value, which may be years old. With
-        `max_age`, rows whose `as_of` is more than that before `asof` are left out: calendar time,
-        so allow for weekends and holidays (10 days covers any). Or compare the returned `date`.
+        A feature that is absent on that session (the share did not trade, left EQ, or its window
+        is null over a gap or a jump) is absent here: its value from before the gap or the jump is
+        not a current one. The session is the newest `date` among ALL known rows, whatever
+        `symbols` and `feature_names` ask for, so a share that stopped trading does not look
+        current when it is asked for alone. It is the newest session of the TABLE: if the table was
+        not rebuilt since, compare the returned `date` with the session you expect.
+
+        `max_age` asks for older values on purpose: the newest row per symbol and feature whose
+        `as_of` is at most that long (calendar time) before `asof`, each with its own `date`.
         """
         rows = self._known(asof, symbols, feature_names)
-        if max_age is not None:
+        if max_age is None:
+            newest = self._known(asof, None, None).select(pl.col("date").max()).collect().item()
+            rows = rows.filter(pl.col("date") == pl.lit(newest, dtype=pl.Date))
+        else:
             if max_age < timedelta(0):
                 raise ValueError(f"max_age must not be negative: {max_age}")
             oldest = _bound(asof) - max_age

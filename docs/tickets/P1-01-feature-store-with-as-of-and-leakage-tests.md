@@ -34,7 +34,7 @@ Features are computed once, stored with the time they were known, and can't leak
 - Real data, v1 (2005-01-03..2024-12-31): 72,035,503 rows, 3,697 EQ symbols, 16 s, no duplicate
   (symbol, date, feature_name). Replaced by v2 below.
 
-## Review fixes (PR #35), feature version v2
+## Review fixes (PR #35), feature versions v2 and v3
 
 - **BE/BZ days.** v1 kept only EQ rows, so days a share traded in BE or BZ vanished and "12 months"
   stretched over them. Windows now run on EQ + BE + BZ; only EQ days give rows. The split and bonus
@@ -49,16 +49,37 @@ Features are computed once, stored with the time they were known, and can't leak
   is within 5% of a clean split or bonus ratio (WIPRO 2005-08-22). ADV is kept (rupees traded). The
   `inferred` rows themselves are not used: that status needs the next day's close (a jump that
   reverses is spared), which would leak. The same-day rule catches all 547 `inferred` jumps and 358
-  that reversed the next day. Cost: a real one-day halving or doubling is nulled as well. Jumps
-  that are no clean ratio (demergers, rights) are NOT caught.
-- **Version.** `v1` -> `v2`. `FeatureView.open` refuses a table of another version, so the v1 table
-  in the data folder must be rebuilt with `qp features build` before anything reads it.
+  that reversed the next day. Cost: a real one-day halving or doubling is nulled as well.
+- **Split and bonus together (v3).** v2 missed them: ITC 2005-09-21 (x0.073) and GUJAMBCEM
+  2005-06-20 (x0.131) kept false returns. Any one-day fall below x0.22, or the mirror-image rise, is
+  now a jump whatever its ratio. That is 35 more moves (36 at x0.225, where SATYAMCOMP 2009-01-07,
+  a real crash, begins); all 35 look like splits, unit splits, demergers or payouts, judged from the
+  prices, not from filings. The x0.22 was chosen by looking at these prices. A grid of combined
+  ratios was tried and dropped: at 5% it misses ITC and hits falls that look real (GTL 2011-06-20).
+- **Still NOT caught:** actions milder than x0.22 that are no clean ratio or move the price by less
+  than 40%: a 1:2 bonus alone (x0.67), a 5:1 split on a day the share rises 15% (OCL 2005-08-02,
+  x0.230), most demergers and rights. Their windows hold a false return.
+- **Version.** `v1` -> `v2` -> `v3`. `FeatureView.open` refuses a table of another version, so an
+  older table in the data folder must be rebuilt with `qp features build` before anything reads it.
 - **Renames.** `qp features build` stops with exit 1 if `symbol_history.parquet` is missing or empty.
   End-to-end rename tests cover the build and the command.
 - **Swap.** If moving the new table in fails, the old one is put back; if the process is killed
   between the two renames, the next build puts it back first.
-- **`latest()`** takes an optional `max_age`. Without it a value may be years old, and an absent
-  value (gap, jump, share left EQ) is answered with the last one before it.
+- **`latest()`** returns only rows of the newest session known at `asof`, taken from all known rows,
+  not from the symbols or features asked for. Before, a value from before a gap or jump was served
+  as current: `latest(2020-03-23)` gave NIFTYBEES a 200-day distance of 2019-12-18, and 330 such
+  values for 52 shares that traded EQ in that session; now 0. Older values need an explicit
+  `max_age`. `latest()` and `at()` also take the `symbols` and `feature_names` filters of P1-02.
+  Known limit: after the two gold-ETF Sunday sessions, `latest()` holds only those ETFs (7 and 14)
+  until the next close, so a strategy has no view for that one decision.
+- **One build at a time.** `features.lock` in the data folder; a second build stops with exit 1. The
+  staged files are counted per year against what was computed before the swap; on a difference, or
+  with no rows at all, the old table stays.
+
+v3 on real data: 69,647,721 rows, 3,697 symbols, 29 s, peak memory 3.8 GB. Against v2: 31,110 rows of
+39 symbols dropped, none added, none changed. Checks: 83,699 values recomputed by a separate
+plain-Python script, 0 mismatches; a build on prices cut at 2013-08-30 equals the full build on all
+24,149,924 rows up to that day.
 
 v2 on real data (2005-01-03..2024-12-31, built in a temporary folder, 4 threads): 69,678,831 rows,
 3,697 symbols, 36-40 s, no duplicates. Peak memory 3.2-3.9 GB (v1 on the same run: 28 s, 3.1 GB),
