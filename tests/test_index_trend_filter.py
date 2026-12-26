@@ -199,6 +199,98 @@ def test_an_unapplied_split_of_the_risk_off_etf_gives_no_view() -> None:
     assert _held(IndexTrendFilter(), view, known_after(_day(310))) is None
 
 
+def _pair(on: dict[int, float], off: dict[int, float], sessions: int) -> FeatureView:
+    """Both ETFs, each from its own closes by session, with the market open on every session."""
+    rows = [(symbol, i, c) for symbol, path in ((ON, on), (OFF, off)) for i, c in path.items()]
+    frame = pl.DataFrame(
+        {
+            "symbol": [symbol for symbol, _, _ in rows],
+            "date": [_day(i) for _, i, _ in rows],
+            "adj_close": [close for _, _, close in rows],
+            "turnover": [1e6] * len(rows),
+        }
+    )
+    return FeatureView(compute_features(frame, [_day(i) for i in range(sessions)]))
+
+
+def _sampled(first: int, end: int) -> list[int]:
+    """Sessions `first` to `end` - 1: the changes happen at the edges and a month (21) or two after
+    the start, so those are all taken, and every 20th in between."""
+    near = {first, first + 1, *range(first + 18, first + 24), *range(first + 40, first + 44)}
+    return sorted({i for i in near | {end - 2, end - 1} | set(range(first, end, 20)) if i < end})
+
+
+def _path(closes: list[float], *missing: int) -> dict[int, float]:
+    return {i: c for i, c in enumerate(closes) if i not in missing}
+
+
+# 0.1 and 0.5 leave the store without price features for a month; 2/3 is under its threshold
+@pytest.mark.parametrize("factor", [0.1, 0.5, 2 / 3])
+@pytest.mark.parametrize("at", [100, 300])
+def test_a_risk_off_split_blocks_as_long_as_a_risk_on_split(factor: float, at: int) -> None:
+    n = 600
+    view = _pair(_path(_trend(n)), _path(_split([1000.0] * n, at, factor)), n)
+    strategy = IndexTrendFilter()
+    blocked = _sampled(max(at, 252), at + 252)
+    days = [*range(252, at, 10), *blocked, *_sampled(at + 252, n)]
+    held = {i: _held(strategy, view, known_after(_day(i))) for i in days}
+    assert [i for i, h in held.items() if h is None] == blocked
+    assert {h for h in held.values() if h is not None} == {ON}
+
+
+@pytest.mark.parametrize("second", [301, 310, 320, 321, 322])
+@pytest.mark.parametrize("etf", [ON, OFF])
+def test_a_small_split_in_the_month_after_a_clean_one_is_not_hidden(etf: str, second: int) -> None:
+    n = 640
+    broken = _split(_split(_trend(n), 300, 0.1), second, 2 / 3)
+    paths = {ON: _path(_trend(n)), OFF: _path([1000.0] * n), etf: _path(broken)}
+    view = _pair(paths[ON], paths[OFF], n)
+    strategy = IndexTrendFilter()
+    for i in _sampled(300, second + 252):
+        assert _held(strategy, view, known_after(_day(i))) is None, i
+    # it may be seen only when it leaves the 1-month return, a month late
+    assert _held(strategy, view, known_after(_day(second + 252 + 21))) == ON
+
+
+@pytest.mark.parametrize("etf", [ON, OFF])
+@pytest.mark.parametrize("factor", [0.1, 2 / 3, 1.0])
+def test_a_gap_the_store_does_not_bridge_gives_no_view(etf: str, factor: float) -> None:
+    # sessions 300-302 have no row, so no 1-month return can show what happened over them
+    n = 600
+    broken = _path(_split(_trend(n), 303, factor), 300, 301, 302)
+    paths = {ON: _path(_trend(n)), OFF: _path([1000.0] * n), etf: broken}
+    view = _pair(paths[ON], paths[OFF], n)
+    strategy = IndexTrendFilter()
+    for i in _sampled(303, 303 + 252):
+        assert _held(strategy, view, known_after(_day(i))) is None, i
+    assert _held(strategy, view, known_after(_day(n - 1))) == ON
+
+
+@pytest.mark.parametrize("etf", [ON, OFF])
+def test_one_missing_session_is_not_a_jump(etf: str) -> None:
+    n = 340
+    paths = {ON: _path(_trend(n)), OFF: _path([1000.0] * n)}
+    del paths[etf][300]
+    view = _pair(paths[ON], paths[OFF], n)
+    for i in range(301, n):
+        assert _held(IndexTrendFilter(), view, known_after(_day(i))) == ON, i
+
+
+def test_no_view_when_the_risk_on_etf_has_no_row_for_the_newest_session() -> None:
+    n = 300
+    view = _pair(_path(_trend(n), n - 1), _path([1000.0] * n), n)
+    assert _held(IndexTrendFilter(), view, known_after(_day(n - 2))) == ON
+    assert _held(IndexTrendFilter(), view, known_after(_day(n - 1))) is None
+
+
+def test_a_new_risk_off_etf_does_not_block_the_signal() -> None:
+    n = 300
+    new = {i: 1000.0 for i in range(270, n)}
+    view = _pair(_path(_trend(n)), new, n)
+    for i in range(270, n):
+        assert _held(IndexTrendFilter(), view, known_after(_day(i))) == ON, i
+
+
 def test_a_crash_the_size_of_the_market_wide_limit_is_still_a_signal() -> None:
     # NSE halts trading for the day at a 20 percent index move: a real fall must switch to risk off
     closes = [100.0] * 300 + [80.0]

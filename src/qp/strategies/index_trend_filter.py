@@ -6,14 +6,16 @@ comparisons are strict: exactly on the average with a zero return is risk-off.
 
 Output: one row for each of the two ETFs that is in `universe`; `score` 1.0 for the one to hold and
 0.0 for the other, `confidence` 1.0 (a fixed rule). No rows means the trend is unknown: warm-up, no
-data, a value that is not finite, features older than `MAX_STALE_DAYS`, or a suspicious jump.
+data, a value that is not finite, features older than `MAX_STALE_DAYS` or than the newest session
+stored, or a suspicious jump.
 
 Suspicious jump: the features are built from adjusted prices, so a split that is not in the applied
 corporate actions looks like a crash and corrupts the signal for up to a year. A one-day move of
-either ETF beyond `MAX_DAILY_LOG_MOVE` inside the signal's window therefore gives no view. It is
-read from the stored features and not from the corporate-action table: a `FeatureView` is all a
-strategy may see, it is point in time, and the jump is gone from it once the split is applied and
-the features are rebuilt.
+either ETF beyond `MAX_DAILY_LOG_MOVE` inside the signal's window therefore gives no view. So does a
+hole in its 1-month return: the store leaves price features out over a clean split-like jump and
+over missing sessions. Both are read from the stored features and not from the corporate-action
+table: a `FeatureView` is all a strategy may see, it is point in time, and the jump is gone from it
+once the split is applied and the features are rebuilt.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from pathlib import Path
 
 import polars as pl
 
-from qp.features.compute import MONTH
+from qp.features.compute import MONTH, missing_allowed
 from qp.features.store import FeatureView
 from qp.strategies.base import SIGNAL_SCHEMA, Role, StrategyConfigError, load_strategy_config
 
@@ -89,7 +91,7 @@ class IndexTrendFilter:
             return None
         if (asof.astimezone(_IST).date() - rows["date"][0]).days > MAX_STALE_DAYS:
             return None
-        if not rows["value"].is_finite().fill_null(False).all():
+        if not rows.select(_finite("value").all()).item():
             return None
         if self._has_jump(asof, features, rows["date"][0]):
             return None
@@ -97,31 +99,59 @@ class IndexTrendFilter:
 
     def _has_jump(self, asof: datetime, features: FeatureView, session: date) -> bool:
         """Whether either ETF has a suspicious jump in the window that ends on `session`. True too
-        when the risk-on ETF's window cannot be checked.
+        when that cannot be checked, or when `session` is not the newest one either ETF has.
 
         Daily returns are not stored. The day-to-day change of the log 1-month return is today's
         return minus the one `MONTH` sessions ago, so a jump shows on its own day and again, with
         the opposite sign, `MONTH` sessions later. That echo is dropped by adding back the change it
-        repeats. At the start of a history only the echo is visible, and it counts as the jump.
+        repeats. An echo whose jump was not visible counts as the jump.
+
+        The store leaves out the 1-month return over a clean split-like jump and over missing
+        sessions, so a hole in it is a jump too. `adv_20d` is still stored then, so it shows the
+        sessions. The last `MONTH` sessions of a hole still look back over its cause: the newest
+        cause is `MONTH - 1` sessions before the end of the hole, or at its start if it is shorter.
         """
-        change = pl.col("log").diff().over("symbol")
-        repeated = pl.col("change").shift(MONTH).over("symbol").fill_null(0.0)
-        moves = (
-            features.at(asof, symbols=self.symbols, feature_names=["ret_1m"])
+        names = ["ret_1m", "adv_20d", self._ma_feature, self._return_feature]
+        # polars orders NaN above every number, so a return of -100% or less is a jump as well
+        value = pl.col("value").filter((pl.col("feature_name") == "ret_1m") & _finite("value"))
+        rows = (
+            features.at(asof, symbols=self.symbols, feature_names=names)
+            .group_by("symbol", "date")
+            .agg(value.first().log1p().alias("log"))
             .sort("symbol", "date")
-            # NaN compares as larger than any number, so a value that is not finite is a jump
-            .with_columns(pl.col("value").fill_null(float("nan")).log1p().alias("log"))
-            .with_columns(change.alias("change"))
             .with_columns(
+                pl.col("log").diff().over("symbol").alias("change"),
+                # the first `MONTH` sessions of a history have no 1-month return
                 (
-                    (pl.col("change").abs() > MAX_DAILY_LOG_MOVE)
-                    & ((pl.col("change") + repeated).abs() > MAX_DAILY_LOG_MOVE)
-                ).alias("jump")
+                    pl.col("log").is_null()
+                    & (
+                        (pl.col("log").is_not_null().cum_sum().over("symbol") > 0)
+                        | (pl.int_range(pl.len()).over("symbol") >= MONTH)
+                    )
+                ).alias("hole"),
             )
         )
-        dates = moves.filter(pl.col("symbol") == self.risk_on)["date"]
-        # the first `MONTH` sessions of a history have no 1-month return
-        if dates.len() <= self._window - MONTH or dates[-1] != session:
+        repeated = pl.col("change").shift(MONTH).over("symbol").fill_null(0.0)
+        hole_before = pl.col("hole").shift(1).over("symbol").fill_null(False)
+        hole_after = pl.col("hole").shift(1 - MONTH).over("symbol").fill_null(False)
+        jumps = rows.filter(
+            (
+                (pl.col("change").abs() > MAX_DAILY_LOG_MOVE)
+                & ((pl.col("change") + repeated).abs() > MAX_DAILY_LOG_MOVE)
+            )
+            | (pl.col("hole") & (~hole_before | hole_after))
+            | (pl.col("date").diff().over("symbol") > timedelta(days=MAX_STALE_DAYS))
+        )
+        dates = rows.filter(pl.col("symbol") == self.risk_on)["date"]
+        if dates.len() <= self._window - MONTH or session != rows["date"].max():
+            return True
+        # after a jump over missing sessions the store has no row at all for about a month
+        other = rows.filter(pl.col("symbol") == self.risk_off)["date"]
+        if other.len() and (dates > other[-1]).sum() > missing_allowed(MONTH):
             return True
         start = dates[-min(self._window, dates.len())]
-        return bool(moves.filter(pl.col("date") >= start)["jump"].any())
+        return bool((jumps["date"] >= start).any())
+
+
+def _finite(column: str) -> pl.Expr:
+    return pl.col(column).is_finite().fill_null(False)

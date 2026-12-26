@@ -53,8 +53,10 @@ owner check them against a chart.
 Review fix (2026-12-26): the strategy gives no view while a one-day move of either ETF beyond 0.30
 in log terms (-26% / +35%) is inside the signal's window, or when a feature value is not finite.
 The jump is derived from the stored `ret_1m` through `FeatureView`, so it is point in time and
-clears once the split is applied and the features are rebuilt. On the stored data, every session
-2005-2024: no view on the 252 sessions 2019-12-19..2020-12-18, all other sessions unchanged, and no
+clears once the split is applied and the features are rebuilt. Feature v2 leaves the price features
+out over a clean split-like jump and over missing sessions, so a hole in `ret_1m` counts as a jump,
+and the trend must be from the newest stored session. On v2 features (built outside `qp-data`), every
+session 2005-2024: no view on the 252 sessions 2019-12-19..2020-12-18, all other sessions unchanged, and no
 remaining view differs from the one with the split applied in memory. This stops the false signal;
 it does not close the real-data check. Not caught: a bonus of 1:3 or smaller.
 
