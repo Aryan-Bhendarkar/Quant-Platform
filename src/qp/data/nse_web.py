@@ -23,9 +23,10 @@ Three things are deliberate, because each was a way the limit could have been de
   "going through nse_web".
 - **A refusal is a stop, including an HTTP 200 refusal.** NSE serves its interstitial and
   "resource not found" pages as HTML with status 200, so a body that is too small, or that does
-  not start with the magic bytes its extension promises, or JSON that does not parse, raises
-  `NseBlockedError` as well. Redirects are refused outright rather than followed, because a
-  followed redirect leaves the host check behind.
+  not start with the magic bytes its extension promises, or HTML served for a text file, or JSON
+  that does not decode, does not parse or only says "denied", raises `NseBlockedError` as well.
+  Redirects are refused outright rather than followed, because a followed redirect leaves the
+  host check behind.
 
 `NseBlockedError` must not be caught and retried. A block is not transient: stop the run, write
 it under "Blocked" in `docs/HANDOFF.md`, and let the owner fetch the file by hand.
@@ -80,6 +81,23 @@ BLOCKED_STATUSES: Final = frozenset({401, 403, 429, 451})
 # The smallest real file seen so far is a 176 KB circular PDF.
 MIN_BODY_BYTES: Final = 2048
 MAGIC_BYTES: Final = {".pdf": b"%PDF", ".zip": b"PK\x03\x04", ".xlsx": b"PK\x03\x04"}
+# urllib raises these as plain HTTP errors when it cannot build a target (no Location header, or
+# an odd scheme), so `_NoRedirects` never sees them. We asked for a file and were sent nowhere.
+REDIRECT_STATUSES: Final = frozenset({301, 302, 303, 307, 308})
+STOP_STATUSES: Final = BLOCKED_STATUSES | REDIRECT_STATUSES
+# Text files have no magic bytes, so for these a body that opens with an HTML tag is the block page.
+# A short allowlist on purpose: some .xls files are HTML tables, and an .html page may be wanted.
+TEXT_SUFFIXES: Final = frozenset({".csv", ".txt", ".dat", ".json"})
+HTML_START: Final = re.compile(
+    rb"(?:\xef\xbb\xbf)?\s*<(?:!--|(?:!doctype\s+html|html|head|body|script)\b)", re.IGNORECASE
+)
+# A denial served as JSON with status 200: an error field that says so, in an object with no rows.
+DENIAL_KEYS: Final = frozenset({"message", "msg", "error", "detail", "reason", "title"})
+DENIAL_TEXT: Final = re.compile(
+    r"\b(?:(?:access|request|permission)\s+(?:is\s+|was\s+|has\s+been\s+)?(?:denied|blocked)"
+    r"|forbidden|unauthori[sz]ed|too\s+many\s+requests|rate\s+limit|captcha)\b",
+    re.IGNORECASE,
+)
 
 RAW_SUBDIR: Final = "nse"
 # A cached file name is often NSE's own `circFilename`: remote, untrusted, and used as a
@@ -121,9 +139,9 @@ USER_AGENT: Final = _user_agent()
 class NseBlockedError(Exception):
     """NSE refused the request. Do not retry, back off or change headers: stop and tell the owner.
 
-    Raised for HTTP 401, 403, 429 and 451, for a redirect, and for a status-200 body that is not
-    what was asked for (ADR 0017 clause 6). Callers may add context, but must never treat it as
-    transient.
+    Raised for HTTP 401, 403, 429 and 451, for a redirect (except `NseMovedError`), and
+    for a status-200 body that is not what was asked for (ADR 0017 clause 6). Callers may add
+    context, but must never treat it as transient.
     """
 
     def __init__(self, message: str = "", *, host: str = "", status: int | None = None) -> None:
@@ -507,13 +525,32 @@ def _check_body(url: str, destination: Path, size: int) -> None:
     as small HTML documents with status 200, so size and magic bytes decide, not the status."""
     if size < MIN_BODY_BYTES:
         raise _blocked(url, f"the body is {size} bytes, below {MIN_BODY_BYTES} (a block page?)")
-    expected = MAGIC_BYTES.get(Path(urlsplit(url).path).suffix.lower())
+    suffix = Path(urlsplit(url).path).suffix.lower()
+    if suffix in TEXT_SUFFIXES:
+        with destination.open("rb") as handle:
+            if HTML_START.match(handle.read(MIN_BODY_BYTES)):
+                raise _blocked(
+                    url, f"the body is an HTML page, not a {suffix} file (a block page?)"
+                )
+    expected = MAGIC_BYTES.get(suffix)
     if expected is None:
         return
     with destination.open("rb") as handle:
         start = handle.read(len(expected))
     if start != expected:
         raise _blocked(url, f"the body does not begin with {expected!r} (HTML instead of a file?)")
+
+
+def _check_payload(url: str, payload: Any) -> None:
+    """Refuse a JSON denial such as {"message": "Access Denied"}. Only an object that carries no
+    rows or nested data can be one, so an answer with content is never refused."""
+    if not isinstance(payload, dict) or any(
+        isinstance(value, dict | list) and value for value in payload.values()
+    ):
+        return
+    for key, value in payload.items():
+        if key.lower() in DENIAL_KEYS and isinstance(value, str) and DENIAL_TEXT.search(value):
+            raise _blocked(url, f"the body is a JSON denial ({value[:100]!r})")
 
 
 class ThrottledTransport:
@@ -534,13 +571,15 @@ class ThrottledTransport:
         _require_clear()
         with _Turn(url), _remembering_refusals():
             try:
-                return self._inner.get_json(url)
+                payload = self._inner.get_json(url)
             except urllib.error.HTTPError as error:
-                if error.code in BLOCKED_STATUSES:
+                if error.code in STOP_STATUSES:
                     raise _blocked(url, f"HTTP {error.code} {error.reason}", error.code) from error
                 raise
-            except json.JSONDecodeError as error:
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 raise _blocked(url, "the body is not JSON (a block page?)") from error
+            _check_payload(url, payload)
+            return payload
 
     def download(self, url: str, destination: Path) -> tuple[str, int]:
         if not is_nse(url):
@@ -550,7 +589,7 @@ class ThrottledTransport:
             try:
                 digest, size = self._inner.download(url, destination)
             except urllib.error.HTTPError as error:
-                if error.code in BLOCKED_STATUSES:
+                if error.code in STOP_STATUSES:
                     raise _blocked(url, f"HTTP {error.code} {error.reason}", error.code) from error
                 raise
             _check_body(url, destination, size)
@@ -586,7 +625,8 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
                 "another NSE host; we are not blocked. We do not follow redirects (that would "
                 "leave the host check behind), so point the caller at the new URL and run again."
             )
-        raise _blocked(req.full_url, f"HTTP {code} redirect to {newurl}, which we do not follow")
+        why = f"HTTP {code} redirect to {newurl}, which we do not follow"
+        raise _blocked(req.full_url, why, code)
 
 
 class _NseUrllibTransport(UrllibTransport):

@@ -10,7 +10,8 @@ What this step never does:
   prices still serve the day and the next run tries again (a refusal is the exception: see below);
 - retry after a refusal. A 401, 403, 429 or 451 is recorded under `state/` and nothing more is sent
   by any step until the owner runs `qp data nse-clear` (ADR 0017 clause 6, ADR 0021). Nothing
-  expires the block by itself.
+  expires the block by itself. While it is in force the step still succeeds, and says so in the
+  run's result and alert, as the news step does.
 
 What it does fail on: a file that downloads but cannot be read, or that disagrees with a stored
 day. That is a data problem, not a network one.
@@ -40,6 +41,7 @@ from qp.data.update import INBOX, find_in_inbox, update_day
 log = logging.getLogger("qp.daily")
 
 Outcome = str  # "held", "imported", "not_published", "blocked" or "unavailable"
+NOTE_LENGTH: Final = 300  # as the news step cuts its own
 NAME: Final = "BhavCopy_NSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"
 
 
@@ -146,14 +148,19 @@ def step(
     previous_session: Callable[[date], date],
     transport: Callable[[], Any] = nse_web.nse_transport,
     now: Callable[[], datetime] = lambda: datetime.now(IST),
-) -> Callable[[date], None]:
-    """The daily-run step: the session before `session`, then `session` itself."""
+) -> Callable[[date], str | None]:
+    """The daily-run step: the session before `session`, then `session` itself. Returns a note
+    for the run's result when NSE has refused us, else None."""
 
-    def official_bhavcopy(session: date) -> None:
+    def official_bhavcopy(session: date) -> str | None:
         for day in (previous_session(session), session):
             outcome = ensure_official(data_dir, day, transport=transport, now=now)
             log.info("official bhavcopy %s: %s", day, outcome)
-            if outcome in ("blocked", "unavailable"):
+            if outcome == "blocked":
+                reason = nse_web.block_reason(data_dir, now())
+                return f"blocked, `qp data nse-clear` to retry ({reason})"[:NOTE_LENGTH]
+            if outcome == "unavailable":
                 break  # nothing more is asked of NSE this run, the network may be down
+        return None
 
     return official_bhavcopy

@@ -5,19 +5,25 @@ what is under the data folder. The clock is injected; nothing sleeps; nothing re
 A refusal never expires: only `clear_block` (`qp data nse-clear`) ends it.
 """
 
+import io
 import json
 import os
+import urllib.error
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+import duckdb
 import pytest
 from typer.testing import CliRunner
 
+from pipelines.daily import RunContext, run_daily
 from pipelines.news import news_job
+from pipelines.steps import Step
 from qp.cli import app
 from qp.data import nse_circulars
 from qp.data import nse_web as web
 from qp.data import official_bhavcopy as official
+from qp.data.calendar import IST, NseCalendar
 from qp.data.nse_web import NseBlockedError
 from qp.llm import claude
 
@@ -615,6 +621,235 @@ def test_a_not_sent_error_is_recorded_when_nothing_is_on_disk(tmp_path: Path) ->
         web.require_not_blocked(tmp_path)
     assert web.remember_refusal(tmp_path, caught.value) is None
     assert (tmp_path / STATE).exists()  # now the next run knows too
+
+
+# --- a refusal that does not look like one (PR #36 review) ---------------------------------------
+
+JSON_URL = "https://www.nseindia.in/api/x"
+CSV_URL = "https://nsearchives.nseindia.in/content/equities/x.csv"
+CSV = b"SYMBOL,NAME OF COMPANY\n" + b"AAA,<html> is only text in this cell\n" * 100
+HTML = b"<!DOCTYPE html><html><body>Access Denied</body></html>" + b" " * 4000
+
+
+class _Answer:
+    """The real urllib transport with its opener replaced: NSE's bytes, our own parsing."""
+
+    def __init__(self, body: bytes = b"", error: Exception | None = None) -> None:
+        self.body, self.error, self.calls = body, error, 0
+
+    def open(self, request: object, timeout: float) -> io.BytesIO:
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return io.BytesIO(self.body)
+
+    def transport(self) -> web.ThrottledTransport:
+        inner = web._NseUrllibTransport()
+        inner.opener = self  # type: ignore[assignment,misc]
+        return web.ThrottledTransport(inner)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<html>Accès refusé</html>".encode("latin-1"),  # not valid UTF-8
+        b"\xff\xfe<html>\n",  # says UTF-16, but holds an odd number of bytes
+    ],
+)
+def test_a_block_page_that_is_not_utf8_stops_this_run_and_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float], body: bytes
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    first = _Answer(body)
+    with pytest.raises(NseBlockedError, match="not JSON"):
+        first.transport().get_json(JSON_URL)
+    with pytest.raises(web.NseNotSentError):  # the same run
+        first.transport().get_json(JSON_URL)
+    assert first.calls == 1
+    assert (tmp_path / STATE).exists()
+
+    web.forget_refusal_in_memory()  # the next scheduled run is a new process
+    second = _Answer(b"[]")
+    with pytest.raises(web.NseNotSentError):
+        second.transport().get_json(JSON_URL)
+    assert second.calls == 0
+
+
+@pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf", b"\r\n  ", b"<!-- edge -->"])
+def test_a_big_html_page_served_for_a_csv_is_a_recorded_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float], prefix: bytes
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    with pytest.raises(NseBlockedError, match="HTML"):
+        web.fetch(_Answer(prefix + HTML).transport(), CSV_URL, tmp_path)
+    assert (tmp_path / STATE).exists()
+    assert web.cached(tmp_path, "x.csv") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "body"),
+    [
+        (CSV_URL, CSV),
+        (CSV_URL, b"\xef\xbb\xbf" + CSV),
+        (CSV_URL, b"<TICKER>,<DATE>\n" + CSV),
+        ("https://nsearchives.nseindia.in/content/x.xls", HTML),  # some .xls files are HTML tables
+        ("https://www.nseindia.in/content/page.html", HTML),  # a page that was asked for
+    ],
+)
+def test_a_real_file_is_not_mistaken_for_a_block_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float], url: str, body: bytes
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    assert web.fetch(_Answer(body).transport(), url, tmp_path).read_bytes() == body
+    assert web.block_reason(tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"message": "Access Denied"},
+        {"error": "Forbidden", "statusCode": 403, "data": []},
+        {"Message": "Too many requests, try later"},
+        {"error": "Unauthorized"},
+    ],
+)
+def test_a_json_denial_is_a_recorded_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    paced: list[float],
+    payload: dict[str, object],
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    with pytest.raises(NseBlockedError, match="JSON denial"):
+        _Answer(json.dumps(payload).encode()).transport().get_json(JSON_URL)
+    assert (tmp_path / STATE).exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {},
+        {"data": [], "fromDate": "01-01-2026"},
+        {"message": "No data found"},
+        {"message": "Access Denied", "data": [{"sub": "a row"}]},  # it carries rows: not a denial
+        {"sub": "Access denied to members: circular"},  # a subject, not an error field
+        [{"message": "Access Denied"}],
+    ],
+)
+def test_an_ordinary_json_answer_is_not_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float], payload: object
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    assert _Answer(json.dumps(payload).encode()).transport().get_json(JSON_URL) == payload
+    assert web.block_reason(tmp_path) is None
+
+
+@pytest.mark.parametrize("method", ["get_json", "download"])
+def test_a_redirect_urllib_could_not_follow_is_a_recorded_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float], method: str
+) -> None:
+    # A 302 with no Location (or an odd scheme) never reaches `_NoRedirects`: it is an HTTPError.
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    error = urllib.error.HTTPError(FILE_URL, 302, "Found", {}, None)  # type: ignore[arg-type]
+    args = (FILE_URL,) if method == "get_json" else (FILE_URL, tmp_path / "x.pdf")
+    with pytest.raises(NseBlockedError, match="302"):
+        getattr(_Answer(error=error).transport(), method)(*args)
+    assert json.loads((tmp_path / STATE).read_text(encoding="utf-8"))["status"] == 302
+
+
+def test_an_off_site_redirect_is_recorded_with_its_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float]
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+
+    class Redirecting(_Answer):
+        def open(self, request: object, timeout: float) -> io.BytesIO:
+            web._NoRedirects().redirect_request(
+                request,  # type: ignore[arg-type]
+                None, 302, "Found", {}, "https://captcha.example.net/x",
+            )  # fmt: skip
+            raise AssertionError("the redirect was accepted")
+
+    with pytest.raises(NseBlockedError, match="redirect"):
+        Redirecting().transport().get_json(JSON_URL)
+    assert json.loads((tmp_path / STATE).read_text(encoding="utf-8"))["status"] == 302
+
+
+def test_a_move_to_another_nse_host_is_still_not_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paced: list[float]
+) -> None:
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    moved = web.NseMovedError("moved")
+    with pytest.raises(web.NseMovedError):
+        _Answer(error=moved).transport().get_json(JSON_URL)
+    assert web.block_reason(tmp_path) is None
+
+
+# --- a blocked bhavcopy step is visible in the run's result, as the news step is ------------------
+
+
+def _daily(data_dir: Path, transport: object, day: int, extra: list[Step], sent: list[str]) -> str:
+    # Made-up calendar, no holidays: 2030-01-02 is a Wednesday.
+    calendar = NseCalendar(holidays={2029: frozenset(), 2030: frozenset()},
+                           special_sessions=frozenset())  # fmt: skip
+    now = datetime(2030, 1, day, 20, 0, tzinfo=IST)
+    step = official.step(
+        data_dir,
+        previous_session=calendar.previous_session,
+        transport=lambda: transport,
+        now=lambda: now,
+    )
+    outcome = run_daily(
+        RunContext(
+            data_dir=data_dir,
+            now=now,
+            calendar=calendar,
+            steps=[Step("official_bhavcopy", step), *extra],
+            max_pending=5,
+            notify=sent.append,
+        )
+    )
+    return f"{outcome.status}: {outcome.detail}"
+
+
+def test_a_blocked_bhavcopy_step_is_in_the_run_result_and_the_alert_every_run(
+    tmp_path: Path,
+) -> None:
+    web.reset_run_budget()
+    transport, sent = _Refusing(), list[str]()
+    first = _daily(tmp_path, transport, 2, [], sent)  # the run that is refused
+    web.forget_refusal_in_memory()
+    second = _daily(tmp_path, transport, 4, [], sent)  # a later run: two sessions, nothing sent
+    assert transport.calls == 1
+    for result in (first, second):
+        assert result.startswith("success")  # the broker's prices still serve the day
+        assert result.count("official_bhavcopy: blocked") == 1  # once, however many sessions
+        assert "nse-clear" in result
+    assert len(sent) == 2 and all("official_bhavcopy: blocked" in message for message in sent)
+    with duckdb.connect(str(tmp_path / "state.duckdb"), read_only=True) as con:
+        steps = con.execute("select status, detail from run_steps").fetchall()
+    assert len(steps) == 3
+    assert all(status == "ok" and "blocked" in detail for status, detail in steps)
+
+
+def test_a_blocked_bhavcopy_step_is_named_when_a_later_step_fails(tmp_path: Path) -> None:
+    def boom(_: date) -> None:
+        raise RuntimeError("no prices")
+
+    _refuse(tmp_path)
+    result = _daily(tmp_path, _Refusing(), 2, [Step("market_data", boom)], [])
+    assert result.startswith("failed") and "no prices" in result
+    assert "official_bhavcopy: blocked" in result
+
+
+def test_a_bhavcopy_step_that_is_not_blocked_adds_no_note(tmp_path: Path) -> None:
+    class Missing:
+        def download(self, url: str, destination: Path) -> tuple[str, int]:
+            raise urllib.error.HTTPError(url, 404, "no", {}, None)  # type: ignore[arg-type]
+
+    web.reset_run_budget()
+    assert "official_bhavcopy" not in _daily(tmp_path, Missing(), 2, [], [])
 
 
 # --- the tests themselves never touch a real data folder -----------------------------------------

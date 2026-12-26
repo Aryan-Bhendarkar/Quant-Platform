@@ -2,7 +2,7 @@
 
 import logging
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from pathlib import Path
@@ -125,21 +125,30 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
         if context.now < deadline:
             return Outcome("deferred", f"Eco mode; runs by {deadline:%Y-%m-%d %H:%M} IST")
 
+    notes: dict[str, None] = {}  # in order, each once, however many sessions repeat it
     for session in pending:
         try:
-            failure = _run_session(state, run_id, session, context.steps)
-        except StepDeferred as wait:
-            return Outcome("deferred", f"{session}: {wait}")  # the next run does the news
+            failure = _run_session(state, run_id, session, context.steps, notes)
+        except StepDeferred as wait:  # the next run does the news
+            return Outcome("deferred", f"{session}: {wait}{_joined(notes)}")
         if failure:
-            return Outcome("failed", f"{session}: {failure}{_news(context)}")
+            return Outcome("failed", f"{session}: {failure}{_joined(notes)}{_news(context)}")
         state.complete_session(run_id, session)
     return Outcome(
-        "success", f"processed {len(pending)} session(s) up to {pending[-1]}{_news(context)}"
+        "success",
+        f"processed {len(pending)} session(s) up to {pending[-1]}{_joined(notes)}{_news(context)}",
     )
 
 
-def _run_session(state: State, run_id: str, session: date, steps: Sequence[Step]) -> str:
-    """Run the steps for one session. Returns a failure description, or "" if all passed."""
+def _joined(notes: Iterable[str]) -> str:
+    return "".join(f" {note}." for note in notes)
+
+
+def _run_session(
+    state: State, run_id: str, session: date, steps: Sequence[Step], notes: dict[str, None]
+) -> str:
+    """Run the steps for one session. Returns a failure description, or "" if all passed. A note
+    from a step that passed is added to `notes`."""
     ok: set[str] = set()
     for step in steps:
         missing = [need for need in step.needs if need not in ok]
@@ -148,7 +157,7 @@ def _run_session(state: State, run_id: str, session: date, steps: Sequence[Step]
             state.record_step(run_id, session, step.name, "skipped", reason)
             continue
         try:
-            step.run(session)
+            note = step.run(session)
         except StepDeferred as wait:
             state.record_step(run_id, session, step.name, "deferred", str(wait))
             raise
@@ -157,7 +166,9 @@ def _run_session(state: State, run_id: str, session: date, steps: Sequence[Step]
             state.record_step(run_id, session, step.name, "failed", detail)
             log.exception("step %s failed for %s", step.name, session)
             return f"step {step.name} failed: {detail}"
-        state.record_step(run_id, session, step.name, "ok")
+        state.record_step(run_id, session, step.name, "ok", note or "")
+        if note:
+            notes[f"{step.name}: {note}"] = None
         ok.add(step.name)
         log.info("%s %s ok", session, step.name)
     return ""
