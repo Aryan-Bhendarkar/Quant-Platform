@@ -255,3 +255,41 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 ## Update 2026-12-22 (parallel work)
 Three PRs wait for Aryan's merge click, each built by a sonnet builder, checked by an independent opus verifier, findings fixed: #34 P1-11 risk flags (partial; REG_IND history, price bands, results calendar not held), #35 P1-01 feature store (after merge run `qp features build` to refresh), #36 P0-19 NSE refusal (ADR 0021 proposed: block never expires until `qp data nse-clear`). Still open for Aryan: 2005-2025 holiday files (only 2026 found), owner-mode tickets P1-03/04/05/08, P0-20.
 
+
+## Update 2026-12-22 (lead, second run)
+
+The session's safety check blocked the admin merge, so this run merged nothing. The entry below is
+the later state and replaces its merge order.
+
+## Update 2026-12-26 (lead, review and fix run)
+
+**Merged:** #32, #33, #34, #42 (NSE 2027 holidays). The laptop's `main` checkout, which the nightly
+task runs from, was fast-forwarded to include them.
+
+**Open, reviewed, waiting for a code-owner approval** (`main` needs one and an author cannot give
+it). Both reviews were run at the head named; a later commit voids them.
+
+| PR | Head | Base | verifier | risk-security |
+|---|---|---|---|---|
+| #35 P1-01 features | 52cae4e | main | SIGN-OFF | SAFE |
+| #36 P0-19 NSE refusal | 6ea43d1 | main (has an earlier #35 commit) | SIGN-OFF | gaps, none blocking |
+| #37 P1-02 strategy | 66f1109 | #35 | SIGN-OFF | gaps, none blocking |
+| #38 P1-06 momentum | 592028c | #37 | SIGN-OFF | gaps, none blocking |
+| #39 REG_IND download | 91bef1d | #36 | SIGN-OFF | SAFE |
+| #40 P1-07 portfolio | f0c1b83 | #37 | SIGN-OFF | gaps, low only |
+
+**Merge order:** #35, then #36 and #37. Then #39 (after #36), #38 and #40 (after #37). Before merging
+a stacked PR, check its base says `main`. After #35, run `uv run qp features build` if the store is
+not `v3` (it was rebuilt from 52cae4e: 69,647,721 rows).
+
+**Before any backtest:** the NIFTYBEES 10:1 split of 2019-12-19 is not applied, so the trend filter
+gives no view for 252 sessions, including March 2020.
+
+**Before paper trading:** #38 needs a minimum eligible share of the universe (a partial data day can
+still give a top 25); #40 needs the two low gaps in its description settled.
+
+**Owner decisions:** ADR 0021 (a refusal never expires); P1-07's defensive-mode, exemption and
+averaging-down choices, and its 20% unpriced-book threshold; a sector data source.
+
+**Other follow-ups:** P0-25 (NSE MCP retries a 403/429); demergers milder than x0.22 are not caught;
+a full feature build peaks near 3.8 GB.
