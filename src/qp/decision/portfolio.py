@@ -8,8 +8,9 @@ Order of work:
 
 1. Candidates: signals with confidence > 0, not a hard exit, with a fresh price and enough
    history. Fewer than `min_holdings` means no view: no new buys, the book is kept.
-2. Weights proportional to confidence / volatility, filling `budget`, then capped and scaled
-   down to the volatility target. Never scaled up, so no leverage. Clipped weight stays in cash.
+2. Weights proportional to confidence / volatility (at least `VOL_FLOOR`), filling `budget`,
+   then capped and scaled down to the volatility target. Never scaled up, so no leverage.
+   Clipped weight stays in cash.
 3. Trading rules on the difference from the current book: tax-aware hold, no averaging down,
    no-trade band. Buys are then shrunk to what the allowed sells make room for, and the turnover
    limit applies. Hard exits skip all of them. A book inside every limit, with no hard exit, never
@@ -23,9 +24,11 @@ book is held to that cap (30%).
 
 Defensive mode: the positive-confidence signals are exactly `safe_etf`. Stocks are sold to 0 and
 `safe_etf` bought up to the budget, within the turnover limit (stock sells first), ignoring the
-tax hold and the no-trade band. In every mode `safe_etf` is exempt from the stock and sector caps,
-the minimum count, averaging-down, the tax hold and the volatility-history rule; it counts to the
-budget and its estimated volatility (0 if flat) counts to the portfolio's.
+tax hold and the no-trade band. A `safe_etf` in `delisted` is not bought.
+
+In every mode `safe_etf` is exempt from the stock and sector caps, the minimum count,
+averaging-down, the tax hold and the volatility-history rule; it counts to the budget and its
+estimated volatility (0 if flat) counts to the portfolio's.
 
 A held name without a price on `last_session` (suspended, or missing from the data) is not traded
 at all, hard exits included: its weight stays as it is and `reasons` says why. It counts to every
@@ -88,6 +91,9 @@ RISK_LIMITS_FILE = _CONFIG_DIR / "risk_limits.yaml"
 VALIDATION_FILE = _CONFIG_DIR / "validation.yaml"
 # Annual volatility assumed for a held name we cannot estimate, at correlation 1 with the rest.
 FALLBACK_VOL = 0.40
+# Annual volatility below which a candidate is not sized any larger. A nearly flat price (a
+# pinned offer, a stuck feed) would otherwise take almost all the raw weight.
+VOL_FLOOR = 0.10
 _EPS = 1e-12
 _DUST = 1e-9  # weights and differences below this are floating-point noise
 # No dust sells, and no limit is ever exceeded for it. A partial sell of at most TRIM_TOLERANCE (of
@@ -701,6 +707,7 @@ def _halted(
             hard_exits=exits,
             unpriced=unpriced,
             safe_fresh=False,  # holds the safe ETF as it is
+            safe_buyable=False,
             budget=budget,
             config=config,
             note=note,
@@ -762,7 +769,7 @@ def _signal_target(
     config: PortfolioConfig,
 ) -> dict[str, float]:
     """Confidence over volatility, filling the budget, then capped."""
-    raw = {s: c / vols[s] for s, c in candidates.items()}
+    raw = {s: c / max(vols[s], VOL_FLOOR) for s, c in candidates.items()}
     scale = budget / sum(raw.values())
     return _limit(
         {s: w * scale for s, w in raw.items()},
@@ -891,7 +898,8 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
         current, vols, wanted, unpriced, safe, no_view=no_view, note=note, warnings=warnings
     )
     stays = delisted & set(current) & set(wanted) - unpriced  # not bought, nor sold for that
-    for symbol in sorted(stays):
+    barred = delisted & {safe} & fresh if defensive else frozenset()
+    for symbol in sorted(stays | barred):
         note(symbol, "delisted")
 
     tax_held: frozenset[str] = frozenset()
@@ -902,6 +910,7 @@ def construct(  # noqa: PLR0917 (the arguments are the inputs of one decision)
             hard_exits=hard_exits,
             unpriced=unpriced,
             safe_fresh=safe in fresh,
+            safe_buyable=safe not in delisted,
             budget=budget,
             config=config,
             note=note,
@@ -1019,13 +1028,14 @@ def _defensive_target(
     hard_exits: frozenset[str],
     unpriced: frozenset[str],
     safe_fresh: bool,
+    safe_buyable: bool,
     budget: float,
     config: PortfolioConfig,
     note: Callable[[str, str], None],
 ) -> tuple[dict[str, float], bool]:
     """Stocks to 0 and `safe_etf` to `budget`, within the turnover limit: hard exits, then stock
-    sells, then the safe ETF. `unpriced` names stay. Returns the target and whether the limit
-    bound."""
+    sells, then the safe ETF, bought only if `safe_buyable`. `unpriced` names stay. Returns the
+    target and whether the limit bound."""
     safe = config.safe_etf
     fixed = {s: w for s, w in current.items() if s in unpriced}
     stocks = {
@@ -1046,6 +1056,8 @@ def _defensive_target(
         target = now
         if safe_fresh:
             asked = budget - sum(w for s, w in desired.items() if s != safe) - now
+            if not safe_buyable:
+                asked = min(asked, 0.0)
             spare = room - sold
             limited = limited or abs(asked) > spare + _DUST
             target = now + max(min(asked, spare), -spare)
