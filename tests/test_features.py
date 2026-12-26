@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 import pytest
+from filelock import FileLock, Timeout
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from typer.testing import CliRunner
@@ -20,7 +21,7 @@ from qp.data import corporate_actions as ca
 from qp.data import quality
 from qp.data.bhavcopy import SCHEMA
 from qp.data.store import write_year
-from qp.features.build import build_features
+from qp.features.build import LOCK_NAME, BuildError, build_features
 from qp.features.compute import (
     FEATURE_NAMES,
     FEATURE_VERSION,
@@ -801,8 +802,29 @@ def test_the_jump_rule_is_the_quality_rule_without_the_next_day() -> None:
     ratios = [float(x) for x in np.exp(np.linspace(math.log(0.03), math.log(30), 400))]
     for ratio in ratios:
         inferred = abs(ratio - 1) > quality.MOVE_THRESHOLD and quality._nearest(ratio) is not None
+        extreme = min(ratio, 1 / ratio) < compute_module.EXTREME_RATIO
         table = compute_features(_frame({"S0": [100.0] * 30 + [100.0 * ratio] * 5}))
-        assert (_value(table, "S0", _days(35)[30], "ret_1m") is None) == inferred, ratio
+        absent = _value(table, "S0", _days(35)[30], "ret_1m") is None
+        assert absent == (inferred or extreme), ratio
+
+
+@pytest.mark.parametrize(
+    ("ratio", "absent"),
+    [
+        (0.0727, True),  # ITC 2005-09-21: 10:1 split and 1:2 bonus (1/15), and up 9% on the day
+        (0.1314, True),  # GUJAMBCEM 2005-06-20: 5:1 split and 1:2 bonus (2/15)
+        (0.0100, True),  # GOLDBEES 2019-12-19: 100:1 unit split
+        (0.2117, True),  # HCL-INSYS 2005-07-08: 5:1 split, and up 6% on the day
+        (1 / 0.0727, True),  # the mirror image, a consolidation
+        (0.2249, False),  # SATYAMCOMP 2009-01-07: a real fall of 78%, which has to stay visible
+        (0.2295, False),  # OCL 2005-08-02: a 5:1 split up 15%; too close to SATYAMCOMP to tell
+    ],
+)
+def test_combined_splits_and_bonuses_are_jumps_and_a_real_crash_is_not(
+    ratio: float, absent: bool
+) -> None:
+    table = compute_features(_frame({"S0": [100.0] * 30 + [100.0 * ratio] * 5}))
+    assert (_value(table, "S0", _days(35)[30], "ret_1m") is None) == absent
 
 
 # ----------------------------------------------- renames through the real build
@@ -908,10 +930,147 @@ def test_latest_can_refuse_values_older_than_an_age() -> None:
     table = compute_features(_frame({"LIVE": closes["S0"], "GONE": closes["S1"][:100]}))
     view = FeatureView(table)
     asof = known_after(_days(300)[150])
-    assert set(view.latest(asof)["symbol"]) == {"LIVE", "GONE"}
+    assert set(view.latest(asof)["symbol"]) == {"LIVE"}  # older values only when asked for
+    assert set(view.latest(asof, max_age=timedelta(days=3650))["symbol"]) == {"LIVE", "GONE"}
     assert set(view.latest(asof, max_age=timedelta(days=10))["symbol"]) == {"LIVE"}
     # the limit is inclusive: exactly 51 days old is still in
     assert set(view.latest(asof, max_age=timedelta(days=51))["symbol"]) == {"LIVE", "GONE"}
     assert set(view.latest(asof, max_age=timedelta(days=50))["symbol"]) == {"LIVE"}
     with pytest.raises(ValueError, match="max_age"):
         view.latest(asof, max_age=timedelta(days=-1))
+
+
+def _jump_and_gap() -> FeatureView:
+    """STEADY trades every day. JUMP halves on day 300 with no action. GAP has no rows on days
+    300-339, then trades again."""
+    closes = _random_closes(420, 93, symbols=3)
+    jump = [c / 2 if i >= 300 else c for i, c in enumerate(closes["S1"])]
+    frame = _frame({"STEADY": closes["S0"], "JUMP": jump, "GAP": closes["S2"]})
+    hole = (pl.col("symbol") == "GAP") & pl.col("date").is_in(_days(420)[300:340])
+    return FeatureView(compute_features(frame.filter(~hole), sessions=_days(420)))
+
+
+@pytest.mark.parametrize(
+    ("symbol", "day"), [("JUMP", 300), ("JUMP", 345), ("GAP", 340), ("GAP", 345)]
+)
+def test_latest_never_serves_a_value_from_before_a_jump_or_a_gap(symbol: str, day: int) -> None:
+    """The window is null today, so there is no value today: the one from day 299 is not current."""
+    view, today = _jump_and_gap(), _days(420)[day]
+    rows = view.latest(known_after(today))
+    assert set(rows["date"]) == {today}
+    assert _value(rows, symbol, today, "ma200_dist") is None
+    assert _value(rows, "STEADY", today, "ma200_dist") is not None
+    # the caller that names one symbol and one feature gets nothing either, not day 299
+    named = {"symbols": [symbol], "feature_names": ["ma200_dist"]}
+    assert view.latest(known_after(today), **named).is_empty()  # type: ignore[arg-type]
+    # asking for older values is explicit
+    old = view.latest(known_after(today), **named, max_age=timedelta(days=60))  # type: ignore[arg-type]
+    assert old["date"].to_list() == [_days(420)[299]]
+
+
+def test_latest_during_a_suspension_has_no_rows_for_the_share() -> None:
+    """The newest session comes from every known row, not from the rows asked for: alone, GAP's own
+    newest day would look current."""
+    view, today = _jump_and_gap(), _days(420)[320]
+    assert view.latest(known_after(today), symbols=["GAP"]).is_empty()
+    assert not view.latest(known_after(today), symbols=["STEADY"]).is_empty()
+
+
+def test_latest_on_a_day_without_a_session_gives_the_last_one() -> None:
+    """A weekend, a holiday or the morning before the open: the last completed session counts."""
+    table = compute_features(_frame(_random_closes(300, 94)))
+    rows = FeatureView(table).latest(_days(300)[299] + timedelta(days=4))
+    assert set(rows["date"]) == {_days(300)[299]}
+    assert FeatureView(table).latest(date(2019, 1, 1)).is_empty()
+
+
+def test_an_eq_row_wins_over_a_busier_be_row_of_the_same_company() -> None:
+    """Only EQ days give rows, so keeping the busier BE row would lose the company's EQ day."""
+    base = _two_spells(split=0, n=300, seed=43).with_columns(pl.lit("EQ").alias("series"))
+    twin = base.with_columns(
+        pl.lit("TWIN").alias("symbol"),
+        pl.lit("BE").alias("series"),
+        pl.col("adj_close") * 3,
+        pl.col("turnover") * 10,
+    )
+    table = compute_features(pl.concat([twin, base]))
+    assert set(table["symbol"]) == {"NEW"}
+    assert table.equals(compute_features(base))
+
+
+# ------------------------------------------------------- one build at a time
+
+
+def _small_store(data_dir: Path, seed: int) -> dict[str, bytes]:
+    """A price store over two years and a first feature table built from it."""
+    days, closes = _true_prices(500, date(2023, 1, 1), seed=seed)
+    _store(data_dir, _series_prices(days, closes, ["EQ"] * 500))
+    build_features(data_dir, _no_actions)
+    return _table_files(data_dir)
+
+
+def _table_files(data_dir: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in (data_dir / "features").glob("*")}
+
+
+def test_a_second_build_is_refused_while_one_runs(tmp_path: Path) -> None:
+    before = _small_store(tmp_path, 95)
+    refused = []
+
+    def adjust(prices: pl.DataFrame) -> pl.DataFrame:
+        with pytest.raises(Timeout):
+            build_features(tmp_path, _no_actions)
+        refused.append(True)
+        return _no_actions(prices)
+
+    build_features(tmp_path, adjust)
+    assert refused == [True]
+    assert _table_files(tmp_path) == before
+
+
+def test_the_cli_says_that_another_build_is_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, _, prices, history = _renamed(400, 200)
+    _store(tmp_path, prices)
+    ca.write_actions(pl.DataFrame(schema=ca.ACTION_SCHEMA), tmp_path)
+    master = tmp_path / "reference" / "security_master"
+    master.mkdir(parents=True)
+    history.write_parquet(master / "symbol_history.parquet")
+    with FileLock(tmp_path / LOCK_NAME, timeout=0):
+        code, output = _features_build(monkeypatch, tmp_path)
+    assert code == 1
+    assert "another" in output
+    assert not (tmp_path / "features").exists()
+
+
+def test_a_build_without_any_feature_row_keeps_the_old_table(tmp_path: Path) -> None:
+    before = _small_store(tmp_path, 97)
+    with pytest.raises(BuildError, match="no feature rows"):
+        build_features(tmp_path, lambda prices: _no_actions(prices).head(5))
+    assert _table_files(tmp_path) == before
+
+
+@pytest.mark.parametrize("damage", ["year missing", "rows missing", "extra year"])
+def test_a_partial_staging_table_is_never_swapped_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    before = _small_store(tmp_path, 96)
+    real = build_module.write_features
+
+    def lossy(table: pl.DataFrame, data_dir: Path, *, replace: bool = True) -> list[Path]:
+        written = real(table, data_dir, replace=replace)
+        if table["date"].dt.year().max() == 2024:
+            first = written[0].with_name("features_2023.parquet")
+            if damage == "year missing":
+                first.unlink()
+            elif damage == "rows missing":
+                pl.read_parquet(first).head(-1).write_parquet(first)
+            else:
+                pl.read_parquet(first).write_parquet(first.with_name("features_1999.parquet"))
+        return written
+
+    monkeypatch.setattr(build_module, "write_features", lossy)
+    with pytest.raises(BuildError, match=r"2023|1999"):
+        build_features(tmp_path, _no_actions)
+    assert _table_files(tmp_path) == before

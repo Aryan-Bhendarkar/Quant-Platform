@@ -715,7 +715,7 @@ def features_build() -> None:
     import time  # noqa: PLC0415
 
     from qp.data.corporate_actions import adjusted_prices, read_actions  # noqa: PLC0415
-    from qp.features.build import build_features  # noqa: PLC0415
+    from qp.features.build import BuildError, build_features  # noqa: PLC0415
 
     data_dir = _data_dir()
     history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
@@ -736,7 +736,14 @@ def features_build() -> None:
     def adjust(prices: pl.DataFrame) -> pl.DataFrame:
         return adjusted_prices(prices, actions, prices["date"].max(), history, keep_key=True)  # type: ignore[arg-type]
 
-    report = build_features(data_dir, adjust)
+    try:
+        report = build_features(data_dir, adjust)
+    except Timeout as error:
+        typer.echo("FAILED: another `qp features build` is running", err=True)
+        raise typer.Exit(1) from error
+    except BuildError as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
     typer.echo(
         f"{report.rows} rows, {report.symbols} symbols, {report.first_date}..{report.last_date}, "
         f"{time.perf_counter() - started:.1f}s"
