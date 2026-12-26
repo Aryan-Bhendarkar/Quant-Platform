@@ -36,9 +36,8 @@ is the whole cost of a trade will ship a backtest that is too cheap:
   - **Dividend and bonus stripping** (section 94(7) and (8)), which can disallow a loss.
   - **Charges as a deduction from capital gains.** `Trade.gain` is gross. Brokerage, stamp duty,
     the DP charge and GST are deductible transfer expenses (STT correctly is not), and `tax()`
-    does not net them off. It also does not set a short-term loss off against a long-term gain,
-    and carries no loss into a later year. All three *overstate* tax. With surcharge or stripping
-    left out, the figure is still not an upper bound for every taxpayer.
+    does not net them off. It also carries no loss into a later year. Both *overstate* tax. With
+    surcharge or stripping left out, the figure is still not an upper bound for every taxpayer.
 """
 
 from __future__ import annotations
@@ -556,14 +555,14 @@ def tax(
     Rate per trade is picked by `sell_date`, so a mid-FY rate change (Finance Act 2024 on
     2024-07-23) taxes each gain at the rate in force on its sell date.
 
-    Inside a financial year, losses and then the exemption come off the gains **lowest rate first**,
-    so each rupee left is taxed at its own sell date's rate and tax is never understated (owner
-    decision 2026-12-21 for the exemption; the Act does not fix either order). A long-term loss is
-    set off against long-term gains and a short-term loss against short-term gains, across a rate
-    change. A short-term loss is *not* set off against a long-term gain: that overstates tax, and
-    stays so until section 70 is read from an official text. Exempt (pre-2018-04-01) long-term
-    gains and losses are outside the computation. The one long-term exemption is the block in
-    force at FY end.
+    Inside a financial year a long-term loss is set off against long-term gains only. A short-term
+    loss is set off against short-term gains, and what is left of it against long-term gains
+    (section 70(2) and (3) of the 1961 Act, section 108(2) of the 2025 Act). Short-term gains go
+    first because they are taxed higher; the taxpayer may choose. Within each kind, losses and then
+    the exemption come off the gains **lowest rate first**, so each rupee left is taxed at its own
+    sell date's rate (owner decision 2026-12-21 for the exemption; the Act does not fix the order).
+    Exempt (pre-2018-04-01) long-term gains and losses are outside the computation. The one
+    long-term exemption is the block in force at FY end.
 
     `cess` is the Health and Education Cess on `total_tax`, by sell date; surcharge is not
     included. `total_tax` is before cess; an after-tax return uses `total_tax_with_cess`.
@@ -643,7 +642,9 @@ def _tax_one_fy(fy: str, group: list[Trade], cfg: CostsConfig) -> TaxResult:
     fy_end_ltcg = _pick(cfg.ltcg, fy_end, "ltcg")
     exemption = Decimal(str(fy_end_ltcg.get("exemption_per_fy_inr", 0)))
     stcg_left = _set_off(stcg_gains.values(), stcg_loss)
-    ltcg_left = _set_off(_set_off(ltcg_gains.values(), ltcg_loss), exemption)
+    # What short-term gains could not absorb goes against long-term gains, never the reverse.
+    spare_loss = max(Decimal("0"), stcg_loss - sum(g.gain for g in stcg_gains.values()))
+    ltcg_left = _set_off(ltcg_gains.values(), ltcg_loss + spare_loss + exemption)
 
     stcg_tax = sum((g.gain * g.rate for g in stcg_left), Decimal("0"))
     ltcg_tax = sum((g.gain * g.rate for g in ltcg_left), Decimal("0"))

@@ -105,6 +105,28 @@ def test_published_2026_calendar() -> None:
     assert len(real.sessions_between(date(2026, 1, 1), date(2026, 12, 31))) + 1 == 247
 
 
+def test_published_2027_calendar() -> None:
+    """The committed file against circular NSE/CMTR/78111."""
+    real = NseCalendar.load()
+    assert real.holidays[2027] == {
+        date(2027, 1, 26),
+        date(2027, 3, 10),
+        date(2027, 3, 22),
+        date(2027, 3, 26),
+        date(2027, 4, 14),
+        date(2027, 4, 15),
+        date(2027, 4, 19),
+        date(2027, 5, 17),
+        date(2027, 6, 16),
+        date(2027, 10, 29),
+    }
+    assert all(day.weekday() < 5 for day in real.holidays[2027])
+    assert real.is_session(date(2027, 10, 29))  # Muhurat Friday, listed as a holiday too
+    assert real.next_session(date(2026, 12, 31)) == date(2027, 1, 1)
+    # 261 weekdays - 10 holidays + 1 Muhurat session on a holiday
+    assert len(real.sessions_between(date(2026, 12, 31), date(2027, 12, 31))) == 252
+
+
 def test_previous_session_skips_holidays_and_weekends() -> None:
     calendar = NseCalendar.load()
     assert calendar.previous_session(date(2026, 12, 28)) == date(2026, 12, 24)  # 25th holiday
