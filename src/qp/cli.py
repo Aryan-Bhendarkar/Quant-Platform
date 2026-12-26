@@ -434,12 +434,12 @@ def actions_data() -> None:
         raw = pl.concat(
             [corporate_actions.read_nse_files(data_dir), corporate_actions.read_recorded()]
         )
-        built = corporate_actions.build_actions(raw, history)
     except (corporate_actions.ActionsError, OSError) as error:
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     prices = _research_prices_frame(data_dir, ["date", "symbol", "series", "close"])
-    actions = corporate_actions.confirm_recorded(built.frame, prices)
+    built = corporate_actions.build_actions(raw, history, prices)
+    actions = built.frame
     inferred = quality.inferred_actions(
         quality.explain_moves(quality.big_moves(prices), actions, history)
     )
