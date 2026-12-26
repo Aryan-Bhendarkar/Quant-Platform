@@ -251,7 +251,7 @@ def test_a_value_from_before_a_jump_is_never_ranked(tmp_path: Path) -> None:
     """AAA halves in one day inside both return windows: the store leaves those returns out from
     then on, and the older ones it still holds must not stand in for them."""
     stocks = _stocks()
-    stocks["AAA"][200:] = [close / 2 for close in stocks["AAA"][200:]]
+    stocks["AAA"][270:] = [close / 2 for close in stocks["AAA"][270:]]
     view = _view(stocks)
     old = view.at(AT, symbols=["AAA"], feature_names=["ret_6m_skip1"])
     assert old.height > 0
