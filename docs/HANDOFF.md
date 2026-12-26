@@ -258,31 +258,38 @@ Three PRs wait for Aryan's merge click, each built by a sonnet builder, checked 
 
 ## Update 2026-12-22 (lead, second run)
 
-**Nothing merged.** The session's safety check blocked the admin merge, so every PR waits for Aryan.
+The session's safety check blocked the admin merge, so this run merged nothing. The entry below is
+the later state and replaces its merge order.
 
-**Merge order** (all CI green, reviews match the current head):
-1. #32 (handoff), then this PR.
-2. #34 P1-11 flags, then #35 P1-01 features. Then, on an updated main: `uv run qp features build`.
-3. #36 P0-19 NSE refusal, then #39 nightly REG_IND download. Then `uv run qp data flags`.
-4. #37 P1-02 strategy, then #38 P1-06 momentum (partial) and #40 P1-07 portfolio (partial).
+## Update 2026-12-26 (lead, review and fix run)
 
-#37 to #40 are stacked: after its base merges, check the next PR's base says `main` before merging
-it (delete the merged branch and GitHub retargets it). #33 belongs to the owner-mode session and was
-not reviewed here.
+**Merged:** #32, #33, #34, #42 (NSE 2027 holidays). The laptop's `main` checkout, which the nightly
+task runs from, was fast-forwarded to include them.
 
-**Urgent: NSE 2027 holiday list.** Only 2026 is loaded. The nightly run needs 2027 from 1 January
-(with #39, the flags step logs a warning from 31 December). Put the circular in
-`src/qp/data/nse_holidays.toml`. No 2005-2025 holiday files were found in `A:\Quant Space` or
-Downloads, so the data check was not rerun.
+**Open, reviewed, waiting for a code-owner approval** (`main` needs one and an author cannot give
+it). Both reviews were run at the head named; a later commit voids them.
 
-**Data fault:** the NIFTYBEES 10:1 split of 2019-12-19 is only `inferred`, so it is not applied.
-The trend signal is wrong on 111 sessions (to 2020-10-01) and stored features until 2020-12-18.
-Report no performance number that uses it until fixed and rebuilt.
+| PR | Head | Base | verifier | risk-security |
+|---|---|---|---|---|
+| #35 P1-01 features | 52cae4e | main | SIGN-OFF | SAFE |
+| #36 P0-19 NSE refusal | 6ea43d1 | main (contains #35) | SIGN-OFF | gaps, none blocking |
+| #37 P1-02 strategy | 66f1109 | #35 | SIGN-OFF | gaps, none blocking |
+| #38 P1-06 momentum | 592028c | #37 | SIGN-OFF | gaps, none blocking |
+| #39 REG_IND download | 91bef1d | #36 | SIGN-OFF | SAFE |
+| #40 P1-07 portfolio | f0c1b83 | #37 | SIGN-OFF | gaps, low only |
 
-**Owner decisions:** ADR 0021 (a refusal never expires); P1-07: defensive mode overrides the tax
-hold and stays within 25% turnover, LIQUIDBEES exempt from caps, does finishing a planned entry
-count as averaging down; a sector data source (without it the stock book is capped at 30%).
+**Merge order:** #35, then #36 and #37. Then #39 (after #36), #38 and #40 (after #37). Before merging
+a stacked PR, check its base says `main`. After #35, run `uv run qp features build` if the store is
+not `v3` (it was rebuilt from 52cae4e: 69,647,721 rows).
 
-**Follow-ups:** P0-25 (NSE MCP retries a 403/429); flags fetched after a 503 or network fault are
-dated from publication; feature windows ignore long gaps and unadjusted restructurings; P1-07
-hedge branch untested.
+**Before any backtest:** the NIFTYBEES 10:1 split of 2019-12-19 is not applied, so the trend filter
+gives no view for 252 sessions, including March 2020.
+
+**Before paper trading:** #38 needs a minimum eligible share of the universe (a partial data day can
+still give a top 25); #40 needs the two low gaps in its description settled.
+
+**Owner decisions:** ADR 0021 (a refusal never expires); P1-07's defensive-mode, exemption and
+averaging-down choices, and its 20% unpriced-book threshold; a sector data source.
+
+**Other follow-ups:** P0-25 (NSE MCP retries a 403/429); demergers milder than x0.22 are not caught;
+a full feature build peaks near 3.8 GB.
