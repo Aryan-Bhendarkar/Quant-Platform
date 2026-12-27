@@ -21,6 +21,7 @@ from qp.data import (
     corporate_actions,
     nse_circulars,
     nse_files,
+    nse_mcp,
     nse_web,
     official_bhavcopy,
     quality,
@@ -67,6 +68,17 @@ def _stop_if_nse_blocked(data_dir: Path) -> None:
     if reason := nse_web.block_reason(data_dir):
         typer.echo(f"Blocked: {reason}", err=True)
         typer.echo("Nothing was sent. To allow NSE requests again: qp data nse-clear", err=True)
+        raise typer.Exit(1)
+
+
+def _stop_if_nse_mcp_blocked(data_dir: Path) -> None:
+    """ADR 0023: no verification against NSE MCP while its refusal is in force."""
+    if reason := nse_mcp.block_reason(data_dir):
+        typer.echo(f"Blocked: {reason}", err=True)
+        typer.echo(
+            "No verification written. Use --no-mcp, or after checking: qp data nse-mcp-clear",
+            err=True,
+        )
         raise typer.Exit(1)
 
 
@@ -283,6 +295,8 @@ def verify_data(
     """Compare stored rows with official bhavcopy files and NSE MCP; write the report and the
     verified flag of every source-year. Exits 1 if any compared row differs."""
     data_dir = _data_dir()
+    if not no_mcp:
+        _stop_if_nse_mcp_blocked(data_dir)
     now = datetime.now(UTC)
     prices = scan_prices(data_dir)
     file_results = verify.verify_files(prices, verify.official_files(data_dir))
@@ -294,9 +308,14 @@ def verify_data(
         sample = verify.sample_symbol_months(
             prices, seed=seed, count=months, last_full_month=previous
         )
-        mcp = NseMcp(data_dir / "cache" / "nse_mcp")
-        mcp_results = verify.verify_mcp(prices, mcp, sample)
+        mcp = NseMcp(data_dir / "cache" / "nse_mcp", data_dir=data_dir)
+        try:
+            mcp_results = verify.verify_mcp(prices, mcp, sample)
+        except nse_web.NseRecordError as error:
+            typer.echo(f"Blocked: {error}", err=True)
+            raise typer.Exit(1) from error
         requests = mcp.requests
+        _stop_if_nse_mcp_blocked(data_dir)  # refused part-way: no flags from a partial comparison
     flags = verify.verified_flags(prices, file_results, mcp_results)
     planned: list[date] = []
     plan_file = data_dir / "checks" / verify.VERIFICATION_DIR / "plan.json"
@@ -679,7 +698,7 @@ def daily(
             Path(data_dir),
             sessions_through=lambda day: [day, *calendar.sessions_between(day, latest)],
             broker=smartapi_broker(Path(data_dir)),
-            nse=lambda: NseMcp(Path(data_dir) / "cache" / "nse_mcp"),
+            nse=lambda: NseMcp(Path(data_dir) / "cache" / "nse_mcp", data_dir=Path(data_dir)),
             previous_session=calendar.previous_session,
             latest=lambda: latest,
             official=official_bhavcopy.step(
@@ -801,6 +820,18 @@ def nse_clear() -> None:
         typer.echo("cleared: NSE requests are allowed again")
     else:
         typer.echo("NSE was not blocked; nothing to clear")
+
+
+@data_app.command("nse-mcp-clear")
+def nse_mcp_clear() -> None:
+    """Owner only: allow NSE MCP requests again after a refusal (ADR 0023)."""
+    data_dir = _data_dir()
+    if reason := nse_mcp.block_reason(data_dir):
+        typer.echo(f"was blocked: {reason}")
+    if nse_mcp.clear_block(data_dir):
+        typer.echo("cleared: NSE MCP requests are allowed again")
+    else:
+        typer.echo("NSE MCP was not blocked; nothing to clear")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from qp.data import nse_web
+from qp.data import nse_mcp, nse_web
 
 # These read the owner's real store through QP_DATA_DIR. Every other test starts without it.
 REAL_DATA_MODULES = frozenset({"test_security_master", "test_universe"})
@@ -34,6 +34,10 @@ def _no_refusal_leaks_between_tests(
 
     monkeypatch.setattr(nse_web, "record_block", guarded(nse_web.record_block))
     monkeypatch.setattr(nse_web, "clear_block", guarded(nse_web.clear_block))
+    monkeypatch.setattr(nse_mcp, "record_block", guarded(nse_mcp.record_block))
+    monkeypatch.setattr(nse_mcp, "clear_block", guarded(nse_mcp.clear_block))
     nse_web.forget_refusal_in_memory()
+    nse_mcp.forget_refusal_in_memory()
     yield
     nse_web.forget_refusal_in_memory()
+    nse_mcp.forget_refusal_in_memory()

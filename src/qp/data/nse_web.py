@@ -326,7 +326,7 @@ def require_not_blocked(data_dir: Path, now: datetime | None = None) -> None:
         raise NseNotSentError(f"Blocked: {reason}. Nothing was sent (ADR 0017 clause 6).")
 
 
-def _write_atomic(target: Path, text: str) -> None:
+def write_atomic(target: Path, text: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
@@ -367,12 +367,12 @@ def record_block(
     flag, line = data_dir / BLOCK_FLAG, f"{when} {reason}\n"
     stored = False
     try:
-        _write_atomic(_refusal_file(data_dir), json.dumps(record, indent=2) + "\n")
+        write_atomic(_refusal_file(data_dir), json.dumps(record, indent=2) + "\n")
         stored = True
     except OSError as problem:
         log.error("could not write %s: %s", REFUSAL_STATE.as_posix(), problem)
     try:
-        _write_atomic(flag, line)
+        write_atomic(flag, line)
         return
     except OSError as problem:
         log.error("could not write %s: %s", BLOCK_FLAG, problem)
@@ -404,7 +404,7 @@ def remember_refusal(
     return None
 
 
-def _remove(path: Path) -> None:
+def remove_record(path: Path) -> None:
     """Delete a record whatever state it is in: read-only, or a folder where a file should be."""
     if path.is_dir():
         shutil.rmtree(path)
@@ -421,7 +421,7 @@ def clear_block(data_dir: Path) -> bool:
     found = False
     for path in (_refusal_file(data_dir), data_dir / BLOCK_FLAG):
         if path.exists():
-            _remove(path)
+            remove_record(path)
             found = True
     forget_refusal_in_memory()
     return found

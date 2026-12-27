@@ -18,11 +18,13 @@ import yaml
 
 from qp.data.broker_jobs import CandleSource, daily_symbols, fetch_broker_sessions
 from qp.data.calendar import IST
+from qp.data.nse_files import NOTE_LENGTH
 from qp.data.nse_mcp import (
     CheckReport,
     NseMcp,
     NseMcpError,
     accepted_differences,
+    block_reason,
     check_closes,
     read_report,
     read_status,
@@ -84,6 +86,26 @@ def smartapi_broker(data_dir: Path) -> BrokerFactory:
     return open_source
 
 
+def _blocked_note(report: CheckReport) -> str:
+    """What the run's result and alert say when NSE MCP refused the check (ADR 0023), else ""."""
+    if not report.blocked:
+        return ""
+    return f"blocked, `qp data nse-mcp-clear` to retry ({report.blocked})"[:NOTE_LENGTH]
+
+
+def _fail_if_unchecked_too_long(folder: Path, target: date, status: str, detail: str) -> None:
+    """Fail the run when the check has not passed for `MAX_UNCHECKED_SESSIONS` sessions in a row.
+    Not for `blocked`: only the owner can end that, and the run's note tells them (ADR 0023)."""
+    if status == "blocked":
+        return
+    earlier = recent_statuses(folder, target, MAX_UNCHECKED_SESSIONS - 1)
+    if len(earlier) == MAX_UNCHECKED_SESSIONS - 1 and not PASSING & set(earlier):
+        raise RuntimeError(
+            f"the NSE MCP check has not passed for {MAX_UNCHECKED_SESSIONS} sessions "
+            f"up to {target} ({status}: {detail})"
+        )
+
+
 def nse_check_step(
     data_dir: Path,
     nse: Callable[[], NseMcp] | None,
@@ -92,18 +114,22 @@ def nse_check_step(
     latest: Callable[[], date] | None = None,
     *,
     now: Callable[[], datetime] = lambda: datetime.now(IST),
-) -> Callable[[date], None]:
+) -> Callable[[date], str | None]:
     clients: list[NseMcp] = []  # one client per run, so the rate limit holds across sessions
 
-    def nse_check(session: date) -> None:
+    def nse_check(session: date) -> str | None:
         """Compare the previous session's stored closes with NSE's MCP server (it lags a day).
 
         Scope: the daily symbols and allowed ETFs. A confirmed close mismatch fails the step and
         stays `suspect` until a later check passes (e.g. after importing that day's bhavcopy).
         `skipped` or `incomplete` do not fail the run, unless the check has not passed for
-        `MAX_UNCHECKED_SESSIONS` sessions in a row."""
+        `MAX_UNCHECKED_SESSIONS` sessions in a row.
+
+        A refusal (ADR 0023) gives the status `blocked`, which is not a pass and never fails the
+        run by itself, and a returned note for the run's result and alert. Nothing is sent while it
+        is in force."""
         if nse is None or previous_session is None:
-            return
+            return None
         target = previous_session(session)
         folder = data_dir / "checks" / "nse_mcp"
         prices = scan_prices(data_dir).filter(pl.col("date") == target).collect()
@@ -115,7 +141,9 @@ def nse_check_step(
             scope = set(stored["symbol"])
         stored = stored.filter(pl.col("symbol").is_in(sorted(scope)))
         report, detail = CheckReport(target), ""
-        if stored.is_empty():
+        if reason := block_reason(data_dir):
+            status, detail, report.blocked = "blocked", reason, reason
+        elif stored.is_empty():
             status, detail = "skipped", "no stored closes"
         else:
             try:
@@ -142,30 +170,30 @@ def nse_check_step(
                     and session == latest()
                     and now().astimezone(IST).date() == session
                 )
-                if normal_night and not report.bulk_current and report.status != "suspect":
+                unexplained = report.status not in ("suspect", "blocked")
+                if normal_night and not report.bulk_current and unexplained:
                     # A normal night: NSE should still hold this session in its bulk quotes.
                     # Sampling here means the one-day lag assumption is wrong; do not pass.
                     report.lag_problem = True
                     detail = "bulk quotes already past the session on a normal night"
-                status = report.status
+                status, detail = report.status, report.blocked or detail
             except NseMcpError as error:  # a check, not a data source
                 status, detail = "skipped", str(error)
+        blocked = _blocked_note(report)
         if status not in PASSING and read_status(folder, target) == "suspect":
-            raise RuntimeError(f"{target}: still suspect (see checks/nse_mcp/{target}.json)")
+            raise RuntimeError(
+                f"{target}: still suspect (see checks/nse_mcp/{target}.json) {blocked}".rstrip()
+            )
         write_report(folder, report, status, detail)
         if status == "suspect":
             raise RuntimeError(
                 f"{target}: stored closes differ from NSE for {len(report.mismatches)} symbols "
-                f"(stored, NSE): {report.mismatches}"
+                f"(stored, NSE): {report.mismatches} {blocked}".rstrip()
             )
         if status not in PASSING:
             log.warning("NSE MCP check %s for %s: %s", status, target, detail)
-            earlier = recent_statuses(folder, target, MAX_UNCHECKED_SESSIONS - 1)
-            if len(earlier) == MAX_UNCHECKED_SESSIONS - 1 and not PASSING & set(earlier):
-                raise RuntimeError(
-                    f"the NSE MCP check has not passed for {MAX_UNCHECKED_SESSIONS} sessions "
-                    f"up to {target} ({status}: {detail})"
-                )
+            _fail_if_unchecked_too_long(folder, target, status, detail)
+        return blocked or None
 
     return nse_check
 
@@ -239,6 +267,7 @@ def default_steps(
             if checking
             else None,
             needs=("market_data",),
+            note_means="degraded",  # a blocked check is not recorded as "ok"
         ),
         *flagging,
         Step("quality_checks", None, needs=("market_data",)),
