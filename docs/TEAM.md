@@ -34,7 +34,8 @@ successors for new work.
 5. **Review.** `risk-security-reviewer` reviews every change touching orders, risk, tax, costs,
    secrets or network calls. Routine docs-only changes skip steps 4 and 5.
 6. **Merge.** Lead opens the PR with the command output, the verdicts and the "unverified" list.
-   CI must be green. Aryan merges (merging is his by rule until he says otherwise).
+   CI must be green and any review that steps 4 and 5 require signed off. The lead then merges, pulls `main` and runs what the
+   PR needs. PRs touching protected files still wait for Aryan (docs/OWNER-MODE.md, 2026-12-27).
 7. **Record.** Lead ticks the criteria, sets ticket status, updates `HANDOFF.md` and `STATUS.md`.
 
 ## The money-logic rule

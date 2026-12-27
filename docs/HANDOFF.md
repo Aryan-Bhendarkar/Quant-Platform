@@ -346,3 +346,16 @@ look at the P1-02 chart.
 history (P1-11); the ASAHIINDIA membership date (P0-06); a contract note; the two emails.
 
 **Waits on time:** seven clean nightly runs (P0-24); five sessions of plan usage (P0-17).
+
+## Update 2026-12-27 (later): merged and applied
+
+**Merged:** #47 to #51. **Ran after pulling, all succeeded:** `qp data actions` (27,847 rows),
+`qp features build` (v4, 69,578,343 rows; NIFTYBEES has no gaps in 2019-2020),
+`qp data security-master` (17.07% of 2005-01-03 traded value still unknown), `qp data liquid-universe` (47,200 rows).
+
+**Merging rule changed** (docs/OWNER-MODE.md): the lead merges after an Opus sign-off and green CI;
+protected files still need Aryan. This replaces "merge PRs by hand" above.
+`.claude/skills/finish-ticket` still says to wait for the owner; it is protected, so only Aryan can
+change it.
+
+**Still needed before 2026-12-29:** the decision on the nightly NSE cross-check (above).
