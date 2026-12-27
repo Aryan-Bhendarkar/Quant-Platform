@@ -50,5 +50,6 @@ Scope: NSE and NSE Indices **website** requests made through `qp.data.nse_web`. 
   change. It would soften ADR 0017 clause 6 and CLAUDE.md, so it needs the owner's approval first.
 - Known gap: the nightly `nse_check` step talks to `mcp.nseindia.in`, which ADR 0017 treats
   separately. It does not read this record, retries a 401, 403, 429 or 451, and persists no stop.
-  Follow-up: ticket P0-25.
+  Follow-up: ticket P0-25,
+  done in ADR 0023 (proposed).
 - The record lives in a file, not `state.duckdb`, because CLI commands are not its writer.

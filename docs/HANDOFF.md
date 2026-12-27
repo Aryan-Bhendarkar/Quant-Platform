@@ -32,6 +32,8 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 - Owner-mode tickets: start with `$env:QP_OWNER_MODE=1; claude` and review every line.
 - The two emails in `docs/owner-downloads.md` section D.
 - Secrets in `.env`, git identity, merging PRs.
+- After an NSE MCP refusal (ADR 0023): check why, then `uv run qp data nse-mcp-clear`. Until then
+  no MCP request is sent; `qp data nse-clear` does not clear it.
 
 ## Rules for autonomous sessions
 
