@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -17,6 +18,7 @@ from hypothesis import strategies as st
 from qp.data.calendar import IST
 from qp.decision.portfolio import (
     VALIDATION_FILE,
+    VOL_FLOOR,
     Holding,
     Portfolio,
     PortfolioConfig,
@@ -1404,3 +1406,48 @@ def test_a_last_session_more_than_ten_days_old_makes_no_trades() -> None:
     out = _build(asof=ASOF + timedelta(days=11), last_session=LAST)
     assert out.trades == {}
     assert "stale_prices" in out.warnings
+
+
+# -- the volatility floor -----------------------------------------------------
+
+
+def _one_nearly_flat() -> pl.DataFrame:
+    """NAMES, the first of them moving 0.1% as much as the rest."""
+    return pl.concat([_prices(NAMES[:1], 0.00001), _prices(NAMES[1:], seed=2)])
+
+
+def test_a_nearly_flat_candidate_is_sized_at_the_volatility_floor() -> None:
+    prices = _one_nearly_flat()
+    out = _build(prices=prices, config=FREE)
+    other = math.sqrt(ewma_covariance(prices, NAMES[1:2], ASOF, FREE)[1][0, 0])
+    assert out.weights[NAMES[0]] / out.weights[NAMES[1]] == pytest.approx(other / VOL_FLOOR)
+    assert sum(out.weights.values()) == pytest.approx(1.0)
+
+
+def test_a_nearly_flat_candidate_does_not_get_the_book_sold() -> None:
+    holdings = {s: _held(0.04) for s in NAMES}
+    out = _build(prices=_one_nearly_flat(), holdings=holdings, config=FREE)
+    assert sum(out.weights.values()) == pytest.approx(1.0)
+    assert all(out.weights[s] > 0.03 for s in NAMES)
+
+
+# -- a delisted safe ETF ------------------------------------------------------
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.5])
+def test_a_delisted_safe_etf_is_not_bought_in_defensive_mode(weight: float) -> None:
+    holdings = {NAMES[0]: _held(0.05)}
+    if weight:
+        holdings[SAFE] = _held(weight)
+    out = _defensive(holdings, delisted=frozenset([SAFE]))
+    assert out.weights.get(SAFE, 0.0) == weight
+    assert out.trades == pytest.approx({NAMES[0]: -0.05})
+    assert "delisted" in out.reasons[SAFE]
+
+
+def test_delisted_does_not_force_the_safe_etf_to_be_sold() -> None:
+    gone = frozenset([SAFE])
+    assert _defensive({SAFE: _held(1.0)}, delisted=gone).trades == {}
+    # over the budget it is still trimmed, as it would be anyway
+    over = _defensive({SAFE: _held(0.8)}, delisted=gone, budget=0.6)
+    assert over.weights == pytest.approx({SAFE: 0.6})

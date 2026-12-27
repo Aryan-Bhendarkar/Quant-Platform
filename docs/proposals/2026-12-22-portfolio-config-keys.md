@@ -15,6 +15,7 @@ portfolio:
   vol_tolerance: 0.0025    # a held book over the vol target is trimmed this far under it
   max_price_stale_days: 10 # calendar days from the last session to the decision, and to the trade
   max_unpriced_share: 0.20 # unpriced share (delisted excluded); more: priced exits only
+  vol_floor: 0.10          # annual; a calmer candidate is sized as if it had this volatility
 ```
 
 Also for the owner to decide:
@@ -32,3 +33,8 @@ The tolerances are code constants (`TRIM_TOLERANCE`, `VOL_TOLERANCE`, `MAX_STALE
 let a book exceed a limit: a skipped sell must leave every limit satisfied, and a drift trim goes
 below the limit, not up to a looser one. A pro-rata sector or volatility trim can still make small
 sells in each name; what the margin stops is their repeating every session.
+
+`vol_floor` is the code constant `VOL_FLOOR`. It applies to sizing only, not to the measured
+portfolio volatility. 10% is a judgement, set below the usual volatility of an NSE stock; it has
+not been measured on real data. Without it a nearly flat price takes almost all the raw weight
+and the rest of the book is sold.

@@ -103,6 +103,12 @@ def _table(stocks: dict[str, tuple[float, float, float]]) -> pl.DataFrame:
     return pl.concat([index, injected])
 
 
+@pytest.fixture
+def no_coverage_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For tests of who is left out, on universes too small to lose a name and stay covered."""
+    monkeypatch.setattr("qp.strategies.nifty200_momentum.MIN_ELIGIBLE_SHARE", 0.0)
+
+
 def test_parameters_come_from_the_repo_config() -> None:
     strategy: Strategy = Nifty200Momentum()
     assert isinstance(strategy, Nifty200Momentum)
@@ -128,6 +134,7 @@ def test_volatility_scales_the_return(tmp_path: Path) -> None:
     assert _symbols(strategy.generate(AT, list(stocks), _view(stocks))) == ["CALM"]
 
 
+@pytest.mark.usefixtures("no_coverage_floor")
 def test_the_last_month_is_skipped(tmp_path: Path) -> None:
     """A jump inside the last 21 sessions adds no return (it only adds volatility)."""
     jumped = _path(0.0)
@@ -156,6 +163,7 @@ def test_every_lookback_counts_in_the_score(tmp_path: Path, decisive: str) -> No
     assert signals["score"].to_list() == pytest.approx([scores[s] for s in _symbols(signals)])
 
 
+@pytest.mark.usefixtures("no_coverage_floor")
 @pytest.mark.parametrize("vol", [0.0, 1e-9])
 def test_a_price_that_does_not_move_is_never_ranked(tmp_path: Path, vol: float) -> None:
     """Dividing by its volatility would put AAA first (1e-9) or make every score NaN (0)."""
@@ -166,6 +174,7 @@ def test_a_price_that_does_not_move_is_never_ranked(tmp_path: Path, vol: float) 
     assert _symbols(signals) == ["ZZZ", "YYY"]
 
 
+@pytest.mark.usefixtures("no_coverage_floor")
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 @pytest.mark.parametrize("column", [0, 1, 2], ids=["ret_6m", "ret_12m", "vol"])
 def test_a_stock_with_a_non_finite_feature_is_left_out(
@@ -234,6 +243,7 @@ def test_only_the_rows_it_needs_are_asked_for(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.usefixtures("no_coverage_floor")
 def test_only_the_given_universe_is_ranked_and_never_the_two_etfs(tmp_path: Path) -> None:
     stocks = {**_stocks(), OFF: _path(0.0001, 0.00001)}
     strategy = Nifty200Momentum(_config(tmp_path))
@@ -241,12 +251,14 @@ def test_only_the_given_universe_is_ranked_and_never_the_two_etfs(tmp_path: Path
     assert _symbols(chosen) == ["CCC", "DDD"]
 
 
+@pytest.mark.usefixtures("no_coverage_floor")
 def test_a_stock_without_the_latest_session_or_full_history_is_left_out(tmp_path: Path) -> None:
     stocks = {**_stocks(), "HALTED": _path(0.01, days=DAYS - 1), "NEW": _path(0.01, days=200)}
     strategy = Nifty200Momentum(_config(tmp_path))
     assert _symbols(strategy.generate(AT, list(stocks), _view(stocks))) == ["AAA", "BBB"]
 
 
+@pytest.mark.usefixtures("no_coverage_floor")
 def test_a_value_from_before_a_jump_is_never_ranked(tmp_path: Path) -> None:
     """AAA halves in one day inside both return windows: the store leaves those returns out from
     then on, and the older ones it still holds must not stand in for them."""
@@ -268,6 +280,15 @@ def test_a_table_that_was_not_rebuilt_gives_no_view(tmp_path: Path) -> None:
 def test_fewer_eligible_names_than_top_n_gives_no_view(tmp_path: Path) -> None:
     strategy = Nifty200Momentum(_config(tmp_path, top_n=5))
     assert strategy.generate(AT, list(DRIFTS), _view(_stocks())).is_empty()
+
+
+@pytest.mark.parametrize(("eligible", "ranked"), [(30, 0), (159, 0), (160, 25)])
+def test_a_partial_data_day_gives_no_view(tmp_path: Path, eligible: int, ranked: int) -> None:
+    """Of 200 names, 30 with data would give a "top 25" that sells good holdings for poor ones."""
+    universe = [f"S{i:03d}" for i in range(200)]
+    stocks = {name: (0.2, 0.2, 0.2) for name in universe[:eligible]}
+    strategy = Nifty200Momentum(_config(tmp_path, top_n=25))
+    assert strategy.generate(AT, universe, FeatureView(_table(stocks))).height == ranked
 
 
 def test_trend_off_gives_only_the_defensive_etf(tmp_path: Path) -> None:
