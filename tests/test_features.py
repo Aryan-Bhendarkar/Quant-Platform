@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from typer.testing import CliRunner
 
 import qp.features.build as build_module
 import qp.features.compute as compute_module
+import qp.features.store as store_module
 from qp import cli
 from qp.data import corporate_actions as ca
 from qp.data import quality
@@ -33,6 +35,7 @@ from qp.features.store import (
     AsOfError,
     FeatureVersionError,
     FeatureView,
+    StaleFeaturesError,
     check_as_of,
     write_features,
 )
@@ -1074,3 +1077,187 @@ def test_a_partial_staging_table_is_never_swapped_in(
     with pytest.raises(BuildError, match=r"2023|1999"):
         build_features(tmp_path, _no_actions)
     assert _table_files(tmp_path) == before
+
+
+# ------------------------------------------- features older than the corporate-action table
+
+
+def _actions(*rows: tuple[date, str, str, float | None]) -> pl.DataFrame:
+    """(ex_date, kind, status, factor) rows on AAA, in the shape of the stored table."""
+    records = [
+        {name: None for name in ca.ACTION_SCHEMA}
+        | {
+            "symbol": "AAA",
+            "ex_date": ex,
+            "as_of": ex,
+            "kind": kind,
+            "status": status,
+            "factor": factor,
+        }
+        for ex, kind, status, factor in rows
+    ]
+    return pl.DataFrame(records, schema=ca.ACTION_SCHEMA)
+
+
+SPLIT = (date(2023, 6, 1), "split", ca.APPLIED, 0.5)
+
+
+def _built_with(data_dir: Path, table: pl.DataFrame) -> None:
+    days, closes = _true_prices(300, date(2023, 1, 1), seed=99)
+    _store(data_dir, _series_prices(days, closes, ["EQ"] * 300))
+    ca.write_actions(table, data_dir)
+    build_features(data_dir, _no_actions)
+
+
+def test_features_built_before_a_new_split_are_refused(tmp_path: Path) -> None:
+    _built_with(tmp_path, _actions())
+    FeatureView.open(tmp_path)
+    ca.write_actions(_actions(SPLIT), tmp_path)
+    with pytest.raises(StaleFeaturesError, match="qp features build"):
+        FeatureView.open(tmp_path)
+    build_features(tmp_path, _no_actions)
+    FeatureView.open(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        (date(2023, 6, 1), "dividend", ca.APPLIED, None),  # no price feature reads dividends
+        (date(2023, 6, 1), "split_or_bonus", "inferred", 0.5),  # never applied
+        (date(2023, 6, 1), "split", ca.REJECTED, 0.5),
+        (date(2026, 6, 1), "split", ca.APPLIED, 0.5),  # holdout: not in the features
+    ],
+)
+def test_a_new_row_that_changes_no_feature_does_not_make_them_stale(
+    tmp_path: Path, extra: tuple[date, str, str, float | None]
+) -> None:
+    _built_with(tmp_path, _actions(SPLIT))
+    ca.write_actions(_actions(SPLIT, extra), tmp_path)
+    FeatureView.open(tmp_path)
+
+
+def test_unstamped_features_are_refused_only_if_the_table_is_newer(tmp_path: Path) -> None:
+    """A store built before the stamp existed: the file times are all there is to go by."""
+    _built_with(tmp_path, _actions())
+    (tmp_path / "features" / store_module.STAMP).unlink()
+    FeatureView.open(tmp_path)
+    table = tmp_path / "reference" / ca.TABLE_NAME
+    later = table.stat().st_mtime + 3600
+    os.utime(table, (later, later))
+    with pytest.raises(StaleFeaturesError, match="qp features build"):
+        FeatureView.open(tmp_path)
+
+
+def test_the_build_stamps_the_actions_it_was_given_not_a_newer_file(tmp_path: Path) -> None:
+    _built_with(tmp_path, _actions())
+    ca.write_actions(_actions(SPLIT), tmp_path)
+    build_features(tmp_path, _no_actions, actions=_actions())  # read before the table changed
+    with pytest.raises(StaleFeaturesError):
+        FeatureView.open(tmp_path)
+
+
+def test_data_actions_says_when_the_stored_features_are_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert store_module.ACTIONS_TABLE.name == ca.TABLE_NAME
+    _built_with(tmp_path, _actions())
+    folder = tmp_path / "raw" / "corporate_actions" / "equity"
+    folder.mkdir(parents=True)
+    (folder / "CF-CA-equities-2023.csv").write_text(
+        '"SYMBOL","COMPANY NAME","SERIES","PURPOSE","FACE VALUE","EX-DATE"\n'
+        '"AAA","Aaa Ltd","EQ","Annual General Meeting","10","01-Jun-2023"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    quiet = CliRunner().invoke(cli.app, ["data", "actions"])
+    assert quiet.exit_code == 0, quiet.output
+    assert "qp features build" not in quiet.output
+    (folder / "CF-CA-equities-bonus.csv").write_text(
+        '"SYMBOL","COMPANY NAME","SERIES","PURPOSE","FACE VALUE","EX-DATE"\n'
+        '"AAA","Aaa Ltd","EQ","Bonus 1:1","10","01-Jun-2023"\n',
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(cli.app, ["data", "actions"])
+    assert result.exit_code == 0, result.output
+    assert "WARNING" in result.output
+    assert "qp features build" in result.output
+
+
+@pytest.mark.leakage
+def test_price_windows_over_a_listed_demerger_are_null_and_earlier_ones_unchanged() -> None:
+    """A 10% demerger is no jump by size, so only the filing can tell."""
+    closes = _random_closes(300, 101)["S0"]
+    closes[150:] = [c * 0.9 for c in closes[150:]]
+    plain = _frame({"AAA": closes})
+    marked = plain.with_columns((pl.col("date") == _days(300)[150]).alias("price_break"))
+    before, after = compute_features(plain), compute_features(marked)
+    day = _days(300)[150]
+    assert _value(before, "AAA", day, "ret_1m") is not None
+    assert _value(after, "AAA", day, "ret_1m") is None
+    assert _value(after, "AAA", _days(300)[170], "ret_1m") is None
+    assert _value(after, "AAA", _days(300)[171], "ret_1m") is not None
+    assert _value(after, "AAA", _days(300)[170], "adv_20d") is not None
+    earlier = pl.col("date") < day
+    assert before.filter(earlier).equals(after.filter(earlier))
+
+
+def test_a_new_listed_demerger_makes_the_stored_features_stale(tmp_path: Path) -> None:
+    _built_with(tmp_path, _actions())
+    ca.write_actions(_actions((date(2023, 6, 1), ca.DEMERGER, ca.LISTED, None)), tmp_path)
+    with pytest.raises(StaleFeaturesError):
+        FeatureView.open(tmp_path)
+
+
+def test_the_cli_build_refuses_an_action_table_written_by_older_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It has no demerger rows: a table of this feature version must not be built from it."""
+    _, _, prices, history = _renamed(400, 200)
+    _store(tmp_path, prices)
+    table = tmp_path / "reference" / ca.TABLE_NAME
+    table.parent.mkdir(parents=True)
+    pl.DataFrame(schema=ca.ACTION_SCHEMA).write_parquet(table)  # as the old write_actions did
+    master = tmp_path / "reference" / "security_master"
+    master.mkdir(parents=True)
+    history.write_parquet(master / "symbol_history.parquet")
+    code, output = _features_build(monkeypatch, tmp_path)
+    assert code == 1
+    assert "qp data actions" in output
+    assert not (tmp_path / "features").exists()
+
+
+def test_an_old_feature_version_says_to_rebuild_the_actions_first(tmp_path: Path) -> None:
+    table = compute_features(_frame(_random_closes(80, 91)))
+    write_features(table.with_columns(pl.lit("v3").alias("version")), tmp_path)
+    with pytest.raises(FeatureVersionError, match=r"qp data actions.*then `qp features build`"):
+        FeatureView.open(tmp_path)
+
+
+def test_stamped_features_without_their_action_table_are_refused(tmp_path: Path) -> None:
+    _built_with(tmp_path, _actions(SPLIT))
+    (tmp_path / "reference" / ca.TABLE_NAME).unlink()
+    with pytest.raises(StaleFeaturesError, match="qp data actions"):
+        FeatureView.open(tmp_path)
+
+
+@pytest.mark.leakage
+def test_the_real_build_leaves_price_features_out_across_a_listed_demerger(tmp_path: Path) -> None:
+    """End to end: the stored demerger row, the adjustment, the build. 10% is no jump by size."""
+    days, closes = _true_prices(300, date(2023, 1, 1), seed=103)
+    closes[150:] = [c * 0.9 for c in closes[150:]]
+    _store(tmp_path, _series_prices(days, closes, ["EQ"] * 300))
+    table = _actions((days[150], ca.DEMERGER, ca.LISTED, None))
+    ca.write_actions(table, tmp_path)
+    build_features(tmp_path, lambda px: ca.adjusted_prices(px, table, days[-1], keep_key=True))
+    built = _built(tmp_path)
+    assert _value(built, "AAA", days[149], "ret_1m") is not None
+    assert _value(built, "AAA", days[150], "ret_1m") is None
+    assert _value(built, "AAA", days[150], "adv_20d") is not None
+
+
+def test_writing_another_table_drops_the_stamp_of_the_old_one(tmp_path: Path) -> None:
+    _built_with(tmp_path, _actions(SPLIT))
+    stamp = tmp_path / "features" / store_module.STAMP
+    assert stamp.is_file()
+    write_features(compute_features(_frame(_random_closes(80, 104))), tmp_path)
+    assert not stamp.exists()

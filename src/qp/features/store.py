@@ -12,11 +12,17 @@ The full store is tens of millions of rows: pass `symbols` and `feature_names` w
 needed. They are applied to the scan before anything is loaded (`None` means no filter).
 
 `FeatureView.open` refuses a table built by another `FEATURE_VERSION`: the same feature name means
-something else there. Rebuild with `qp features build`.
+something else there. It also refuses one built before the applied splits and bonuses or the listed
+demergers in the corporate-action table last changed (`qp data actions` without a rebuild), known by
+the digest the build leaves in `STAMP`; a table without a stamp is refused if the action table's
+file is newer, and a stamped one if the action table is gone. The stamp covers the action table
+only: a rebuilt symbol history or changed prices are not noticed.
+Rebuild with `qp features build`.
 """
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Collection
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -24,8 +30,12 @@ from pathlib import Path
 import polars as pl
 
 from qp.features.compute import CLOSE_KNOWN, FEATURE_VERSION, IST_OFFSET
+from qp.validation.holdout import holdout_start
 
 FOLDER = "features"
+STAMP = "built_from_actions.sha256"
+# qp.data.corporate_actions.TABLE_NAME, restated: research code may not import it (a test pins it)
+ACTIONS_TABLE = Path("reference") / "corporate_actions.parquet"
 
 
 class AsOfError(ValueError):
@@ -34,6 +44,55 @@ class AsOfError(ValueError):
 
 class FeatureVersionError(ValueError):
     """The stored table was built by another version of the feature definitions."""
+
+
+class StaleFeaturesError(ValueError):
+    """The stored table is older than the corporate actions it should be adjusted for."""
+
+
+def actions_digest(actions: pl.DataFrame | pl.LazyFrame) -> str:
+    """A fingerprint of the rows of the action table that change a stored feature: applied splits
+    and bonuses and listed demergers before the holdout. Dividends and rows never applied do not."""
+    adjusting = (
+        (pl.col("status") == "applied")
+        & pl.col("kind").is_in(["split", "bonus"])
+        & pl.col("factor").is_not_null()
+    )
+    breaking = (pl.col("status") == "listed") & (pl.col("kind") == "demerger")
+    rows = (
+        actions.lazy()
+        .filter((adjusting | breaking) & (pl.col("ex_date") < holdout_start()))
+        .select("symbol", "ex_date", "kind", "factor")
+        .sort("symbol", "ex_date", "kind", "factor")
+        .collect()
+        .rows()
+    )
+    return hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()
+
+
+def stale_reason(data_dir: Path) -> str:
+    """Why the stored features are behind the action table, or "" if they are not (or there are
+    no features, or neither a table nor a stamp, to compare)."""
+    table, folder = data_dir / ACTIONS_TABLE, data_dir / FOLDER
+    files = list(folder.glob("features_*.parquet"))
+    stamp = folder / STAMP
+    if not files or not (table.is_file() or stamp.is_file()):
+        return ""
+    if not table.is_file():
+        return (
+            f"{table} is gone, but the features in {folder} were built from it: run "
+            "`qp data actions`, then `qp features build`"
+        )
+    if stamp.is_file():
+        stale = stamp.read_text(encoding="utf-8").strip() != actions_digest(pl.scan_parquet(table))
+    else:
+        stale = table.stat().st_mtime > min(file.stat().st_mtime for file in files)
+    if not stale:
+        return ""
+    return (
+        f"the features in {folder} were built before the splits, bonuses or demergers in {table} "
+        "last changed: run `qp features build`"
+    )
 
 
 def _bound(asof: date | datetime) -> datetime:
@@ -64,6 +123,7 @@ def write_features(table: pl.DataFrame, data_dir: Path, *, replace: bool = True)
     if replace:
         for old in folder.glob("features_*.parquet"):
             old.unlink()
+        (folder / STAMP).unlink(missing_ok=True)
     written = []
     for year in sorted(table["date"].dt.year().unique().to_list()):
         target = folder / f"features_{year}.parquet"
@@ -92,8 +152,10 @@ class FeatureView:
         if found != [FEATURE_VERSION]:
             raise FeatureVersionError(
                 f"features in {data_dir / FOLDER} are version {sorted(map(str, found))}, this code "
-                f"needs {FEATURE_VERSION}: run `qp features build`"
+                f"needs {FEATURE_VERSION}: run `qp data actions` first, then `qp features build`"
             )
+        if reason := stale_reason(data_dir):
+            raise StaleFeaturesError(reason)
         return cls(frame)
 
     def _known(

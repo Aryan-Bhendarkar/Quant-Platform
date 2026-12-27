@@ -20,8 +20,9 @@ Its URL is the one NSE's own "All Reports" listing gives for "Surveillance Indic
   counts as a miss like a 404. A damaged copy already in the NSE cache is moved to `bad/` there
   and asked for again; it is not an answer from NSE, so never a refusal.
 - No other fault here (calendar, damaged held file or record, disk) fails the daily run: the old
-  tables are kept and go stale, and the step returns what went wrong, so that the run records it
-  as "degraded", not "ok". Only a refusal that cannot be recorded fails the run.
+  tables are kept but read as unknown until a build succeeds (`rebuild`), and the step returns
+  what went wrong, so that the run records it as "degraded", not "ok". Only a refusal that cannot
+  be recorded fails the run.
 """
 
 import csv
@@ -259,6 +260,24 @@ def note_first_held(data_dir: Path, today: date) -> None:
         risk_flags.write_first_held(data_dir, record)
 
 
+def rebuild(
+    data_dir: Path, *, next_session: Callable[[date], date], now: datetime
+) -> risk_flags.RiskFlags:
+    """Rebuild and save the flags from every file held. If that fails, for whatever reason, the
+    flags saved before are marked unknown from `now` (`risk_flags.BAD_WINDOWS`) and the error is
+    raised."""
+    try:
+        note_first_held(data_dir, now.astimezone(IST).date())
+        risk_flags.save(risk_flags.build(data_dir, next_session=next_session), data_dir)
+        risk_flags.note_build_ok(data_dir, now)
+    except Exception as error:
+        reason = f"{type(error).__name__}: {error}"
+        if unprotected := risk_flags.note_build_failed(data_dir, now, reason):
+            raise risk_flags.RiskFlagError(f"{unprotected} ({reason})") from error
+        raise
+    return risk_flags.load(data_dir)
+
+
 def reg_ind_step(
     data_dir: Path,
     *,
@@ -272,8 +291,8 @@ def reg_ind_step(
     an earlier day's is, because the flags have a gap."""
 
     def risk_flags_step(session: date) -> str:
-        # nothing here may end the session: the old tables stay, and go stale if this persists.
-        # `NseRecordError` is deliberately not caught.
+        # nothing here may end the session: the old tables stay, but read as unknown from now
+        # until a build succeeds. `NseRecordError` is deliberately not caught.
         problems: list[str] = []
         try:
             for day in (previous_session(session), session):
@@ -284,8 +303,7 @@ def reg_ind_step(
                     problems.append(f"REG_IND {day}: {outcome}")
                 if outcome in ("blocked", "offline"):
                     break
-            note_first_held(data_dir, now().date())
-            risk_flags.save(risk_flags.build(data_dir, next_session=next_session), data_dir)
+            rebuild(data_dir, next_session=next_session, now=now())
         except (
             risk_flags.FlagsUnavailable,
             risk_flags.RiskFlagError,
@@ -294,7 +312,11 @@ def reg_ind_step(
             pl.exceptions.PolarsError,
         ) as error:
             log.warning("risk flags not updated (%s: %s)", type(error).__name__, error)
-            problems.append(f"risk flags not updated ({type(error).__name__}: {error})")
+            reason = f"{type(error).__name__}: {error}"
+            # also for a fault before the build, such as a damaged record
+            if unprotected := risk_flags.note_build_failed(data_dir, now(), reason):
+                problems.insert(0, unprotected)  # first: the note is cut short
+            problems.append(f"risk flags not updated ({reason})")
         return "; ".join(problems)[:NOTE_LENGTH]
 
     return risk_flags_step

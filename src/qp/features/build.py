@@ -28,7 +28,7 @@ import polars as pl
 from filelock import FileLock
 
 from qp.features.compute import compute_wide, to_long
-from qp.features.store import FOLDER, write_features
+from qp.features.store import ACTIONS_TABLE, FOLDER, STAMP, actions_digest, write_features
 from qp.validation.holdout import research_prices
 
 Adjust = Callable[[pl.DataFrame], pl.DataFrame]
@@ -65,15 +65,29 @@ def _check_staging(folder: Path, expected: dict[int, int]) -> None:
         raise BuildError(f"the new feature table is not complete, the old one is kept ({detail})")
 
 
-def build_features(data_dir: Path, adjust: Adjust) -> BuildReport:
+def build_features(
+    data_dir: Path, adjust: Adjust, *, actions: pl.DataFrame | None = None
+) -> BuildReport:
     """Compute and write features for every EQ symbol in the research window.
+
+    `actions` is the corporate-action table `adjust` applies; left out, the stored one is taken to
+    be it. Its digest is kept with the features so that a later change to it is noticed
+    (`qp.features.store`).
 
     Raises `filelock.Timeout` at once if another build holds the lock."""
     with FileLock(data_dir / LOCK_NAME, timeout=0):
-        return _build(data_dir, adjust)
+        return _build(data_dir, adjust, actions)
 
 
-def _build(data_dir: Path, adjust: Adjust) -> BuildReport:
+def _digest_of(data_dir: Path, actions: pl.DataFrame | None) -> str | None:
+    """The digest of `actions`, else of the stored table; None when there is neither."""
+    if actions is not None:
+        return actions_digest(actions)
+    stored = data_dir / ACTIONS_TABLE
+    return actions_digest(pl.scan_parquet(stored)) if stored.is_file() else None
+
+
+def _build(data_dir: Path, adjust: Adjust, actions: pl.DataFrame | None) -> BuildReport:
     """The build itself; the caller holds the lock.
 
     The table is written to a staging folder and swapped in at the end, so a crash leaves the
@@ -83,6 +97,7 @@ def _build(data_dir: Path, adjust: Adjust) -> BuildReport:
     retired = data_dir / "features_old"
     if retired.exists() and not final.exists():
         retired.replace(final)  # a build was killed between the two renames of the swap
+    digest = _digest_of(data_dir, actions)  # before the prices: a change after this reads stale
     raw = (
         research_prices(data_dir)
         .filter(pl.col("series").is_in(EQUITY_SERIES))
@@ -95,6 +110,8 @@ def _build(data_dir: Path, adjust: Adjust) -> BuildReport:
     columns = ["symbol", "date", "series", "adj_close", "turnover"]
     if "security_key" in adjusted.columns:
         columns.append("security_key")  # windows run on the company, so a rename is one series
+    if "price_break" in adjusted.columns:
+        columns.append("price_break")  # a listed demerger
     wide = compute_wide(adjusted.select(columns), raw["date"].unique().to_list())
     staging_root = data_dir / "features_building"
     if staging_root.exists():
@@ -107,6 +124,8 @@ def _build(data_dir: Path, adjust: Adjust) -> BuildReport:
         rows[year] = part.height
         write_features(part, staging_root, replace=False)
     _check_staging(staging_root / FOLDER, rows)
+    if digest is not None:
+        (staging_root / FOLDER / STAMP).write_text(digest, encoding="utf-8")
     # swap: the old table stays whole until the new one is complete
     if retired.exists():
         shutil.rmtree(retired)

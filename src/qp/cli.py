@@ -500,6 +500,8 @@ def actions_data() -> None:
     raw/corporate_actions and the hand-recorded actions (kept only where the prices show them),
     add the clean-ratio price jumps with no action as `inferred` rows (reported, never applied),
     and print what could not be parsed or matched."""
+    from qp.features import store as feature_store  # noqa: PLC0415
+
     data_dir = _data_dir()
     history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
     history = pl.read_parquet(history_file) if history_file.exists() else None
@@ -540,6 +542,8 @@ def actions_data() -> None:
     for row in unmatched.head(15).iter_rows(named=True):
         typer.echo(f"  {row['symbol']} {row['ex_date']} {row['kind']} {row['ratio']}")
     typer.echo(f"wrote {file} ({table.height} rows)")
+    if stale := feature_store.stale_reason(data_dir):
+        typer.echo(f"WARNING: {stale}")
 
 
 @data_app.command("check")
@@ -772,12 +776,12 @@ def flags_data(
         raise typer.Exit(1) from error
     try:
         calendar = NseCalendar.load()
-        nse_files.note_first_held(data_dir, datetime.now(IST).date())
-        built = risk_flags.build(data_dir, next_session=calendar.next_session)
+        built = nse_files.rebuild(
+            data_dir, next_session=calendar.next_session, now=datetime.now(IST)
+        )
     except (risk_flags.FlagsUnavailable, risk_flags.RiskFlagError, CalendarError) as error:
         typer.echo(f"failed: {error}", err=True)
         raise typer.Exit(1) from error
-    risk_flags.save(built, data_dir)
     first, last = built.snapshots["as_of"].min(), built.snapshots["as_of"].max()
     typer.echo(f"{built.snapshots.height} snapshot(s), {first!s} to {last!s}")
     for flag, count in built.rows.group_by("flag").len().sort("flag").iter_rows():
@@ -828,7 +832,7 @@ def features_build() -> None:
         return adjusted_prices(prices, actions, prices["date"].max(), history, keep_key=True)  # type: ignore[arg-type]
 
     try:
-        report = build_features(data_dir, adjust)
+        report = build_features(data_dir, adjust, actions=actions)
     except Timeout as error:
         typer.echo("FAILED: another `qp features build` is running", err=True)
         raise typer.Exit(1) from error

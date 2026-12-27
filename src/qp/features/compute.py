@@ -22,7 +22,12 @@ ratio: a split and a bonus together (ITC 2005-09-21, 1/15), a 100:1 ETF unit spl
 percent, and just under the deepest real one-day fall in them (SATYAMCOMP 2009-01-07, x0.225). A
 grid of combined ratios was tried instead and dropped: at 5 percent it misses ITC and already hits
 falls that look real (GTL 2011-06-20, COREEDUTEC 2013-02-25, both near 3/8). Combined actions
-milder than 0.22 are NOT caught.
+milder than 0.22 are NOT caught by the price move.
+
+Listed demergers: a row marked `price_break` (`adjusted_prices`: the first trade from a demerger
+ex-date in NSE's corporate-action files) is a jump whatever the move, since the holder got shares
+the price no longer carries. A demerger in no filed row is caught only by the move, and so are
+rights issues.
 
 Every price window that crosses a jump is null; `adv_20d` is rupees traded and is kept. The first
 rule is the `inferred` rule of `qp.data.quality` without its last condition: that spares a jump the
@@ -64,7 +69,8 @@ import polars as pl
 
 # v2: windows count BE/BZ days, and are null over missing sessions or an unexplained jump
 # v3: a fall below EXTREME_RATIO is a jump as well
-FEATURE_VERSION = "v3"
+# v4: so is a demerger listed by NSE
+FEATURE_VERSION = "v4"
 CLOSE_KNOWN = time(16, 30)  # IST: the official close is known after this
 IST_OFFSET = timedelta(hours=5, minutes=30)
 MONTH = 21  # trading days
@@ -113,9 +119,12 @@ def compute_wide(adjusted: pl.DataFrame, sessions: Iterable[date] | None = None)
         .cast(pl.String)
         .alias("_key"),
         (pl.col("series") == "EQ" if "series" in adjusted.columns else pl.lit(True)).alias("_eq"),
+        (pl.col("price_break") if "price_break" in adjusted.columns else pl.lit(False)).alias(
+            "_break"
+        ),
     )
     frame = (
-        keyed.select("_key", "symbol", "date", "adj_close", "turnover", "_eq")
+        keyed.select("_key", "symbol", "date", "adj_close", "turnover", "_eq", "_break")
         .filter(pl.col("adj_close").is_not_null() & (pl.col("adj_close") > 0))
         .sort(
             "_key", "date", "_eq", "turnover", "symbol", descending=[False, False, True, True, True]
@@ -136,8 +145,7 @@ def compute_wide(adjusted: pl.DataFrame, sessions: Iterable[date] | None = None)
             raise ValueError("a price row is dated on a day that is not in `sessions`")
     close = pl.col("adj_close")
     frame = frame.with_columns(
-        _is_jump(close / close.shift(1).over("_key"))
-        .fill_null(False)
+        (_is_jump(close / close.shift(1).over("_key")).fill_null(False) | pl.col("_break"))
         .cast(pl.Int32)
         .cum_sum()
         .over("_key")

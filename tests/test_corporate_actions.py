@@ -1102,3 +1102,87 @@ def test_an_action_in_the_gap_of_a_reused_symbol_adjusts_neither_company() -> No
 
 def test_two_spells_claiming_the_symbol_on_the_same_day_leave_it_on_the_plain_symbol() -> None:
     assert _key_on(12, overlap=True) == "X"  # A (to day 14) and B (from day 10) both claim it
+
+
+# ---- listed demergers break the series (nothing is adjusted) ---------------------------------
+
+DEM_DAYS = [date(2020, 1, 6), date(2020, 1, 7), date(2020, 1, 9), date(2020, 1, 10)]
+
+
+def _dem_raw(purpose: str, ex: date = date(2020, 1, 8), symbol: str = "AAA") -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "symbol": [symbol],
+            "company": [""],
+            "series": ["EQ"],
+            "purpose": [purpose],
+            "face_value": [10.0],
+            "ex_date": [ex],
+            "source": ["CF-CA-equities.csv"],
+        }
+    )
+
+
+def _dem_prices(symbol: str = "AAA") -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "date": DEM_DAYS,
+            "symbol": [symbol] * 4,
+            "series": ["EQ"] * 4,
+            "close": [100.0, 101.0, 70.0, 71.0],
+            "volume": [10] * 4,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "purpose", ["Demerger", " Scheme Of Demerger", "De-Merger", "Rights 1:1 / Demerger"]
+)
+def test_a_listed_demerger_is_stored_as_listed_never_applied(purpose: str) -> None:
+    rows = ca.build_actions(_dem_raw(purpose)).frame.filter(pl.col("kind") == ca.DEMERGER)
+    assert rows.select("status", "factor", "as_of").rows() == [(ca.LISTED, None, date(2020, 1, 8))]
+
+
+def test_a_scheme_that_does_not_say_demerger_is_not_listed_as_one() -> None:
+    assert ca.build_actions(_dem_raw("Scheme Of Arrangement")).frame.is_empty()
+
+
+@pytest.mark.leakage
+def test_the_first_trade_from_a_listed_demerger_is_marked_and_no_price_changes() -> None:
+    table = ca.build_actions(_dem_raw("Demerger")).frame  # ex-date a day without trading
+    out = ca.adjusted_prices(_dem_prices(), table, DEM_DAYS[-1])
+    assert out["price_break"].to_list() == [False, False, True, False]
+    assert out["adj_close"].to_list() == out["close"].to_list()
+    early = ca.adjusted_prices(_dem_prices(), table, DEM_DAYS[1])  # not ex yet
+    assert "price_break" not in early.columns
+
+
+def test_a_demerger_filed_under_a_later_symbol_marks_the_old_one() -> None:
+    history = pl.DataFrame(
+        {
+            "security_id": ["S1", "S1"],
+            "symbol": ["AAA", "NEW"],
+            "valid_from": [date(2005, 1, 3), date(2022, 1, 3)],
+            "valid_to": [date(2022, 1, 2), None],
+            "as_of": [date(2005, 1, 3), date(2022, 1, 3)],
+        }
+    )
+    table = ca.build_actions(_dem_raw("Demerger", symbol="NEW")).frame
+    out = ca.adjusted_prices(_dem_prices(), table, DEM_DAYS[-1], history)
+    assert out["price_break"].to_list() == [False, False, True, False]
+
+
+def test_demerger_rows_of_bond_series_are_not_listed_against_the_share() -> None:
+    """IDFC 2015: the bonds (H1..HE) are filed ex 29 September, the share ex 1 October."""
+    filed = _dem_raw(" Demerger", date(2015, 9, 29), "IDFC")
+    bonds = [filed.with_columns(pl.lit(name).alias("series")) for name in ("HA", "HE", "H1", "H9")]
+    share = _dem_raw(" Demerger", date(2015, 10, 1), "IDFC")
+    built = ca.build_actions(pl.concat([*bonds, share]))
+    rows = built.frame.filter(pl.col("kind") == ca.DEMERGER)
+    assert rows.select("ex_date", "series").rows() == [(date(2015, 10, 1), "EQ")]
+
+
+@pytest.mark.parametrize("series", ["BE", "BZ"])
+def test_a_demerger_of_a_share_in_trade_for_trade_is_listed(series: str) -> None:
+    raw = _dem_raw("Demerger").with_columns(pl.lit(series).alias("series"))
+    assert ca.build_actions(raw).frame.filter(pl.col("kind") == ca.DEMERGER).height == 1

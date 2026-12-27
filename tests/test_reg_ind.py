@@ -703,3 +703,48 @@ def test_the_step_note_is_cut_to_the_same_length_as_the_bhavcopy_one(
     assert status == "degraded"
     assert len(detail) == nse_files.NOTE_LENGTH == official_bhavcopy.NOTE_LENGTH == 300
     assert detail in outcome.detail
+
+
+@pytest.mark.parametrize("fault", ["held_file", "record"])
+def test_after_a_flags_fault_the_step_leaves_no_name_reading_clear(
+    tmp_path: Path, fault: str
+) -> None:
+    run(tmp_path, Archive())
+    ask = {"names": {"gsm_stage"}, "universe": {"S0000"}}
+    calendar = {"next_session": next_session, "previous_session": previous_session}
+    after = next_session(DAY)
+    assert rf.flagged_symbols(rf.load(tmp_path), after, **ask, **calendar) == set()
+    name = "REG_IND081226 (1).csv" if fault == "held_file" else rf.FIRST_HELD
+    (tmp_path / rf.REG_IND_DIR / name).write_text("broken", encoding="utf-8")
+    run(tmp_path, Archive())
+    with pytest.raises(rf.FlagsUnavailable, match="known to be bad"):
+        rf.flagged_symbols(rf.load(tmp_path), after, **ask, **calendar)
+
+
+def test_the_step_says_so_when_the_flags_can_neither_be_marked_nor_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(tmp_path, Archive())
+    (tmp_path / rf.REG_IND_DIR / "REG_IND081226 (1).csv").write_text("broken", encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def no_write(*_: object) -> None:
+        raise OSError("disk full")
+
+    def no_delete(path: Path, missing_ok: bool = False) -> None:
+        if path.name == rf.SNAPSHOTS_FILE.name:
+            raise PermissionError("in use")
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(rf, "write_json", no_write)
+    monkeypatch.setattr(Path, "unlink", no_delete)
+    step = nse_files.reg_ind_step(
+        tmp_path,
+        previous_session=previous_session,
+        next_session=next_session,
+        transport=lambda: web.ThrottledTransport(Archive()),
+        now=lambda: NOW,
+    )
+    assert step(DAY).startswith(rf.UNPROTECTED)
+    with pytest.raises(rf.RiskFlagError, match=rf.UNPROTECTED):
+        nse_files.rebuild(tmp_path, next_session=next_session, now=NOW)
