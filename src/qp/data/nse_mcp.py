@@ -4,6 +4,10 @@ stored closes against it (docs/research/nse-mcp-evaluation.md, ADR 0014).
 Rules: at most one call per second; only listed read tools (never `force_gc`); answers about a
 past date are cached under `QP_DATA_DIR/cache/nse_mcp/`; symbols are not unique across series,
 so history is filtered to `EQ` and a bulk-quote mismatch is re-checked on `EQ` history.
+
+A 401, 403, 429 or 451, a redirect, a web page or captcha, or an error worded as a denial is a
+stop (ADR 0023): it is not retried, and nothing more is sent, in this run or a later one, until the
+owner runs `qp data nse-mcp-clear`.
 """
 
 import hashlib
@@ -11,17 +15,19 @@ import http.client
 import json
 import logging
 import os
+import re
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import polars as pl
 
+from qp.data import nse_web
 from qp.data.calendar import IST
 
 URL = "https://mcp.nseindia.in/bhavcopy/cm/mcp"
@@ -47,6 +53,8 @@ MAX_RECHECKS = 30  # EQ-history re-checks per run (1.1 s each)
 MAX_UNVERIFIED_SHARE = 0.1  # above this, the check is incomplete
 CLOSE_TOLERANCE = 0.01  # rupees
 VOLUME_TOLERANCE = 1  # shares
+REDIRECTS = range(300, 400)  # never followed; a stop (ADR 0023)
+MAX_ERROR_BODY = 65_536  # bytes of an error status's body that are read
 USER_AGENT = "qp/0.1 (personal research)"
 log = logging.getLogger("qp.data.nse_mcp")
 
@@ -55,6 +63,205 @@ Transport = Callable[[str, dict[str, Any]], Any]
 
 class NseMcpError(Exception):
     """An NSE MCP call failed or answered with an error."""
+
+
+class NseMcpBlockedError(NseMcpError):
+    """The server refused us, now or earlier: do not retry. A handler of `NseMcpError` that
+    carries on must let this one through, or the refusal would pass for one missing answer."""
+
+
+# A refusal is remembered as ADR 0021 does it for the websites, in a record of its own (ADR 0023):
+# `state/nse_mcp_refusal.json` plus a one-line flag, either of which blocks. It does not expire.
+BLOCK_FLAG: Final = "nse_mcp_blocked.txt"
+REFUSAL_STATE: Final = Path("state") / "nse_mcp_refusal.json"
+
+# The same refusal held in this process, set before anything is written to disk.
+_refused: str | None = None
+
+# Rate-limit and status wording that `nse_web.DENIAL_TEXT` does not cover. A status number counts
+# only after "HTTP" or "status": a bare "code 451" can be a scrip or company code.
+_LIMIT_TEXT: Final = re.compile(
+    r"\brate[\s_-]*limit|\bthrottled\b|\btoo[\s_-]*many[\s_-]*requests\b|\bquota\s+exceeded\b"
+    r"|\b(?:http(?:\s+status)?|status)(?:\s+code)?[\s:=]*(?:401|403|429|451)\b",
+    re.IGNORECASE,
+)
+
+
+def _says_no(text: str) -> bool:
+    return bool(nse_web.DENIAL_TEXT.search(text) or _LIMIT_TEXT.search(text))
+
+
+def _is_page(text: str) -> bool:
+    """The server only ever sends JSON, so markup is an interstitial or a block page."""
+    return text.lstrip("\ufeff \t\r\n").startswith("<")
+
+
+def _denied_error(error: Any, beside: Mapping[str, Any]) -> str | None:
+    """An `error` value that is a refusal, by its words or by a `code` or `status` in it or
+    beside it (a number or a string)."""
+    said, holders = str(error), [beside]
+    if isinstance(error, dict):
+        keys = nse_web.DENIAL_KEYS | {"data"}
+        said = " ".join(str(v) for k, v in error.items() if k.lower() in keys)
+        holders.append(error)
+    refusing = {str(status) for status in nse_web.BLOCKED_STATUSES}
+    for holder in holders:
+        for key in ("code", "status"):
+            if str(holder.get(key)) in refusing:
+                return f"{key} {holder[key]}: {said}"
+    return said if _says_no(said) else None
+
+
+def _denied_object(value: Any) -> str | None:
+    """A JSON denial. An `error` is always checked. A message or title counts, as in `nse_web`,
+    only in an object with no rows or nested data."""
+    if not isinstance(value, dict):
+        return None
+    if (error := value.get("error")) and (refusal := _denied_error(error, value)):
+        return refusal
+    if any(isinstance(v, list | dict) and v for v in value.values()):
+        return None
+    for key, said in value.items():
+        if key.lower() in nse_web.DENIAL_KEYS and isinstance(said, str) and _says_no(said):
+            return said
+    return None
+
+
+def _denied_result(result: Mapping[str, Any]) -> str | None:
+    """A tool result, failed or not, that is a refusal."""
+    content = result.get("content")
+    text = "".join(
+        str(c.get("text", ""))
+        for c in (content if isinstance(content, list) else [])
+        if isinstance(c, dict) and c.get("type") == "text"
+    )
+    if _is_page(text) or (result.get("isError") and _says_no(text)):
+        return text
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return text if _says_no(text) else None
+    return _denied_object(payload)
+
+
+def _denial(reply: Any) -> str | None:
+    """The words in which an answer refuses us, or None. An ordinary error such as "no data" is
+    not a refusal."""
+    if isinstance(reply, str):  # a body that is not JSON
+        return reply if _is_page(reply) or _says_no(reply) else None
+    if not isinstance(reply, dict):
+        return None
+    if (error := reply.get("error")) is not None:
+        return _denied_error(error, reply)
+    result = reply.get("result")
+    return _denied_result(result) if isinstance(result, dict) else _denied_object(reply)
+
+
+def _error_body_denies(error: urllib.error.HTTPError) -> bool:
+    """True when the body of an error status is worded as a denial or captcha. Markup alone is
+    not one here: a gateway serves its 502 and 503 pages as HTML."""
+    try:
+        text = error.read(MAX_ERROR_BODY).decode("utf-8", errors="replace")
+    except (OSError, ValueError, AttributeError, KeyError, http.client.HTTPException):
+        return False  # no body to read
+    if _says_no(text):
+        return True
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and _denial(parsed) is not None
+
+
+def forget_refusal_in_memory() -> None:
+    """Drop the in-process latch, as a new process would. For `clear_block` and tests only."""
+    global _refused  # noqa: PLW0603 (process-wide, on purpose)
+    _refused = None
+
+
+def block_reason(data_dir: Path | None) -> str | None:
+    """Why the MCP server is blocked, or None. Fails safe: a record that cannot be read or
+    understood is a block, and so is a refusal this process has seen."""
+    if data_dir is not None and (reason := _reason_on_disk(data_dir)):
+        return reason
+    if _refused is None:
+        return None
+    return f"NSE MCP refused us earlier in this run ({_refused}); nothing more is sent"
+
+
+def _reason_on_disk(data_dir: Path) -> str | None:
+    unreadable = (
+        "{} is unreadable, so NSE MCP is treated as blocked "
+        "(run `qp data nse-mcp-clear` after checking it)"
+    )
+    state = data_dir / REFUSAL_STATE
+    try:
+        if state.exists():
+            record = json.loads(state.read_text(encoding="utf-8"))
+            refused_at = datetime.fromisoformat(record["refused_at"])
+            status = record["status"]
+            how = f"HTTP {status}" if status else "in an answer"
+            return (
+                f"NSE MCP refused us ({how}) at {refused_at.isoformat()}; no "
+                "request is sent until the owner runs `qp data nse-mcp-clear`"
+            )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return unreadable.format(REFUSAL_STATE.as_posix())
+    flag = data_dir / BLOCK_FLAG
+    try:
+        if not flag.exists():
+            return None
+        return flag.read_text(encoding="utf-8", errors="replace").strip() or "NSE MCP refused us"
+    except OSError:
+        return unreadable.format(BLOCK_FLAG)
+
+
+def record_block(data_dir: Path, reason: str, status: int | None) -> None:
+    """Write the refusal to disk. Raises `NseRecordError` if neither file can be written."""
+    when = datetime.now(UTC).isoformat()
+    record = {"host": nse_web.MCP_HOST, "status": status, "refused_at": when, "reason": reason}
+    flag, line = data_dir / BLOCK_FLAG, f"{when} {reason}\n"
+    stored = False
+    try:
+        nse_web.write_atomic(data_dir / REFUSAL_STATE, json.dumps(record, indent=2) + "\n")
+        stored = True
+    except OSError as problem:
+        log.error("could not write %s: %s", REFUSAL_STATE.as_posix(), problem)
+    try:
+        nse_web.write_atomic(flag, line)
+        return
+    except OSError as problem:
+        log.error("could not write %s: %s", BLOCK_FLAG, problem)
+    if stored:
+        return
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        flag.write_text(line, encoding="utf-8")  # plain write: the rename may be what fails
+    except OSError as problem:
+        raise nse_web.NseRecordError(
+            f"the NSE MCP refusal was NOT recorded under {data_dir} ({problem}). The next run "
+            "will not know about it: stop the scheduled task and fix the data folder before any "
+            "run."
+        ) from problem
+
+
+def clear_block(data_dir: Path) -> bool:
+    """The owner's way out (`qp data nse-mcp-clear`). True if there was anything to clear."""
+    found = False
+    for path in (data_dir / REFUSAL_STATE, data_dir / BLOCK_FLAG):
+        if path.exists():
+            nse_web.remove_record(path)
+            found = True
+    forget_refusal_in_memory()
+    return found
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Never followed: the target could be a captcha page or another host. urllib then raises the
+    3xx as an `HTTPError`, which is a stop."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
 
 
 def _post_json(url: str, body: dict[str, Any]) -> Any:
@@ -68,8 +275,16 @@ def _post_json(url: str, body: dict[str, Any]) -> Any:
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310
-        return json.loads(response.read().decode("utf-8"))
+    opener = urllib.request.build_opener(_NoRedirects)
+    with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
+        raw = response.read()
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError:
+        text = str(raw.decode("utf-8", errors="replace"))
+        if _denial(text):
+            return text  # the client records it and stops
+        raise
 
 
 class NseMcp:
@@ -77,12 +292,15 @@ class NseMcp:
         self,
         cache_dir: Path | None,
         *,
+        data_dir: Path | None = None,  # where a refusal is kept; default `QP_DATA_DIR`
         transport: Transport = _post_json,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         today: Callable[[], date] = lambda: datetime.now(IST).date(),
     ) -> None:
         self._cache_dir = cache_dir
+        folder = os.environ.get("QP_DATA_DIR")
+        self._data_dir = data_dir or (Path(folder) if folder else None)
         self._transport = transport
         self._clock = clock
         self._sleep = sleep
@@ -126,7 +344,33 @@ class NseMcp:
             os.replace(temporary, cached)
         return payload
 
+    def _require_clear(self) -> None:
+        if reason := block_reason(self._data_dir):
+            raise NseMcpBlockedError(f"Blocked: {reason}. Nothing was sent (ADR 0023).")
+
+    def _refuse(self, tool: str, status: int | None, said: str = "") -> NseMcpBlockedError:
+        """Latch, record, and return the error to raise. `said` is the wording of a denial that
+        came without a refusing status."""
+        global _refused  # noqa: PLW0603 (process-wide, on purpose)
+        answered = f"HTTP {status}" if status else f"with a refusal ({said[:80]!r})"
+        reason = (
+            f"{tool}: host {nse_web.MCP_HOST} answered {answered}; no request is sent until "
+            "the owner runs `qp data nse-mcp-clear`"
+        )
+        _refused = reason
+        log.warning("NSE MCP refused us: %s", reason)
+        if self._data_dir is None:
+            log.error("QP_DATA_DIR is not set: the NSE MCP refusal is held for this run only")
+        else:
+            try:
+                record_block(self._data_dir, reason, status)
+            except nse_web.NseRecordError as problem:
+                log.critical("%s", problem)
+                raise nse_web.NseRecordError(f"{problem} Refusal: {reason}") from problem
+        return NseMcpBlockedError(f"Blocked: {reason}")
+
     def _request(self, tool: str, arguments: dict[str, Any]) -> Any:
+        self._require_clear()
         self._next_id += 1
         body = {
             "jsonrpc": "2.0",
@@ -140,17 +384,23 @@ class NseMcp:
                 gap = MIN_INTERVAL - (self._clock() - self._last_call)
                 if gap > 0:
                     self._sleep(gap)
+            self._require_clear()  # again after the wait, just before sending
             self._last_call = self._clock()
             try:
                 reply = self._transport(URL, body)
                 break
             except urllib.error.HTTPError as error:
+                stop = error.code in nse_web.BLOCKED_STATUSES or error.code in REDIRECTS
+                if stop or _error_body_denies(error):
+                    raise self._refuse(tool, error.code) from None
                 problem = f"HTTP {error.code}"
             except (OSError, ValueError, http.client.HTTPException) as error:
                 problem = type(error).__name__
             if wait is None:
                 raise NseMcpError(f"{tool}: NSE MCP unreachable ({problem})")
             self._sleep(wait)
+        if said := _denial(reply):
+            raise self._refuse(tool, None, said)
         return _payload(tool, reply)
 
     def stock_history(
@@ -287,13 +537,17 @@ class CheckReport:
     accepted: dict[str, str] = field(default_factory=dict)  # owner-accepted differences
     lag_problem: bool = False  # bulk quotes past the session on a normal night: lag assumption
     bulk_current: bool = False  # some bulk quote was for the session
+    blocked: str = ""  # why the check was cut short by a refusal
 
     @property
     def status(self) -> str:
-        """`suspect`: a close confirmed different; `incomplete`: too few symbols confirmed;
+        """`suspect`: a close confirmed different; `blocked`: the server refused us;
+        `incomplete`: too few symbols confirmed;
         `sampled`: a reproducible sample confirmed (the bulk quotes were for another day)."""
         if self.mismatches:
             return "suspect"
+        if self.blocked:
+            return "blocked"
         if self.lag_problem:
             return "incomplete"
         tried = self.checked + len(self.unverified)
@@ -323,6 +577,8 @@ def _recheck_on_history(
         mine = rows[symbol]
         try:
             eq = api.stock_history(symbol, end=session, months=1).filter(pl.col("date") == session)
+        except NseMcpBlockedError:
+            raise
         except NseMcpError as error:
             log.warning("%s %s: EQ history unavailable (%s)", symbol, session, error)
             report.unverified.append(symbol)
@@ -354,7 +610,8 @@ def check_closes(
     broker rows) first; bulk quotes do not say which series they are. When no bulk quote is for
     `session` (an older session), a fixed sample is checked and the rest counted as not sampled.
     Nothing unconfirmed counts as checked. `accepted` symbols (owner-accepted differences, with
-    a reason) are not compared."""
+    a reason) are not compared. A refusal ends the check: `blocked` is set, and mismatches
+    confirmed before it are kept."""
     if not stored["symbol"].is_unique().all():
         raise NseMcpError(f"{session}: stored closes hold a symbol twice")
     report = CheckReport(session)
@@ -363,6 +620,22 @@ def check_closes(
     rows = {
         r["symbol"]: r for r in stored.iter_rows(named=True) if r["symbol"] not in report.accepted
     }
+    try:
+        _compare(api, rows, session, report, required=required, priority=priority)
+    except NseMcpBlockedError as error:
+        report.blocked = str(error)
+    return report
+
+
+def _compare(
+    api: NseMcp,
+    rows: Mapping[str, Mapping[str, Any]],
+    session: date,
+    report: CheckReport,
+    *,
+    required: Sequence[str],
+    priority: Sequence[str],
+) -> None:
     symbols = sorted(rows)
     recheck: list[str] = []
     bulk_current = False
@@ -400,7 +673,6 @@ def check_closes(
         report.unverified.extend(recheck[MAX_RECHECKS:])
     else:
         report.not_sampled = len(recheck[MAX_RECHECKS:])
-    return report
 
 
 def stored_closes(prices: pl.DataFrame, broker: pl.DataFrame, session: date) -> pl.DataFrame:
