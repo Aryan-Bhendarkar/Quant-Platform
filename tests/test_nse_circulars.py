@@ -23,6 +23,7 @@ from qp.data.nse_circulars import (
     index,
     search,
 )
+from qp.data.nse_web import manifest_path
 
 D = date
 ARCHIVE = "https://nsearchives.nseindia.in/content/circulars"
@@ -539,3 +540,115 @@ def test_an_etf_charge_is_kept(subject: str) -> None:
     """CLAUDE.md rule 9 allows approved ETFs, so an ETF charge is one we may have to price."""
     circular = nc._row(entry("1", "20110401", subject=subject))
     assert cost_candidates([circular]) == [circular]
+
+
+# --- P0-18: an unexpected row is a refusal ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "NSE/CMTR/2",
+        None,
+        {k: v for k, v in entry("2", "20080220").items() if k != "sub"},
+        {k: v for k, v in entry("2", "20080220").items() if k != "fileDept"},
+        {k: v for k, v in entry("2", "20080220").items() if k != "circFilelink"},
+        entry("2", "20080220") | {"sub": None},
+        entry("", "20080220") | {"circDisplayNo": ""},
+    ],
+)
+def test_a_row_of_an_unexpected_shape_is_refused_not_skipped(bad: Any) -> None:
+    """Skipping it, or reading a missing subject as empty, would drop a circular silently."""
+    rows = {("01-01-2008", "31-03-2008"): [entry("1", "20080115"), bad]}
+    with pytest.raises(CircularsError, match="shape"):
+        index(FakeIndex(rows), D(2008, 1, 1), D(2008, 3, 31))
+
+
+# --- P0-18: proving the windows were complete ----------------------------------------------------
+
+
+def test_half_years_cover_every_day_once_and_stop_at_the_last_day() -> None:
+    windows = nc.half_years(2025, D(2026, 12, 27))
+    assert windows == [
+        (D(2025, 1, 1), D(2025, 6, 30)),
+        (D(2025, 7, 1), D(2025, 12, 31)),
+        (D(2026, 1, 1), D(2026, 6, 30)),
+        (D(2026, 7, 1), D(2026, 12, 27)),
+    ]
+
+
+def test_a_proof_records_echo_and_rows_and_is_not_fetched_twice(tmp_path: Path) -> None:
+    same = entry("1", "20080115")
+    fake = FakeIndex({("01-01-2008", "30-06-2008"): [same, dict(same)]})
+    for _ in range(2):
+        proof = nc.prove_window(fake, tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+    assert len(fake.asked) == 1, "the second proof comes from the cached response (ADR 0017)"
+    assert (proof.echoed_from, proof.echoed_to) == ("01-01-2008", "30-06-2008")
+    assert proof.raw_rows == 2
+    assert [c.number for c in proof.circulars] == ["1"]
+
+
+def test_a_cached_index_response_has_a_manifest_row(tmp_path: Path) -> None:
+    fake = FakeIndex({})
+    nc.prove_window(fake, tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+    nc.prove_window(fake, tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+    [_, row] = manifest_path(tmp_path).read_text(encoding="utf-8").splitlines()
+    assert row.startswith("circular_index/20080101_20080630.json,")
+    assert "fromDate=01-01-2008&toDate=30-06-2008" in row
+
+
+def test_a_substituted_window_is_never_a_proof_even_from_cache(tmp_path: Path) -> None:
+    fake = FakeIndex(ignore_range=True)
+    for _ in range(2):
+        with pytest.raises(CircularsError, match="echoed"):
+            nc.prove_window(fake, tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+    assert len(fake.asked) == 1
+
+
+def test_a_window_at_the_row_limit_is_not_a_proof(tmp_path: Path) -> None:
+    full = [entry(str(n), "20080115") for n in range(WINDOW_ROW_LIMIT)]
+    fake = FakeIndex({("01-01-2008", "30-06-2008"): full})
+    with pytest.raises(CircularsError, match="truncated"):
+        nc.prove_window(fake, tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+
+
+NOTE = """# NSE cost-rate circulars: candidate list (2008-12-13)
+
+| Year | Circulars | Candidates |
+| --- | --- | --- |
+| 2008 | 2 | 1 |
+
+| NSE/CMTR/1 | 2008-01-15 | cmtr | Revision in transaction charges | [x.pdf](u) |
+"""
+
+
+def _proofs(tmp_path: Path, second_half: list[dict[str, Any]]) -> list[nc.WindowProof]:
+    fake = FakeIndex(
+        {
+            ("01-01-2008", "30-06-2008"): [entry("1", "20080115")],
+            ("01-07-2008", "31-12-2008"): second_half,
+        }
+    )
+    return [nc.prove_window(fake, tmp_path, *w) for w in nc.half_years(2008, D(2008, 12, 31))]
+
+
+def test_the_proof_report_matches_halves_against_the_recorded_search(tmp_path: Path) -> None:
+    other = entry("2", "20080801", subject="Trading holidays")
+    text = nc.proof_report(_proofs(tmp_path, [other]), note=NOTE)
+    assert "| 2008 | 2 | 2 | 0 | 0 | complete |" in text
+    assert "01-07-2008..31-12-2008" in text
+    assert "Late circulars: none" in text
+
+
+def test_the_proof_report_names_a_late_circular(tmp_path: Path) -> None:
+    text = nc.proof_report(_proofs(tmp_path, [entry("2", "20080801")]), note=NOTE)
+    assert "NSE/CMTR/2" in text
+    assert "Late circulars: none" not in text
+
+
+def test_the_proof_report_does_not_call_a_large_gap_complete(tmp_path: Path) -> None:
+    many = [
+        entry(str(100 + n), "20080801", subject="Holidays") for n in range(nc.AUDIT_TOLERANCE + 2)
+    ]
+    text = nc.proof_report(_proofs(tmp_path, many), note=NOTE)
+    assert "NOT PROVEN" in text
