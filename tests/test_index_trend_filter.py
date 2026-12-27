@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Collection
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -14,7 +15,7 @@ from hypothesis import strategies as st
 
 from qp.features.compute import compute_features, known_after
 from qp.features.store import AsOfError, FeatureView
-from qp.strategies.base import SIGNAL_SCHEMA, Strategy, StrategyConfigError
+from qp.strategies.base import SIGNAL_SCHEMA, NoViewReason, Strategy, StrategyConfigError
 from qp.strategies.index_trend_filter import MAX_STALE_DAYS, IndexTrendFilter
 
 START = date(2020, 1, 1)
@@ -439,3 +440,94 @@ def test_unsupported_config_is_refused(tmp_path: Path, params: str) -> None:
 def test_a_missing_config_file_is_refused(tmp_path: Path) -> None:
     with pytest.raises(StrategyConfigError):
         IndexTrendFilter(tmp_path / "nowhere.yaml")
+
+
+# -- why there is no view -----------------------------------------------------
+
+
+def _reason(view: FeatureView, at: datetime, universe: list[str] | None = None) -> object:
+    result = IndexTrendFilter().evaluate(at, [ON, OFF] if universe is None else universe, view)
+    assert result.no_view is None or result.signals.is_empty()
+    return None if result.no_view is None else result.no_view.reason
+
+
+def test_a_view_carries_no_reason() -> None:
+    assert _reason(_view(_trend(300)), known_after(_day(299))) is None
+
+
+def test_warm_up_and_a_missing_etf_say_there_are_no_index_features() -> None:
+    reason = NoViewReason.NO_INDEX_FEATURES
+    assert _reason(_view(_trend(252)), known_after(_day(251))) == reason
+    assert _reason(_view(_trend(300), "OTHER"), known_after(_day(299))) == reason
+
+
+@pytest.mark.parametrize("factor", [0.1, 0.5])
+def test_features_left_out_over_a_clean_split_are_not_called_warm_up(factor: float) -> None:
+    view = _view(_split(_trend(330), 310, factor))
+    at = known_after(_day(310))
+    assert _reason(view, at) == NoViewReason.INDEX_FEATURES_MISSING
+    result = IndexTrendFilter().evaluate(at, [ON, OFF], view)
+    assert result.no_view is not None
+    assert str(_day(309)) in result.no_view.detail  # the last session that had them
+
+
+def test_stale_features_say_so() -> None:
+    at = known_after(_day(299 + MAX_STALE_DAYS + 1))
+    assert _reason(_view(_trend(300)), at) == NoViewReason.STALE_FEATURES
+
+
+def test_a_value_that_is_not_finite_says_so() -> None:
+    table = (
+        _view(_trend(300))
+        .at(known_after(_day(299)))
+        .with_columns(
+            pl.when((pl.col("feature_name") == "ret_12m") & (pl.col("date") == _day(299)))
+            .then(float("nan"))
+            .otherwise(pl.col("value"))
+            .alias("value")
+        )
+    )
+    assert _reason(FeatureView(table), known_after(_day(299))) == NoViewReason.VALUE_NOT_FINITE
+
+
+def test_an_unapplied_split_says_a_suspicious_jump() -> None:
+    # a split of this size does not make the store leave the features out
+    view = _view(_split(_trend(330), 310, 2 / 3))
+    assert _reason(view, known_after(_day(310))) == NoViewReason.SUSPICIOUS_JUMP
+
+
+def test_too_little_history_says_so() -> None:
+    table = _view(_trend(300)).at(known_after(_day(299)))
+    cut = table.filter((pl.col("date") > _day(200)) | (pl.col("feature_name") == "nothing"))
+    assert _reason(FeatureView(cut), known_after(_day(299))) == NoViewReason.SHORT_HISTORY
+
+
+def test_a_risk_on_etf_without_the_newest_session_says_features_missing() -> None:
+    n = 300
+    view = _pair(_path(_trend(n), n - 1), _path([1000.0] * n), n)
+    assert _reason(view, known_after(_day(n - 1))) == NoViewReason.INDEX_FEATURES_MISSING
+
+
+def test_a_risk_off_etf_that_stopped_says_so() -> None:
+    n = 300
+    view = _pair(_path(_trend(n)), _path([1000.0] * (n - 40)), n)
+    assert _reason(view, known_after(_day(n - 1))) == NoViewReason.RISK_OFF_GAP
+
+
+def test_a_universe_without_either_etf_says_so() -> None:
+    view = _view(_trend(300))
+    at = known_after(_day(299))
+    assert _reason(view, at, ["TCS"]) == NoViewReason.ETF_NOT_IN_UNIVERSE
+
+
+def test_no_view_is_logged_with_its_code(caplog: pytest.LogCaptureFixture) -> None:
+    strategy = IndexTrendFilter()
+    view = _view(_trend(300))
+    with caplog.at_level(logging.WARNING, logger="qp.strategies"):
+        assert not strategy.generate(known_after(_day(299)), strategy.symbols, view).is_empty()
+        assert not caplog.records
+        assert strategy.generate(known_after(_day(330)), strategy.symbols, view).is_empty()
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "index_trend_filter" in message
+    assert "stale_features" in message

@@ -7,7 +7,7 @@ comparisons are strict: exactly on the average with a zero return is risk-off.
 Output: one row for each of the two ETFs that is in `universe`; `score` 1.0 for the one to hold and
 0.0 for the other, `confidence` 1.0 (a fixed rule). No rows means the trend is unknown: warm-up, no
 data, a value that is not finite, features older than `MAX_STALE_DAYS` or than the newest session
-stored, or a suspicious jump.
+stored, or a suspicious jump. `evaluate` names which (`NoViewReason`), and it is logged.
 
 Suspicious jump: the features are built from adjusted prices, so a split that is not in the applied
 corporate actions looks like a crash and corrupts the signal for up to a year. A one-day move of
@@ -27,7 +27,16 @@ import polars as pl
 
 from qp.features.compute import MONTH, missing_allowed
 from qp.features.store import FeatureView
-from qp.strategies.base import SIGNAL_SCHEMA, Role, StrategyConfigError, load_strategy_config
+from qp.strategies.base import (
+    SIGNAL_SCHEMA,
+    NoView,
+    NoViewReason,
+    Role,
+    StrategyConfigError,
+    StrategyResult,
+    load_strategy_config,
+    log_no_view,
+)
 
 NAME = "index_trend_filter"
 # Calendar days. NSE is never shut this long, so older features mean the data is not up to date.
@@ -71,35 +80,69 @@ class IndexTrendFilter:
         return [self.risk_on, self.risk_off]
 
     def generate(self, asof: datetime, universe: list[str], features: FeatureView) -> pl.DataFrame:
+        return self.evaluate(asof, universe, features).signals
+
+    def evaluate(
+        self, asof: datetime, universe: list[str], features: FeatureView
+    ) -> StrategyResult:
+        return log_no_view(self.name, asof, self.read(asof, universe, features))
+
+    def read(self, asof: datetime, universe: list[str], features: FeatureView) -> StrategyResult:
+        """`evaluate` without the log line, for a strategy that uses this one and logs itself."""
         risk_on = self._risk_on(asof, features)
-        if risk_on is None:
-            return pl.DataFrame(schema=SIGNAL_SCHEMA)
+        if isinstance(risk_on, NoView):
+            return StrategyResult(pl.DataFrame(schema=SIGNAL_SCHEMA), risk_on)
         held = self.risk_on if risk_on else self.risk_off
         rows = [
             {"symbol": symbol, "score": float(symbol == held), "confidence": 1.0}
             for symbol in self.symbols
             if symbol in universe
         ]
-        return pl.DataFrame(rows, schema=SIGNAL_SCHEMA)
+        if not rows:
+            return StrategyResult.none(
+                NoViewReason.ETF_NOT_IN_UNIVERSE,
+                f"neither {self.risk_on} nor {self.risk_off} is in the universe",
+            )
+        return StrategyResult(pl.DataFrame(rows, schema=SIGNAL_SCHEMA))
 
-    def _risk_on(self, asof: datetime, features: FeatureView) -> bool | None:
-        """None when the trend cannot be known at `asof`."""
+    def _risk_on(self, asof: datetime, features: FeatureView) -> bool | NoView:
+        """A `NoView` when the trend cannot be known at `asof`."""
         wanted = [self._ma_feature, self._return_feature]
         rows = features.latest(asof, symbols=[self.risk_on], feature_names=wanted)
         # both values, from the same session
         if rows.height != len(wanted) or rows["date"].n_unique() != 1:
-            return None
-        if (asof.astimezone(_IST).date() - rows["date"][0]).days > MAX_STALE_DAYS:
-            return None
+            return self._missing(asof, features, wanted)
+        session = rows["date"][0]
+        if (asof.astimezone(_IST).date() - session).days > MAX_STALE_DAYS:
+            return NoView(NoViewReason.STALE_FEATURES, f"newest session {session}")
         if not rows.select(_finite("value").all()).item():
-            return None
-        if self._has_jump(asof, features, rows["date"][0]):
-            return None
+            return NoView(NoViewReason.VALUE_NOT_FINITE, f"session {session}")
+        if jump := self._jump(asof, features, session):
+            return jump
         return bool((rows["value"] > 0).any())
 
-    def _has_jump(self, asof: datetime, features: FeatureView, session: date) -> bool:
-        """Whether either ETF has a suspicious jump in the window that ends on `session`. True too
-        when that cannot be checked, or when `session` is not the newest one either ETF has.
+    def _missing(self, asof: datetime, features: FeatureView, wanted: list[str]) -> NoView:
+        """Why the newest session lacks `wanted`: never there yet, or there before and gone."""
+        lacks = f"{self.risk_on} lacks {' or '.join(wanted)} on the newest session"
+        seen = (
+            features.at(asof, symbols=[self.risk_on], feature_names=wanted)
+            .group_by("date")
+            .len()
+            .filter(pl.col("len") == len(wanted))["date"]
+            .max()
+        )
+        if seen is None:
+            return NoView(
+                NoViewReason.NO_INDEX_FEATURES, f"{lacks} and never had both: warm-up or no data"
+            )
+        return NoView(
+            NoViewReason.INDEX_FEATURES_MISSING,
+            f"{lacks}, last had them on {seen!s}: no row, or left out over a gap or a split",
+        )
+
+    def _jump(self, asof: datetime, features: FeatureView, session: date) -> NoView | None:
+        """A suspicious jump of either ETF in the window that ends on `session`. Not None too when
+        that cannot be checked, or when `session` is not the newest one either ETF has.
 
         Daily returns are not stored. The day-to-day change of the log 1-month return is today's
         return minus the one `MONTH` sessions ago, so a jump shows on its own day and again, with
@@ -143,14 +186,26 @@ class IndexTrendFilter:
             | (pl.col("date").diff().over("symbol") > timedelta(days=MAX_STALE_DAYS))
         )
         dates = rows.filter(pl.col("symbol") == self.risk_on)["date"]
-        if dates.len() <= self._window - MONTH or session != rows["date"].max():
-            return True
+        if dates.len() <= self._window - MONTH:
+            return NoView(NoViewReason.SHORT_HISTORY, f"{dates.len()} sessions to {session}")
+        if session != rows["date"].max():
+            return NoView(
+                NoViewReason.INDEX_FEATURES_MISSING,
+                f"{self.risk_on} ends {session}, the newest session is {rows['date'].max()!s}",
+            )
         # after a jump over missing sessions the store has no row at all for about a month
         other = rows.filter(pl.col("symbol") == self.risk_off)["date"]
         if other.len() and (dates > other[-1]).sum() > missing_allowed(MONTH):
-            return True
+            return NoView(NoViewReason.RISK_OFF_GAP, f"{self.risk_off} ends {other[-1]}")
         start = dates[-min(self._window, dates.len())]
-        return bool((jumps["date"] >= start).any())
+        inside = jumps.filter(pl.col("date") >= start)
+        if inside.is_empty():
+            return None
+        last = inside.sort("date", "symbol").row(-1, named=True)
+        return NoView(
+            NoViewReason.SUSPICIOUS_JUMP,
+            f"{last['symbol']} on {last['date']}, the newest one in the window from {start}",
+        )
 
 
 def _finite(column: str) -> pl.Expr:
