@@ -81,7 +81,7 @@ The owner's look at the chart is still open.
 - On the chart, OFF covers the falls of 2008-09, 2011, 2015-16 and March 2020, and switches sit
   where the price crosses its average or the 12-month change crosses zero. It is late, as a trend
   rule is (ON again 2009-04-24 and 2020-07-17, well after the lows), and it has short round trips:
-  one week in 2012-07/08, 2022-06 and 2023-03, five weeks in 2015-09/10 and 2019-08/09.
+  one week in 2012-07/08, 2022-06 and 2023-03, five weeks in 2015-09/10 and 2019-08/09; others last two to four weeks.
 
 `evaluate` (on the strategy interface) gives the reason when there is no view, and it is logged to
 `qp.strategies`.
