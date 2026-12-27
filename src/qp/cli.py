@@ -19,6 +19,7 @@ from pipelines.steps import allowed_etfs, default_steps, smartapi_broker
 from qp import __version__
 from qp.data import (
     corporate_actions,
+    liquidity_universe,
     nse_circulars,
     nse_files,
     nse_mcp,
@@ -483,6 +484,25 @@ def security_master_data() -> None:
             f"  {row['class']}: {row['n']} tickers, {row['share']:.2%} of that day's traded value"
         )
     typer.echo(f"wrote {folder}")
+
+
+@data_app.command("liquid-universe")
+def liquid_universe_data() -> None:
+    """Build reference/liquid_universe.parquet: the top 200 EQ securities by 6-month median traded
+    value at every month-end before the holdout (P0-15). Replaces the file; a second run gives the
+    same table. No website is contacted."""
+    data_dir = _data_dir()
+    try:
+        table, path = liquidity_universe.build_and_write(data_dir)
+    except (liquidity_universe.LiquidityError, HoldoutError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    months = table["asof"].unique().sort()
+    typer.echo(
+        f"{table.height} rows, {months.len()} month-ends {months[0]} to {months[-1]}, "
+        f"coverage {', '.join(table['coverage'].unique().sort().to_list())}"
+    )
+    typer.echo(f"wrote {path}")
 
 
 def _research_prices_frame(data_dir: Path, columns: list[str]) -> pl.DataFrame:

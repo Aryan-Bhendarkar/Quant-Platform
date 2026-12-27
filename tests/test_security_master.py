@@ -187,6 +187,53 @@ def test_hdfc_ltd_ends_2023_07_12_as_merged() -> None:
     assert master.component["HDFC"] != master.component["HDFCBANK"]  # a merger is not a rename
 
 
+@pytest.mark.leakage
+@pytest.mark.parametrize(
+    ("symbol", "isin", "last", "record_date"),
+    [
+        ("MAHINDUGIN", "INE850A01010", date(2014, 12, 22), date(2014, 12, 24)),
+        ("RANBAXY", "INE015A01028", date(2015, 4, 1), date(2015, 4, 7)),
+        ("CMC", "INE314A01017", date(2015, 9, 29), date(2015, 10, 1)),
+        ("BLUESTINFO", "INE504B01011", date(2016, 6, 1), date(2016, 6, 3)),
+        ("IFGLREFRAC", "INE023B01012", date(2017, 9, 13), date(2017, 9, 15)),
+        ("EXCELCROP", "INE223G01017", date(2019, 8, 28), date(2019, 8, 31)),
+    ],
+)
+def test_amalgamations_on_record_end_as_merged_from_the_record_date(
+    symbol: str, isin: str, last: date, record_date: date
+) -> None:
+    master = sm.build(
+        inputs(
+            [(symbol, date(2005, 1, 3), last)],
+            isins=[(symbol, isin, date(2011, 1, 3), last)],
+            events=sm.read_events(),  # the packaged events file, as shipped
+        )
+    )
+    row = security(master, symbol)
+    assert (row["status"], row["delisted_on"]) == ("merged", record_date)
+    # nobody knew it as merged the day before the record date
+    before = sm.securities_as_of(master, record_date - timedelta(days=1))
+    assert before.filter(pl.col("security_id") == row["security_id"])["status"].to_list() == [
+        "active"
+    ]
+
+
+def test_each_amalgamation_row_cites_its_suspension_circular_and_known_successor() -> None:
+    rows = {r["symbol"]: r for r in sm.read_events().iter_rows(named=True)}
+    circulars = {
+        "MAHINDUGIN": "NSE/CML/28355",
+        "RANBAXY": "NSE/CML/29253",
+        "CMC": "NSE/CML/30802",
+        "BLUESTINFO": "NSE/CML/32470",
+        "IFGLREFRAC": "NSE/CML/35707",
+        "EXCELCROP": "NSE/CML/41958",
+    }
+    for symbol, circular in circulars.items():
+        assert circular in rows[symbol]["source"], symbol
+    assert rows["IFGLREFRAC"]["into_symbol"] == "IFGLEXPOR"
+    assert "NSE/CML/36283" in rows["IFGLREFRAC"]["source"]
+
+
 def test_event_ignored_when_the_prices_disagree() -> None:
     """A recorded merger only applies to the ticker whose last print matches the event."""
     master = sm.build(

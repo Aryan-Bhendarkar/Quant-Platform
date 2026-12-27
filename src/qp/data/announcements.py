@@ -65,6 +65,7 @@ create table if not exists research_notes (
     body varchar, primary key (session, prompt_version));
 create table if not exists news_runs (
     session date, ran_at timestamp, status varchar, detail varchar);
+create table if not exists read_calls (day date, at_utc timestamp, symbol varchar);
 """
 
 
@@ -211,10 +212,15 @@ class NewsStore:
     def unread(
         self, symbols: Sequence[str], since: date, prompt_version: str, limit: int
     ) -> list[dict[str, str]]:
-        """Newest non-routine filings for `symbols` not yet read by this prompt."""
+        """Non-routine filings for `symbols` not yet read by this prompt, newest first. A company
+        with a filing still unread after a call for it (the call failed or skipped it) goes to the
+        back with all its filings, the longest-waiting attempt first, so companies that always fail
+        cannot hold up the queue, even when they file again."""
         cursor = self._con.execute(
             """
-            select source_id, symbol, category, text, content_sha256 from raw_announcements r
+            with waiting as (
+            select source_id, symbol, category, text, content_sha256, published_at, ingested_at
+            from raw_announcements r
             where list_contains(?, symbol) and not list_contains(?, lower(category))
               and published_at >= ?
             qualify row_number() over (partition by source_id order by ingested_at desc) = 1
@@ -223,7 +229,15 @@ class NewsStore:
                               where f.source_id = r.source_id
                                 and f.content_sha256 = r.content_sha256
                                 and f.prompt_version = ?)
-            order by published_at desc, source_id limit ?
+            ), tried as (
+            select *, (select max(c.at_utc) from read_calls c
+                       where c.symbol = w.symbol and c.at_utc >= w.ingested_at) as tried_at
+            from waiting w
+            )
+            select source_id, symbol, category, text, content_sha256 from tried
+            order by max(tried_at) over (partition by symbol) asc nulls first,
+                     published_at desc, source_id
+            limit ?
             """,
             [
                 list(symbols),
@@ -259,6 +273,30 @@ class NewsStore:
                     json.dumps(body, sort_keys=True),
                 ],
             )
+
+    def record_read_call(self, symbol: str, now: datetime) -> None:
+        """Count a filing-reading call before it is made, so a failed one counts too."""
+        day = now.astimezone(IST).date()
+        self._con.execute("insert into read_calls values (?, ?, ?)", [day, _utc(now), symbol])
+
+    def read_calls_on(self, day: date) -> int:
+        """Filing-reading calls made on this IST day, over all runs."""
+        row = self._con.execute("select count(*) from read_calls where day = ?", [day]).fetchone()
+        return int(row[0]) if row else 0
+
+    def research_as_of(self, moment: datetime, prompt_version: str) -> list[dict[str, Any]]:
+        """Research notes a decision at `moment` could have used: those already computed, whatever
+        session they describe. Oldest session first. For live and paper use; research may not load
+        holdout news."""
+        rows = self._con.execute(
+            """
+            select session, computed_at, body from research_notes
+            where prompt_version = ? and computed_at <= ?
+            order by session, computed_at
+            """,
+            [prompt_version, _utc(moment)],
+        ).fetchall()
+        return [{"session": s, "computed_at": c, **json.loads(b)} for s, c, b in rows]
 
     def features_as_of(self, moment: datetime, prompt_version: str) -> list[dict[str, Any]]:
         """Features a decision at `moment` could have used: the filing was out and we had already

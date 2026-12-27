@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from pipelines import news as pipeline_news
 from pipelines.news import BLOCK_FLAG, news_job
 from qp.data import announcements as ann
 from qp.data import regulator_feeds
@@ -105,6 +106,11 @@ def run_step(tmp_path: Path, feed: Feed, model: Claude, now: datetime = NOW, **m
         runner=model,
         **more,
     )()
+
+
+def reading_calls(model: Claude) -> list[list[dict[str, str]]]:
+    """What each filing-reading call was sent (the research call has a tool; these have none)."""
+    return [json.loads(c["input"]) for c in model.calls if "--allowedTools" not in c["argv"]]
 
 
 def query(tmp_path: Path, sql: str) -> list[tuple[Any, ...]]:
@@ -323,8 +329,8 @@ def test_regulator_items_are_stored_and_read_with_the_filings(tmp_path: Path) ->
     assert note == ""
     rows = query(tmp_path, "select symbol, source from raw_announcements order by symbol")
     assert rows == [("AAA", "nse_announcements"), ("MARKET", "rbi_press_releases")]
-    sent = {item["id"] for item in json.loads(model.calls[0]["input"])}
-    assert sent == {"1", "rbi:64206"}
+    sent = sorted([(f["symbol"], f["id"]) for f in call] for call in reading_calls(model))
+    assert sent == [[("AAA", "1")], [("MARKET", "rbi:64206")]]  # never in one call
     assert query(tmp_path, "select count(*) from news_features") == [(2,)]
 
 
@@ -393,3 +399,169 @@ def test_an_only_recent_news_run_does_nothing_but_a_stale_one_collects(tmp_path:
     )  # fmt: skip
     later(only_if_stale=True)
     assert len(feed.urls) == 1
+
+
+# --- one company per call (P0-17) ---------------------------------------------------------------
+
+
+def run_companies(
+    tmp_path: Path, model: Any, companies: list[str], now: datetime = NOW, **more: Any
+) -> str:
+    """One run over a feed of one filing per entry in `companies`, newest first."""
+    feed = Feed(
+        [
+            entry(str(i + 1), symbol, exchdisstime=f"11-Dec-2026 {15 - i:02d}:00:00")
+            for i, symbol in enumerate(companies)
+        ]
+    )
+    return news_job(
+        tmp_path, latest=lambda: SESSION, symbols=lambda _: sorted(set(companies)),
+        transport=lambda: feed, now=lambda: now, runner=model, feed_get=no_feeds, **more,
+    )()  # fmt: skip
+
+
+def test_each_reading_call_holds_one_company(tmp_path: Path) -> None:
+    model = Claude()
+    assert run_companies(tmp_path, model, ["AAA", "BBB", "AAA"]) == ""
+    sent = [[f["symbol"] for f in call] for call in reading_calls(model)]
+    assert sent == [["AAA", "AAA"], ["BBB"]]  # the company with the newest filing first
+    assert query(tmp_path, "select count(*) from news_features") == [(3,)]
+
+
+def test_a_batch_of_two_companies_is_refused_before_any_call() -> None:
+    model = Claude()
+    filings = [{"source_id": i, "symbol": i, "category": "c", "text": "t"} for i in ("A", "B")]
+    with pytest.raises(ValueError, match="one company"):
+        news.read_filings(filings, runner=model)
+    assert model.calls == []
+
+
+def test_the_daily_call_budget_holds_across_runs_and_the_rest_waits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(pipeline_news, "MAX_READ_CALLS_PER_DAY", 2)
+    model = Claude()
+    run_companies(tmp_path, model, ["AAA", "BBB", "CCC"])
+    run_companies(tmp_path, model, ["AAA", "BBB", "CCC"], now=NOW + timedelta(hours=1))
+    assert len(reading_calls(model)) == 2
+    run_companies(tmp_path, model, ["AAA", "BBB", "CCC"], now=NOW + timedelta(days=1))
+    assert [call[0]["symbol"] for call in reading_calls(model)] == ["AAA", "BBB", "CCC"]
+
+
+class FailsFor(Claude):
+    """Fails the reading call for some companies and answers the rest."""
+
+    def __init__(self, *symbols: str) -> None:
+        super().__init__()
+        self.bad = set(symbols)
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> "subprocess.CompletedProcess[str]":
+        if "--allowedTools" not in argv and json.loads(kwargs["input"])[0]["symbol"] in self.bad:
+            self.calls.append({"argv": argv, **kwargs})
+            return subprocess.CompletedProcess(argv, 1, json.dumps({"result": "bad"}), "")
+        return super().__call__(argv, **kwargs)
+
+
+def test_one_company_that_fails_does_not_block_the_others(tmp_path: Path) -> None:
+    note = run_companies(tmp_path, FailsFor("AAA"), ["AAA", "BBB", "CCC"])
+    assert "read failed" in note
+    assert query(tmp_path, "select count(*) from news_features") == [(2,)]
+
+
+@pytest.mark.parametrize("later", [timedelta(hours=1), timedelta(days=1)])
+def test_companies_that_keep_failing_go_to_the_back_of_the_queue(
+    tmp_path: Path, later: timedelta
+) -> None:
+    companies = ["AAA", "BBB", "CCC", "DDD"]  # the two newest always fail
+    run_companies(tmp_path, FailsFor("AAA", "BBB"), companies)
+    model = FailsFor("AAA", "BBB")
+    run_companies(tmp_path, model, companies, now=NOW + later)
+    assert [call[0]["symbol"] for call in reading_calls(model)] == ["CCC", "DDD", "AAA", "BBB"]
+    assert query(tmp_path, "select count(*) from news_features") == [(2,)]
+
+
+def test_a_new_filing_does_not_move_a_failing_company_back_to_the_front(tmp_path: Path) -> None:
+    companies = ["AAA", "BBB", "CCC"]
+    run_companies(tmp_path, FailsFor("AAA", "BBB"), companies)
+    filed_again = Feed(
+        [
+            entry(str(i + 1), symbol, exchdisstime=f"11-Dec-2026 {15 - i:02d}:00:00")
+            for i, symbol in enumerate(companies)
+        ]
+        + [entry("8", "AAA", exchdisstime="11-Dec-2026 16:00:00")]
+        + [entry("9", "BBB", exchdisstime="11-Dec-2026 16:00:00")]
+    )
+    news_job(
+        tmp_path, latest=lambda: SESSION, symbols=lambda _: companies,
+        transport=lambda: filed_again, now=lambda: NOW + timedelta(hours=1),
+        runner=FailsFor("AAA", "BBB"), feed_get=no_feeds,
+    )()  # fmt: skip
+    assert query(tmp_path, "select count(*) from news_features") == [(1,)]
+
+
+def test_a_company_that_failed_once_is_not_starved_by_two_that_always_fail(tmp_path: Path) -> None:
+    companies = ["AAA", "BBB", "CCC"]
+    run_companies(tmp_path, FailsFor("CCC"), ["CCC"])  # CCC fails first, on its own
+    run_companies(tmp_path, FailsFor("AAA", "BBB"), companies, now=NOW + timedelta(hours=1))
+    run_companies(tmp_path, FailsFor("AAA", "BBB"), companies, now=NOW + timedelta(hours=2))
+    assert query(tmp_path, "select count(*) from news_features") == [(1,)]
+
+
+def test_a_failed_call_counts_against_the_daily_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(pipeline_news, "MAX_READ_CALLS_PER_DAY", 2)
+    model = FailsFor("AAA", "BBB", "CCC")
+    run_companies(tmp_path, model, ["AAA", "BBB", "CCC"])
+    run_companies(tmp_path, model, ["AAA", "BBB", "CCC"], now=NOW + timedelta(hours=1))
+    assert len(reading_calls(model)) == 2
+
+
+def test_the_run_says_when_unread_filings_are_about_to_leave_the_queue(tmp_path: Path) -> None:
+    note = run_companies(tmp_path, FailsFor("AAA"), ["AAA"])
+    assert "drop out" not in note  # filed today: a week left
+    later = NOW + timedelta(days=6)
+    note = news_job(
+        tmp_path, latest=lambda: SESSION, symbols=lambda _: ["AAA"], transport=lambda: Feed([]),
+        now=lambda: later, runner=FailsFor("AAA"), feed_get=no_feeds,
+    )()  # fmt: skip
+    assert "1 unread filing(s) drop out of the 7-day queue within 2 days" in note
+
+
+def test_two_failures_in_a_row_stop_the_reading(tmp_path: Path) -> None:
+    model = FailsFor("AAA", "BBB", "CCC", "DDD")  # a plan limit fails every call
+    run_companies(tmp_path, model, ["AAA", "BBB", "CCC", "DDD"])
+    assert len(reading_calls(model)) == 2
+
+
+def test_reading_leaves_time_for_the_research_note(tmp_path: Path) -> None:
+    seconds = [0.0]
+
+    class Slow(Claude):
+        def __call__(self, argv: list[str], **kwargs: Any) -> "subprocess.CompletedProcess[str]":
+            seconds[0] += 100
+            return super().__call__(argv, **kwargs)
+
+    model = Slow()
+    note = run_companies(
+        tmp_path, model, ["AAA", "BBB", "CCC", "DDD", "EEE"], clock=lambda: seconds[0]
+    )
+    assert note == ""
+    assert len(reading_calls(model)) == 4  # the fifth would have eaten the note's time
+    assert query(tmp_path, "select count(*) from research_notes") == [(1,)]
+
+
+# --- research_as_of -------------------------------------------------------------------------
+
+
+@pytest.mark.leakage
+def test_a_research_note_is_invisible_before_it_was_computed(tmp_path: Path) -> None:
+    body = {"points": [{"topic": "t", "summary": "s", "sources": ["https://x.test/a"]}]}
+    computed = datetime(2026, 12, 12, 7, 30, tzinfo=IST)  # written the morning after its session
+    with ann.NewsStore(tmp_path / "s.duckdb") as store:
+        store.add_research(SESSION, body, prompt_version="v1", model_id="m", now=computed)
+        assert store.research_as_of(computed - timedelta(seconds=1), "v1") == []
+        [note] = store.research_as_of(computed, "v1")
+        assert (note["session"], note["points"]) == (SESSION, body["points"])
+        assert note["computed_at"] == datetime(2026, 12, 12, 2, 0)  # noqa: DTZ001 (naive UTC)
+        assert store.research_as_of(computed, "v2") == []
