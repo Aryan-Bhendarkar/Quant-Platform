@@ -13,6 +13,12 @@ year and the candidate list.
 
 - `qp data circulars prove`: each year as two halves, 44 requests, paced at 4 a minute. Then 2025
   once as a whole year, 1 request. **45 requests, no refusal.**
+- `prove` reads halves only and has no option for a whole year, so the 2025 read was a separate
+  one-off call. Its exact command was not recorded. What is recorded: the response
+  `20250101_20251231.json` and its manifest row (`fromDate=01-01-2025&toDate=31-12-2025`,
+  2026-12-27T06:17:30Z, 15 s after the last half), under the name `prove_window()` gives a window.
+  To check it without a request: `prove_window(nse_transport(), data_dir, date(2025, 1, 1),
+  date(2025, 12, 31))` replays that file (6,965 rows, 6,105 distinct).
 - Responses are kept in `QP_DATA_DIR/raw/nse/circular_index/` with manifest rows (the stored file
   is the parsed JSON re-written, not NSE's bytes). Re-running for these windows sends nothing.
 - A window counts as complete when it echoes the range asked for, is under the row limit, and the

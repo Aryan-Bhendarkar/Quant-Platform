@@ -15,7 +15,7 @@ search did not.
 ## Decision
 
 Scope: NSE and NSE Indices **website** requests made through `qp.data.nse_web`. The MCP server
-(`mcp.nseindia.in`) is **not** covered (see the known gap below).
+(`mcp.nseindia.in`) is **not** covered by this ADR (see the gap below, closed by ADR 0023).
 
 1. Every caller that sends NSE website requests asks `qp.data.nse_web.block_reason()` first (the daily steps,
    `qp data fetch`, `qp data circulars search`) and records a refusal with `remember_refusal()`.
@@ -48,8 +48,7 @@ Scope: NSE and NSE Indices **website** requests made through `qp.data.nse_web`. 
   short rate-limit (429) also needs one manual command.
 - A timed cool-down (for example one polite request a day after a refusal) is a possible later
   change. It would soften ADR 0017 clause 6 and CLAUDE.md, so it needs the owner's approval first.
-- Known gap: the nightly `nse_check` step talks to `mcp.nseindia.in`, which ADR 0017 treats
-  separately. It does not read this record, retries a 401, 403, 429 or 451, and persists no stop.
-  Follow-up: ticket P0-25,
-  done in ADR 0023 (proposed).
+- Gap at the time of this decision, since closed: the nightly `nse_check` step talked to
+  `mcp.nseindia.in`, which ADR 0017 treats separately. It did not read this record, retried a 401,
+  403, 429 or 451, and persisted no stop. Follow-up ticket P0-25 closed it in ADR 0023 (proposed).
 - The record lives in a file, not `state.duckdb`, because CLI commands are not its writer.

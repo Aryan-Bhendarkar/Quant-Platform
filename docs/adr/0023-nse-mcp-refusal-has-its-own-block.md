@@ -18,17 +18,20 @@ websites is the price of record (ADR 0020).
    - HTTP 401, 403, 429 or 451.
    - Any 3xx. Redirects are not followed.
    - Status 200 with a body or tool text that is markup (starts with `<`).
-   - Status 200 with one of these worded as a denial: an `error` value (JSON-RPC or in a tool's
-     answer), the text of a failed tool call, or text that is not JSON. A `message`, `title` or
+   - Status 200 with one of these worded as a denial: an `error` value or an entry of an `errors`
+     list (JSON-RPC or in a tool's answer; an error's `type` counts), the text of a failed tool call, or text that is not JSON. A `message`, `title` or
      similar field counts only in an object with no rows or nested data.
-   - A `code` or `status` of 401, 403, 429 or 451 (number or string) in or beside an `error`.
+   - A `code`, `status`, `statusCode` or `httpStatus` (also `status_code`, `http_status`) of 401,
+     403, 429 or 451 (number or string) in or beside an `error`, or in its `data`; or in a failed
+     answer with no `error`. An `error` that is itself one of the numbers also counts.
    - Any other error status whose body, in its first 64 KiB, is worded as a denial or captcha.
      Markup alone does not count there, so a plain 502 or 503 gateway page is retried.
 
    "Worded as a denial" means `nse_web.DENIAL_TEXT` (access or request denied or blocked,
    forbidden, unauthorised, too many requests, rate limit, captcha), "rate-limited", "throttled",
-   "quota exceeded", or "HTTP" or "status" followed by one of the four numbers. A bare
-   "code 451" is not.
+   "quota exceeded", "you have been blocked" (also "your IP, access, request or client"), or
+   "HTTP" (with or without a version or "Error"), "status" or "error code" followed by one of the
+   four numbers. A bare "code 451" is not.
 
    Other failures are handled as before: 500, timeouts, cut-off JSON and an empty 200 body are
    retried, and "no data" for a symbol is an ordinary error. An empty body is a refusal on the

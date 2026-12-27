@@ -699,3 +699,158 @@ def test_data_verify_says_so_when_the_refusal_cannot_be_recorded(
     assert result.exit_code == 1
     assert "Blocked" in result.output and "NOT recorded" in result.output
     assert not (tmp_path / "r.md").exists()
+
+
+# --- review lows: more shapes and wordings of a refusal ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": 429},
+        envelope({"error": 429}),
+        envelope({"error": "slow", "statusCode": 429}),
+        envelope({"error": {"message": "slow", "data": {"status": 429}}}),
+        {"jsonrpc": "2.0", "id": 1, "error": {"message": "slow", "data": {"statusCode": 429}}},
+        envelope({"status": 429}, is_error=True),
+        envelope({"code": "429", "symbol": "A"}, is_error=True),
+        {"status": 429},
+        {"code": 403, "data": {"symbol": "A"}},
+        envelope({"error": {"type": "rate_limit_exceeded"}}),
+        envelope({"errors": [{"code": 429}]}),
+        envelope({"errors": ["Too Many Requests"]}),
+        {"errors": [429]},
+        rpc_error("HTTP Error 429: slow down"),
+        rpc_error("HTTP/1.1 429"),
+        rpc_error("HTTP/2 403"),
+        envelope("error code: 429", is_error=True),
+        envelope({"error": "You have been blocked"}),
+        envelope("Your IP address has been blocked", is_error=True),
+    ],
+)
+def test_more_shapes_of_a_refusal_are_a_stop(tmp_path: Path, reply: dict[str, Any]) -> None:
+    transport = Transport({"get_corporate_actions": reply})
+    api = mcp(tmp_path, transport)
+    for _ in range(2):
+        with pytest.raises(NseMcpBlockedError, match="nse-mcp-clear"):
+            api.corporate_actions("AAA", date(2029, 1, 1), SESSION)
+    assert len(transport.bodies) == 1
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        envelope({"error": "No data", "rows": [403, 429]}),
+        envelope({"error": "Symbol not found", "data": {"volume": 429, "trades": 403}}),
+        envelope({"errors": ["Symbol not found", "No data for scrip code 451"]}),
+        envelope({"errors": [{"symbol": "A", "code": 404}]}),
+        envelope("code 451", is_error=True),
+        envelope({"code": 404, "symbol": "A"}, is_error=True),
+        rpc_error("No data for HTTPLTD 429"),
+        envelope({"error": "Scrip has been blocked for trading"}),
+        envelope({"error": {"type": "not_found", "message": "Symbol not found"}}),
+    ],
+)
+def test_more_ordinary_errors_stay_ordinary(tmp_path: Path, reply: dict[str, Any]) -> None:
+    api = mcp(tmp_path, Transport({"get_corporate_actions": reply}))
+    try:  # an `errors` list beside rows is still an answer; the others are errors
+        api.corporate_actions("AAA", date(2029, 1, 1), SESSION)
+    except NseMcpError as caught:
+        assert not isinstance(caught, NseMcpBlockedError)
+    assert nse_mcp.block_reason(tmp_path) is None
+
+
+def test_rows_with_status_like_numbers_are_an_answer(tmp_path: Path) -> None:
+    answer = {"actions": [{"code": 429, "status": 403}], "status": "ok"}
+    api = mcp(tmp_path, Transport({"get_corporate_actions": envelope(answer)}))
+    assert api.corporate_actions("AAA", date(2029, 1, 1), SESSION) == answer["actions"]
+
+
+# --- review lows: a very deeply nested error body ------------------------------------------------
+
+DEEP = 30_000
+NESTED = b'{"error": ' + b"[" * DEEP + b"]" * DEEP + b"}"
+
+
+@pytest.mark.parametrize("code", [200, 500])
+def test_a_deeply_nested_body_is_an_mcp_error(
+    tmp_path: Path, server: tuple[str, dict[str, Any]], code: int
+) -> None:
+    base, state = server
+    state["answer"] = (code, {}, NESTED)
+    with pytest.raises(NseMcpError):
+        mcp(tmp_path, through(base)).market_breadth(SESSION)
+
+
+def nested(levels: int) -> list[Any]:
+    value: list[Any] = []
+    for _ in range(levels):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": nested(DEEP)},
+        {"error": {"message": nested(DEEP)}},
+        envelope("[" * DEEP + "]" * DEEP),
+        envelope("[" * DEEP + "]" * DEEP, is_error=True),
+    ],
+)
+def test_a_deeply_nested_reply_is_an_mcp_error(tmp_path: Path, reply: dict[str, Any]) -> None:
+    api = mcp(tmp_path, Transport({"get_corporate_actions": reply}))
+    with pytest.raises(NseMcpError):
+        api.corporate_actions("AAA", date(2029, 1, 1), SESSION)
+
+
+def test_a_refusing_code_beside_a_deeply_nested_error_is_still_a_stop(tmp_path: Path) -> None:
+    reply = {"error": {"code": 429, "message": nested(DEEP)}}
+    api = mcp(tmp_path, Transport({"get_corporate_actions": reply}))
+    with pytest.raises(NseMcpBlockedError):
+        api.corporate_actions("AAA", date(2029, 1, 1), SESSION)
+
+
+# --- review lows: the request count --------------------------------------------------------------
+
+
+def test_requests_counts_every_send_retries_included(tmp_path: Path) -> None:
+    transport = Refusing(TimeoutError())
+    api = mcp(tmp_path, transport)
+    for _ in range(2):
+        with pytest.raises(NseMcpError):
+            api.market_breadth(SESSION)
+    assert api.requests == transport.calls == 2 * (1 + len(nse_mcp.RETRY_WAITS))
+
+
+@pytest.mark.parametrize(
+    "beside", [{"error": "", "code": 451}, {"error": False, "status": 403}], ids=["blank", "false"]
+)
+def test_an_empty_error_does_not_make_a_status_beside_it_a_refusal(
+    tmp_path: Path, beside: dict[str, Any]
+) -> None:
+    answer = {**beside, "actions": [{"purpose": "Dividend"}], "data": [{"symbol": "AAA"}]}
+    api = mcp(tmp_path, Transport({"get_corporate_actions": envelope(answer)}))
+    assert api.corporate_actions("AAA", date(2029, 1, 1), SESSION) == answer["actions"]
+    assert nse_mcp.block_reason(tmp_path) is None
+
+
+def test_a_top_level_code_beside_rows_is_an_answer(tmp_path: Path) -> None:
+    answer = {"code": 451, "actions": [{"purpose": "Dividend"}]}
+    api = mcp(tmp_path, Transport({"get_corporate_actions": envelope(answer)}))
+    assert api.corporate_actions("AAA", date(2029, 1, 1), SESSION) == answer["actions"]
+    assert nse_mcp.block_reason(tmp_path) is None
+
+
+def test_errors_beside_a_result_are_a_stop(tmp_path: Path) -> None:
+    reply = {**envelope({"actions": []}), "errors": [429]}
+    api = mcp(tmp_path, Transport({"get_corporate_actions": reply}))
+    with pytest.raises(NseMcpBlockedError):
+        api.corporate_actions("AAA", date(2029, 1, 1), SESSION)
+
+
+@pytest.mark.parametrize("empty", ["", False, 0, {}, []])
+def test_an_empty_error_does_not_hide_a_refusing_code(tmp_path: Path, empty: object) -> None:
+    api = mcp(tmp_path, Transport({"get_corporate_actions": {"error": empty, "code": 429}}))
+    with pytest.raises(NseMcpBlockedError):
+        api.corporate_actions("AAA", date(2029, 1, 1), SESSION)
