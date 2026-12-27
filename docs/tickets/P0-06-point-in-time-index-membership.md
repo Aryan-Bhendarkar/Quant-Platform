@@ -57,3 +57,24 @@ day of each change (418 checks).
 The Nifty 500 differences are unexplained. A later correcting release could account for them; none
 has been checked. The real-data box stays unticked because this compares changes, not full lists.
 The same releases list Nifty 200 changes, which is a source for the history P0-08 needs.
+
+## Check against NSE Indices press releases, all changes both ways (2026-12-27)
+
+Six releases: the three of section E (already held) plus three later ones the dataset cites,
+fetched through `nse_transport()` (3 requests, no refusal). For each effective date, the release's
+adds and removes were compared with `universe()` on the day before and the day itself, both ways
+(219 changes, Nifty 50, Next 50, 100, 500).
+
+- 2017-09-29, 2020-09-25, 2024-09-30: all match once the later releases are applied (2020-09-25
+  apart from the two names below). In 2017 the
+  Tata Motors DVR line shows only with `include_extra=True` (documented extra).
+- The earlier mismatches are explained: RELCAPITAL to MFSL moved to 2017-09-05 (29 August
+  release); IDEA's 2024 exclusion was revoked and PRSMJOHNSN went instead (25 September release);
+  the other 2020 swaps come from the 7 September release.
+- **One unresolved difference:** that release makes ASAHIINDIA out / JTEKTINDIA in effective
+  2020-09-14; the table has it on 2020-09-25 (two Nifty 500 names, 9 sessions). This is not proven
+  to be a table error: the held circular index lists "Cancellation of Shifting to Z Category" on
+  2020-09-10 (NSE/CML/45662) and 2020-09-11 (NSE/CML/45669), and ASAHIINDIA stays in EQ from 9 to
+  28 September. We hold only the subjects, not the documents. Table unchanged.
+- The box above stays unticked: releases give changes, not full member lists. The dataset was built
+  from these releases, so this checks its transcription, not an independent source.

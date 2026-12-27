@@ -49,3 +49,24 @@ the dataset**; `universe("NIFTY_200", ...)` raises.
   holdout API, so it is left for a proposal.
 - Renames use NSE's symbol-change list keyed on the old ticker only; closed spells are not checked
   against `prices_daily` over their whole life (only 20 sessions, Nifty 50 and 100).
+
+## Added 2026-12-27: exact comparison with six press releases
+
+Method: `pdftotext -raw` on each release, rows under the headings for Nifty 50, Next 50, 100 and
+500, compared with `universe(index, D) - universe(index, D-1)` and the reverse. The 25 September
+2024 revocation table was applied by hand (IDEA stays, PRSMJOHNSN leaves, Nifty 500).
+
+| Effective date | Releases | Result |
+| --- | --- | --- |
+| 2017-09-05 | ind_prs29082017 | match |
+| 2017-09-29 | ind_prs28082017 less the 29 August move | match (DVR needs `include_extra`) |
+| 2020-09-14 | ind_prs07092020, section A | unresolved: ASAHIINDIA/JTEKTINDIA dated 09-25 |
+| 2020-09-25 | ind_prs20082020, ind_prs07092020 section D | match apart from the same two names |
+| 2024-09-30 | ind_prs23082024, ind_prs25092024 | match |
+
+The difference is unresolved, not a proven table error. The 7 September release gives 14 September
+for the change. The held NSE circular index then lists "Cancellation of Shifting to Z Category" on
+2020-09-10 (NSE/CML/45662) and 2020-09-11 (NSE/CML/45669), and ASAHIINDIA stays in series EQ on every
+session from 9 to 28 September. We hold only the subjects of these circulars, not the documents, so we
+do not know which companies they name, and we did not search for a later index release that moved the
+change. Only these dates were checked.

@@ -161,3 +161,27 @@ prices backwards would change the ids of the 2005 cohort (needs an id registry);
 name and latest ISIN are shown for days before any recorded change; `ended_unexplained` becomes
 visible the day after the last print although a halted stock can resume; the 45-day rename window
 is wide where no ISIN backs the row; null turnover counts as 0 in the report.
+
+## Added 2026-12-27: six mergers sourced from files already held
+
+Source: each ticker's own "SCHEME OF AMALGAMATION" record (NSEDATA4ME `actions.csv`, a third-party
+copy; IFGLREFRAC is also in the official NSE corporate-action file), and the ticker never trades
+again after the session before the ex-date. That source does not name the acquirer, so
+`into_symbol` is blank except for IFGLREFRAC. `delisted_on` is the record date.
+
+The held NSE circular index also lists a suspension circular for each of the six (RANBAXY
+NSE/CML/29253, CMC 30802, MAHINDUGIN 28355, BLUESTINFO 32470, IFGLREFRAC 35707, EXCELCROP 41958);
+each row cites it. For IFGLREFRAC it also lists NSE/CML/36283 (2017-11-10), the listing of IFGL
+Refractories Limited, earlier IFGL Exports Limited, under the scheme; with the official
+corporate-action file naming IFGLEXPOR as IFGL Refractories Limited and its first price on
+2017-11-14, the row sets `into_symbol` to IFGLEXPOR.
+
+Measured in memory on the real files: unknown **17.67% to 17.07%** (189 to 183 tickers), merged 0.86%.
+Under 2% needs about 39 more rows. The stored master changes only after `qp data security-master`.
+
+What would close most of it: the cached NSE circular index lists a "Suspension of trading" circular
+for many of the large ones (IPCL NSE/cmls/9471, BHARATIDIL NSE/CML/40025, SATYAMCOMP NSE/CML/23771,
+ANDHRABANK NSE/CML/43860, ORIENTBANK NSE/CML/43819, SYNDIBANK NSE/CML/43823, and others). The
+subjects give no reason and we do not hold the documents. Fetching them (a few dozen files, ADR 0017)
+or an owner download would give the reason and, for mergers, the acquirer. The rows for IDBIBANK,
+WELSPUNGUJ, SHYAMTELE, BANKPUNJAB, SRIADIKARI, ESSARGUJ and JINDVIJSTL have no circular match at all.
