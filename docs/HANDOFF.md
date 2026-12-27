@@ -317,3 +317,31 @@ The late-fetched flags file was already dated correctly; no change.
 - After any flag-file error the previous tables stay in force until stale, so a misnamed correction
   can read a corrected stock as clear for one session. Names without "reg...ind" are ignored.
 - Momentum and the trend filter give no reason with "no view", so repeated partial data is silent.
+
+## Update 2026-12-27 (gap run)
+
+**Merged:** #43 to #46. `main` is protected again (1 code-owner approval, `check`, no force-push or
+deletion, admin bypass on). Features were rebuilt; NIFTYBEES has no gaps in 2019-2020.
+
+**Open for the owner's merge:** #47 NSE findings, #48 phase 0 gaps, #49 data safety, #50 signal
+reasons, and this note. The four code branches merged locally without conflicts: 2019 passed,
+3 skipped.
+
+**After merging, in this order:** pull `main`, then `uv run qp data actions`,
+`uv run qp features build`, `uv run qp data security-master`, `uv run qp data liquid-universe`.
+
+**Needs a decision before 2026-12-29:** the nightly NSE cross-check ends `incomplete` when NSE's bulk
+quotes are already past the previous session. Three sessions in a row without a pass fail the run.
+
+**Protected, not touched (owner mode):** P1-03, P1-04, P1-05, P1-08, P0-20, the P0-16 rate proposal,
+the holdout loader proposal, the survivor-only gate proposal. P1-09 and P1-10 wait on them.
+
+**Owner decisions:** ADR 0021 and 0023; the demerger rule (#49); plan usage for news (#48); P1-07
+defensive mode, exemptions, averaging down and the 20% unpriced-book threshold; a sector data source;
+look at the P1-02 chart.
+
+**Needs data or the owner:** about 39 sourced merger rows (P0-11); Nifty 200 history (P0-08, P0-15);
+2005-2025 holiday files; 1,616 unexplained moves (P0-05); price bands, board meetings and REG_IND
+history (P1-11); the ASAHIINDIA membership date (P0-06); a contract note; the two emails.
+
+**Waits on time:** seven clean nightly runs (P0-24); five sessions of plan usage (P0-17).
