@@ -63,3 +63,22 @@ Aryan chose **option B**. Applied:
 Honest limits: inside the owner-mode session the hook allows everything, so the fence is the PR, CODEOWNERS and the two sign-offs, not the hook. Because admin bypass exists, a token with admin rights could still merge **or push straight to `main`** (`.claude/settings.json` only denies force-pushes); the rule that agents never do is a rule, not a lock. To turn that into a lock, add a second GitHub account as reviewer and set `enforce_admins` on.
 
 Note: with one GitHub account and one required review, every PR needs the admin bypass to merge, not just protected ones. That is the price of a one-person repo; a second account as reviewer would remove it.
+
+## Change (2026-12-27): merging after review
+
+Aryan asked for merges to happen after review without their click. This replaces "every merge is now
+Aryan's click", the "one code-owner review" setting and the "every PR needs the admin bypass" note above.
+
+- **Settings on `main`:** a pull request and the passing `check` are required; no force-push, no
+  deletion; admin bypass left on. Required approvals: **0**. Code-owner review is still required for
+  files listed in `.github/CODEOWNERS`.
+- **Ordinary PRs:** the lead merges once the PR has an Opus review sign-off (both verdicts for money
+  logic, docs/TEAM.md) and CI is green, then pulls `main` and runs the commands the PR needs.
+- **Protected files** (risk, validation, config, `.claude`, `.github`, trial ledger): built in owner
+  mode and merged only by Aryan, with their admin bypass (they cannot approve a PR from their own account).
+  Not yet tested that GitHub blocks such a PR, so the lead treats this as a rule.
+- **Docs-only PRs** skip the review (docs/TEAM.md step 5); a change to these rules is still reviewed.
+- `.claude/skills/finish-ticket` is out of date where it says to wait for the owner before merging.
+- Never `--admin` or `--auto`.
+
+The review sign-off is a rule, not something GitHub checks.
