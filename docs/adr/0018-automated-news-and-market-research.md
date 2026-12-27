@@ -53,3 +53,17 @@ Checked 2026-12-13, one request each:
 - Paid vendor feed: cost and storage terms unconfirmed; remains the upgrade path.
 - Claude API: billed per use, while the plan is already paid for.
 - Local FinBERT only: no reasoning about filings; kept as the fallback.
+
+## Amendment 2026-12-27: one company per call (P0-17)
+
+Decision 3's "one batch for filings and news" is replaced: each reading call holds the filings of
+one company, so text in one company's filing cannot colour another's labels. RBI and SEBI items
+share one call of their own. At most 80 reading calls an IST day over all runs (the busiest day
+stored, 2026-12-18, had 72 companies with readable filings), plus the research call; what does not
+fit waits for up to 7 days, newest first. A company with a filing still unread after a call for it
+goes to the back of the queue, so one that always fails cannot hold up the rest. The run note says
+when unread filings are within 2 days of leaving the queue. Rows read this way have prompt version
+`filings-v2-sonnet-5-5`; `v1` rows were read in mixed batches and must not be used for orders. The
+new version means the last 7 days of filings are read again, so the first runs use the full 80 calls.
+Unmeasured: the plan usage of up to 80 small calls, and how many fit in the 8-minute budget of one
+run.

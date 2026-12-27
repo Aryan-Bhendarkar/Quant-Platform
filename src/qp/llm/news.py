@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from qp.llm.claude import TIMEOUT_SECONDS, ClaudeError, Reply, Runner, ask
 
-READ_VERSION: Final = "filings-v1-sonnet-5-5"
+# v2: each call holds one company (P0-17); v1 rows were read in mixed batches
+READ_VERSION: Final = "filings-v2-sonnet-5-5"
 RESEARCH_VERSION: Final = "research-v1-sonnet-5-5"
 
 READ_SYSTEM: Final = (
@@ -67,8 +68,11 @@ def read_filings(
     """Features by source_id. A bad item is dropped on its own, not with its batch. Ids we did not
     send, and ids answered twice, are dropped.
 
-    This does not stop text in one filing from colouring the labels of others in the same batch.
-    Before these features may change an order, filings must be read one company per call."""
+    All filings must be of one company: text in one filing can colour the labels of others in the
+    same call, so it must never reach another company's. (Regulator items share the pseudo-company
+    MARKET.)"""
+    if len({f["symbol"] for f in filings}) > 1:
+        raise ValueError("one company per call: the batch holds several symbols")
     sent = [
         {"id": f["source_id"], "symbol": f["symbol"], "category": f["category"],
          "text": f["text"][:1200]}

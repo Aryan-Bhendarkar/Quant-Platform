@@ -11,10 +11,13 @@ import polars as pl
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from typer.testing import CliRunner
 
+from qp import cli
 from qp.coverage import Coverage, SurvivorOnlyError, require_full
 from qp.data import liquidity_universe as lq
 from qp.data.bhavcopy import SCHEMA
+from qp.data.store import write_year
 
 ASOF = date(2020, 6, 30)
 PRICE_COLS = set(lq.PRICE_COLUMNS)
@@ -417,3 +420,73 @@ def test_cross_check_reports_overlap_and_marks_missing_and_locked(
     assert (ok["status"], ok["k"], ok["overlap"], ok["overlap_share"]) == ("ok", 2, 1, 0.5)
     assert got[(2019, "NIFTY_200")]["status"] == "index_not_held"
     assert got[(locked, "NIFTY_100")]["status"] == "holdout_locked"
+
+
+# --- the stored table ---------------------------------------------------------------------------
+
+
+def _store(data_dir: Path, prices: pl.DataFrame) -> None:
+    """A price store and an empty security master, as `qp data liquid-universe` reads them."""
+    full = prices.with_columns(
+        [pl.lit(None, dtype=t).alias(c) for c, t in SCHEMA.items() if c not in PRICE_COLS]
+    ).select(list(SCHEMA))
+    for year in full["date"].dt.year().unique().to_list():
+        write_year(data_dir, year, full.filter(pl.col("date").dt.year() == year))
+    folder = data_dir / "reference" / "security_master"
+    folder.mkdir(parents=True)
+    EMPTY.write_parquet(folder / "symbol_history.parquet")
+
+
+def _build(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> tuple[int, str]:
+    monkeypatch.setenv("QP_DATA_DIR", str(data_dir))
+    result = CliRunner().invoke(cli.app, ["data", "liquid-universe"])
+    return result.exit_code, result.output
+
+
+@pytest.mark.leakage
+def test_the_command_stores_every_month_end_before_the_holdout_and_none_in_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    locked = lq.holdout_start()
+    year = locked.year - 1
+    before = {"first": date(year, 1, 1), "last": date(year, 12, 31)}
+    inside = {"first": locked, "last": locked + timedelta(days=200)}
+    _store(
+        tmp_path,
+        frame(rows("AAA", 5e6, **before), rows("BBB", 9e6, **before), rows("NEW", 9e13, **inside)),
+    )
+    code, output = _build(monkeypatch, tmp_path)
+    assert code == 0, output
+    table = pl.read_parquet(tmp_path / "reference" / lq.TABLE_NAME)
+    assert table["asof"].max() == sessions(date(year, 1, 1), date(year, 12, 31))[-1]
+    assert set(table["symbol"].to_list()) == {"AAA", "BBB"}
+    assert table.filter(pl.col("as_of") != pl.col("asof") + timedelta(days=1)).is_empty()
+    assert table.filter(pl.col("asof") >= locked).is_empty()
+
+    code, output = _build(monkeypatch, tmp_path)  # a second run changes nothing
+    assert code == 0, output
+    assert pl.read_parquet(tmp_path / "reference" / lq.TABLE_NAME).equals(table)
+
+
+def test_the_command_without_a_security_master_names_the_command_that_builds_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    code, output = _build(monkeypatch, tmp_path)
+    assert code == 1
+    assert not (tmp_path / "reference" / lq.TABLE_NAME).exists()
+    _store(tmp_path, frame(rows("AAA", 5e6, first=date(2019, 1, 1), last=date(2019, 12, 31))))
+    (tmp_path / "reference" / "security_master" / "symbol_history.parquet").unlink()
+    code, output = _build(monkeypatch, tmp_path)
+    assert code == 1
+    assert "qp data security-master" in output
+
+
+def test_an_empty_or_holdout_table_never_replaces_the_stored_one(tmp_path: Path) -> None:
+    prices = frame(rows("AAA", 5e6))
+    good = lq.liquid_from_prices(prices, EMPTY, ASOF, n=5).frame
+    target = lq.write_table(good, tmp_path)
+    locked = good.with_columns(pl.lit(lq.holdout_start()).alias("asof"))
+    for bad in (good.clear(), pl.DataFrame(), locked):
+        with pytest.raises(lq.LiquidityError):
+            lq.write_table(bad, tmp_path)
+    assert pl.read_parquet(target).equals(good)

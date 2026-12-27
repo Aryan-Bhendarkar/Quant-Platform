@@ -1,9 +1,11 @@
-"""The daily run's news work (P0-17): once per run, before the sessions are processed.
+"""The daily run's news work (P0-17): once per run, after the sessions are processed.
 
 It never fails the run. It returns a short note when something went wrong, which the run adds to
 its result. Filings are fetched from where the last good collection ended, so a failed or blocked
-day is picked up later, and unread filings stay in the queue for `BACKLOG_DAYS`. All model calls
-share one time budget. An NSE refusal is remembered so it is not sent again (ADR 0017 clause 6).
+day is picked up later, and unread filings stay in the queue for `BACKLOG_DAYS`. Filings are read
+one company per call, newest first, at most `MAX_READ_CALLS_PER_DAY` calls in an IST day over all
+runs; the research note is one more call. All model calls share one time budget. An NSE refusal is
+remembered so it is not sent again (ADR 0017 clause 6).
 """
 
 import logging
@@ -23,11 +25,14 @@ BLOCK_FLAG: Final = (
     nse_web.BLOCK_FLAG
 )  # one flag for every NSE caller; `qp data nse-clear` clears it
 FEED_BLOCK: Final = "{name}_blocked.txt"  # the same, per regulator feed
-BATCH: Final = 100
-MAX_BATCHES: Final = 3
+PER_CALL: Final = 100  # filings of one company in one call; any more wait for the next run
+MAX_READ_CALLS_PER_DAY: Final = 80  # busiest day seen had 72 companies; the rest waits
+MAX_FAILED_CALLS: Final = 2  # in a row: a plan limit fails every call, so stop asking
+RESEARCH_SECONDS: Final = 90  # kept back from reading while the note is missing (seen: 14-32 s)
 LOOKBACK_DAYS: Final = 14  # furthest a collection reaches back after an outage
 FIRST_LOOKBACK_DAYS: Final = 3
 BACKLOG_DAYS: Final = 7
+EXPIRY_DAYS: Final = 2  # warn about unread filings that leave the queue within this many days
 BUDGET_SECONDS: Final = 480  # the whole news work; the daily run is killed at 30 minutes
 MIN_CALL_SECONDS: Final = 30
 STALE_AFTER: Final = timedelta(hours=6)  # a run with nothing pending collects only if older
@@ -97,21 +102,47 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     def read(store: announcements.NewsStore, deadline: float) -> str:
         wanted = [*symbols(latest()), regulator_feeds.MARKET]
         since = now().date() - timedelta(days=BACKLOG_DAYS)
-        done = calls = 0
-        while calls < MAX_BATCHES and left(deadline) >= MIN_CALL_SECONDS:
-            batch = store.unread(wanted, since, news.READ_VERSION, BATCH)
-            if not batch:
+        if not store.has_research(latest(), news.RESEARCH_VERSION):
+            deadline -= RESEARCH_SECONDS
+        companies: dict[str, list[dict[str, str]]] = {}
+        for filing in store.unread(wanted, since, news.READ_VERSION, 10_000):  # newest first
+            companies.setdefault(filing["symbol"], []).append(filing)
+        allowed = MAX_READ_CALLS_PER_DAY - store.read_calls_on(now().date())
+        done = calls = failed = in_a_row = 0
+        last_error = ""
+        for symbol, filings in companies.items():
+            spent = calls >= allowed or left(deadline) < MIN_CALL_SECONDS
+            if spent or in_a_row >= MAX_FAILED_CALLS:
                 break
-            features, reply = news.read_filings(batch, runner=runner, timeout=left(deadline))
+            batch = filings[:PER_CALL]
+            store.record_read_call(symbol, now())
+            calls += 1
+            try:
+                features, reply = news.read_filings(batch, runner=runner, timeout=left(deadline))
+            except claude.ClaudeError as error:  # one company's failure must not block the rest
+                failed, in_a_row, last_error = failed + 1, in_a_row + 1, str(error)
+                continue
+            in_a_row = 0
             store.add_features(
                 batch, features, prompt_version=news.READ_VERSION,
                 model_id=reply.model_id, now=now(),
             )  # fmt: skip
-            done, calls = done + len(features), calls + 1
-            if len(features) < len(batch):
-                break  # asking again at once for what it skipped would spend the plan twice
+            done += len(features)  # what it skipped is not asked again in this run
         waiting = len(store.unread(wanted, since, news.READ_VERSION, 10_000))
-        return f"read {done} in {calls} call(s), {waiting} unread"
+        summary = f"read {done} in {calls} call(s), {waiting} unread"
+        if failed:
+            raise claude.ClaudeError(f"{failed} call(s) failed, {summary}; last: {last_error}")
+        return summary
+
+    def expiring(store: announcements.NewsStore) -> int:
+        """Unread filings old enough to leave the queue within `EXPIRY_DAYS`."""
+        wanted = [*symbols(latest()), regulator_feeds.MARKET]
+        since = now().date() - timedelta(days=BACKLOG_DAYS)
+        unread = [
+            len(store.unread(wanted, day, news.READ_VERSION, 10_000))
+            for day in (since, since + timedelta(days=EXPIRY_DAYS))
+        ]
+        return unread[0] - unread[1]
 
     def research(store: announcements.NewsStore, deadline: float) -> str:
         session = latest()
@@ -154,6 +185,12 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
                         log.warning("news %s failed: %s", name, detail)
                     log.info("news %s: %s", name, detail)
                     store.record_run(latest(), status, f"{name}: {detail}", now())
+                if count := expiring(store):
+                    troubles.append(
+                        f"{count} unread filing(s) drop out of the {BACKLOG_DAYS}-day queue "
+                        f"within {EXPIRY_DAYS} days"
+                    )
+                    log.warning("news: %s", troubles[-1])
         except Exception as error:
             log.warning("news store failed: %s", error)
             troubles.append(f"news store failed ({type(error).__name__}: {error})"[:300])

@@ -142,7 +142,7 @@ def load_window(data_dir: Path, asof: date) -> pl.DataFrame:
 def load_history(data_dir: Path) -> pl.DataFrame:
     file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
     if not file.exists():
-        raise LiquidityError(f"no security master in {data_dir}: run `qp data master build`")
+        raise LiquidityError(f"no security master in {data_dir}: run `qp data security-master`")
     return pl.read_parquet(file)
 
 
@@ -352,12 +352,31 @@ def build_table(data_dir: Path, first: date, last: date, n: int = 200) -> pl.Dat
 
 
 def write_table(table: pl.DataFrame, data_dir: Path) -> Path:
+    """Replace `reference/liquid_universe.parquet`. Research reads that file, so it never holds a
+    holdout row, and an empty build never replaces a good table."""
+    if table.is_empty():
+        raise LiquidityError("the table is empty; the stored one is left as it is")
+    _refuse_holdout(table.select(pl.col("asof").max()).item())
     folder = data_dir / "reference"
     folder.mkdir(parents=True, exist_ok=True)
     temporary = folder / f"{TABLE_NAME}.tmp"
     table.write_parquet(temporary)
     os.replace(temporary, folder / TABLE_NAME)
     return folder / TABLE_NAME
+
+
+def build_and_write(data_dir: Path, n: int = 200) -> tuple[pl.DataFrame, Path]:
+    """The monthly table over every stored day before the holdout, written to `data_dir`."""
+    first, last = (
+        research_prices(data_dir)
+        .select(pl.col("date").min().alias("first"), pl.col("date").max().alias("last"))
+        .collect()
+        .row(0)
+    )
+    if first is None:
+        raise LiquidityError(f"no price rows before the holdout in {data_dir}")
+    table = build_table(data_dir, first, last, n)
+    return table, write_table(table, data_dir)
 
 
 # --- the cross-check against official index membership ------------------------------------------

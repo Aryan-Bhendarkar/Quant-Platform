@@ -23,3 +23,7 @@ One permanent `security_id` per company, so a 2005 symbol and today's symbol are
   Not done: 17.67% is `unknown` (189 of 458 tickers), not under 2%. The downloaded files record
   renames and NSE delistings but not mergers; resolving the top 41 unknown tickers by value would
   get under 2%, and each needs a sourced row in `src/qp/data/security_events.csv`. Not guessed.
+
+  2026-12-27: six rows added from records held locally (RANBAXY, CMC, MAHINDUGIN, BLUESTINFO,
+  IFGLREFRAC, EXCELCROP). Now **17.07%** unknown (183 tickers); about 39 more sourced rows are
+  needed. Still unticked. See the research note.

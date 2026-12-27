@@ -26,3 +26,11 @@ including on the next morning or a weekend run, where a sample is expected. Afte
 - [x] `scripts\windows\check.ps1` green (824 passed, 3 skipped)
 - [x] Independent verifier sign-off (PASS; asked for the wrong-close test, added)
 - [ ] Real-data check: seven nightly runs in a row end `status=0` (unverified, needs a week)
+
+## Seen since (2026-12-27): the normal-night assumption does not hold
+
+Every run on a session's own evening found NSE's bulk quotes already past the previous session:
+12-17, 12-18, 12-21, 12-22, 12-24 (5 of 5; reports for 12-16, 17, 18, 21, 23). Later-day runs were
+`sampled`. Three `incomplete` sessions in a row fail the run, so evening runs on 12-28 and 12-29
+would likely fail the 12-29 run. The real-data box stays unticked. Needs a decision on the check's
+rule; nothing was changed.

@@ -51,4 +51,7 @@ requests, so this is one or two small files a night, not bulk history.
       folder: 2 requests (2026-12-16 imported, 3,719 rows identical to the stored official day;
       2026-12-17 not yet published, 404). A repeat asks for 0 published days and 1 unpublished day
       per run until it appears.
-- [ ] Still to watch: the first real night with the step on, and `nse_check` passing for it.
+- [x] Still to watch: the first real night with the step on, and `nse_check` passing for it.
+      2026-12-17 19:30: the 12-17 file imported, run `status=0`. The closes of 12-17 later checked
+      `sampled` (30 symbols, 0 mismatches). That same night's check, of 12-16, was `incomplete`
+      (the bulk-quote lag problem noted in P0-24), not a mismatch.

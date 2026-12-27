@@ -29,9 +29,9 @@ manual step.
 
 ## Before features may change an order
 
-- [ ] Read filings one company per call: today text in one filing can colour the labels of others
-      in the same batch
-- [ ] A `research_as_of` accessor that filters on `computed_at`
+- [x] Read filings one company per call (2026-12-27; at most 80 calls an IST day, prompt version
+      `filings-v2`). Tested with a stand-in for `claude`; not yet run with the real command
+- [x] A `research_as_of` accessor that filters on `computed_at` (2026-12-27, leakage test)
 
 ## Real-data check
 
@@ -75,3 +75,17 @@ manual step.
 - Remaining: the five-session check, per-company reading and `research_as_of` (see above), and
   the feeds' short windows (RBI about 10 items, SEBI about 30): a gap of several days can lose items.
 
+## Nightly runs so far (2026-12-27, `state.duckdb`)
+
+| Session | Runs | New rows | Filings read | Model calls | Longest run |
+| --- | --- | --- | --- | --- | --- |
+| 12-17 | 2 | 1,614 | 260 | 5 | 125 s |
+| 12-18 | 5 | 662 | 154 | 6 | 76 s |
+| 12-21 | 3 | 644 | 115 | 4 | 51 s |
+| 12-22 | 2 | 279 | 94 | 3 | 50 s |
+| 12-23 | 1 | 594 | 103 | 3 | 65 s |
+| 12-24 | 4 | 1,215 | 125 | 5 | 49 s |
+
+Six consecutive sessions collected, no failed step. All read in batches (`v1`). The real-data box
+stays unticked: **plan usage is not recorded anywhere.** Durations will rise with one call per
+company.
