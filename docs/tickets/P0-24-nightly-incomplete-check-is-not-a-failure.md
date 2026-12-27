@@ -34,3 +34,32 @@ Every run on a session's own evening found NSE's bulk quotes already past the pr
 `sampled`. Three `incomplete` sessions in a row fail the run, so evening runs on 12-28 and 12-29
 would likely fail the 12-29 run. The real-data box stays unticked. Needs a decision on the check's
 rule; nothing was changed.
+
+## Decision and fix (2026-12-27, ADR 0024)
+
+The owner approved: an `incomplete` result with no mismatch marks the run degraded, with an alert,
+instead of counting towards the three-session stop. Built only for the case where NSE had moved on
+and the whole sample was confirmed.
+
+As built before this, the run did not stay stuck: a failed session was retried on a later day,
+passed on a sample and the backlog was processed. So lag nights failed about every third evening.
+
+- [x] Exempt only `lag_only` reports; every other `incomplete` and `skipped` counts, `suspect`
+      (also from an earlier night) still fails, `blocked` is unchanged
+      (`tests/test_nse_lag.py`, red before the change)
+- [x] A `lag_only` night neither counts towards the three nor resets it
+- [x] The step is `degraded`; result and alert name the session, the confirmed count of the daily
+      symbols in scope and the number of partly verified sessions since the last passing check;
+      from the fifth on they ask for a look
+- [x] Review fixes: a non-finite close is unverified; a night is exempt only with closes held
+      for 90 % of the expected daily symbols (compared with one earlier day) and a whole sample
+      confirmed; broker rows are sampled in the session's order
+- [x] A suspect session stays suspect until every symbol that differed is confirmed or accepted
+- [x] `close_verification` says which closes may be used; P1-09 and P1-10 must use it
+- [x] Many lag nights through `run_daily` keep storing prices and risk flags, then a mismatch stops
+      the run
+- [x] No existing test changed
+- [x] `scripts\windows\check.ps1` green (2083 passed, 3 skipped)
+- [ ] Real-data check: the first evening reports after the merge show `lag_only: true` (needs NSE's
+      bulk quotes to carry a later date; old reports did not record the dates, so unverified)
+- [x] Verifier and risk-security review
