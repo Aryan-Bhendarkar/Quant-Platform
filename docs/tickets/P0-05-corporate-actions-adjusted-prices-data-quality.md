@@ -114,3 +114,13 @@ in raw prices; see `docs/research/p0-04-verification-2026-12-09.md`.
 - Rule 5 question (owner: accept only if it does not harm backtests): the 2025-26 facts only rescale units and route old actions to the right company; no future price, return or signal reaches `adjusted_prices`. Tested at 5 asof dates (2008, 2012, 2016, 2019, 2022): every difference between the full and the truncated world was a routed pre-asof action (the truncated world is the wrong one); the only value-level dependence on later events is 11 rejected dividends (NIRMA, CORPBANK, MONNETISPA) and 1 (SIGNETIND), which only REMOVE data (total return of those stocks is understated by at most 1.1% and 4.1%). **Recorded as accepted on that basis.**
 - Fixed after the review: CORPBANK 2015 split ('From Rs 10/- Per To Rs 2/- Per Share') was rejected; the regex now accepts a bare 'Per'. Stale `_keyed` docstring corrected.
 - Known and unchanged: `adjusted_prices` needs a `volume` column; `big_moves` looks one day ahead only in the QC report; the reference face value may come from a CSV row dated after asof (SIGNETIND 2013).
+
+## Note (2026-12-26, NIFTYBEES split, ADR 0022)
+
+- The 10:1 split of 2019-12-19 is now a hand-recorded row
+  (`src/qp/data/corporate_actions_recorded.csv`). Its record is third-party (NSEDATA4ME), not an NSE
+  filing; merging is the owner's confirmation.
+- Real data, in memory (`qp-data` not written): the row is applied, pre-holdout `inferred` rows go
+  from 547 to 546, and NIFTYBEES `ma200_dist` and `ret_12m` have 0 nulls in the 260 sessions from
+  2019-12-19 to 2020-12-31 (2020-03-23: -0.318 and -0.297).
+- Owner, after merge: `uv run qp data actions`, then `uv run qp features build`.

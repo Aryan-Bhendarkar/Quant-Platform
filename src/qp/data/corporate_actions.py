@@ -1,8 +1,10 @@
 """Corporate actions and point-in-time adjusted prices (P0-05, ADR 0014 section 5).
 
 The table (`reference/corporate_actions.parquet`) is built from the NSE corporate-action CSVs filed
-under `raw/corporate_actions/equity`. One CSV row can hold several actions in its free-text
-purpose ("Bonus 1:1 / Face Value Split From Rs 10/- To Re 1/- / Dividend - Rs 2"), so one row may
+under `raw/corporate_actions/equity`, plus the tracked rows of `corporate_actions_recorded.csv`
+for actions those files do not carry (ADR 0022). One CSV row can hold several actions in its
+free-text purpose ("Bonus 1:1 / Face Value Split From Rs 10/- To Re 1/- / Dividend - Rs 2"), so
+one row may
 become several table rows. Columns: see `ACTION_SCHEMA`.
 
 - `kind`: `split`, `bonus`, `dividend`, or `split_or_bonus` (inferred from a price jump).
@@ -80,6 +82,9 @@ INFERRED = "inferred"
 REJECTED = "rejected"
 FACTOR_KINDS = ("split", "bonus")
 RAW_FOLDER = ("raw", "corporate_actions", "equity")
+RECORDED_FILE = Path(__file__).with_name("corporate_actions_recorded.csv")
+RECORDED_TOLERANCE = 0.05  # how far the ex-date price move may be from a recorded factor
+RECORDED_WINDOW_DAYS = 10  # about a week of sessions: one event, however NSE dates it
 NUMBER = r"(\d+(?:\.\d+)?)"
 TWO_FACE_VALUES = 2
 
@@ -369,6 +374,77 @@ def read_nse_files(data_dir: Path) -> pl.DataFrame:
     return raw
 
 
+def read_recorded(path: Path = RECORDED_FILE) -> pl.DataFrame:
+    """The hand-recorded actions in the shape of `read_nse_files`, so one parser reads both."""
+    frame = pl.read_csv(path, infer_schema=False, comment_prefix="#")
+    return frame.select(
+        "symbol",
+        pl.lit("").alias("company"),
+        pl.lit("EQ").alias("series"),
+        "purpose",
+        pl.lit(None, pl.Float64).alias("face_value"),
+        pl.col("ex_date").str.to_date("%Y-%m-%d"),
+        pl.lit(path.name).alias("source"),
+    )
+
+
+def confirm_recorded(
+    table: pl.DataFrame, prices: pl.DataFrame | None, history: pl.DataFrame | None = None
+) -> pl.DataFrame:
+    """A recorded row is a hand transcription: the stored prices must show it, and it must stand
+    alone.
+
+    An applied row from `RECORDED_FILE` is rejected unless the close on its ex-date over the close
+    before it is within `RECORDED_TOLERANCE` of its factor (a dividend has no factor, so it cannot
+    be recorded this way). It is also rejected when the same security has another applied split or
+    bonus within `RECORDED_WINDOW_DAYS`: NSE may date or word the same event differently, and it
+    must not count twice. Rows on a symbol `prices` does not hold, and all recorded rows when
+    there are no prices, are left out. NSE rows pass unchanged. Uses no price after the
+    ex-date."""
+    held = set() if prices is None else set(prices["symbol"].unique().to_list())
+    out = table.filter((pl.col("source") != RECORDED_FILE.name) | pl.col("symbol").is_in(held))
+    if prices is None or out.is_empty():
+        return out
+    ordered = prices.sort(pl.col("series") != "EQ", maintain_order=True)
+    owners = _spells(history, NO_DATE) if history is not None else None
+    keys = _keyed(out.with_row_index("_row"), "ex_date", owners).sort("_row")["_key"].to_list()
+    rows = out.to_dicts()
+    factors = [
+        (i, keys[i], row["ex_date"])
+        for i, row in enumerate(rows)
+        if row["status"] == APPLIED and row["kind"] in FACTOR_KINDS
+    ]
+    statuses, reasons = out["status"].to_list(), out["reason"].to_list()
+    for i, row in enumerate(rows):
+        if row["source"] != RECORDED_FILE.name or row["status"] != APPLIED:
+            continue
+        days = (
+            ordered.filter((pl.col("symbol") == row["symbol"]) & (pl.col("date") <= row["ex_date"]))
+            .unique(subset="date", keep="first", maintain_order=True)
+            .sort("date")
+            .tail(2)
+        )
+        shown = (
+            row["factor"] is not None
+            and row["ex_date"] in days["date"][1:].to_list()  # a close on the day, and one before
+            and math.isclose(
+                days["close"][-1] / days["close"][0], row["factor"], rel_tol=RECORDED_TOLERANCE
+            )
+        )
+        problem = "" if shown else "recorded action not shown by the stored prices on its ex-date"
+        if shown and any(
+            j != i and key == keys[i] and abs((ex - row["ex_date"]).days) <= RECORDED_WINDOW_DAYS
+            for j, key, ex in factors
+        ):
+            problem = "another applied split or bonus of this security is within days of it"
+        if problem:
+            statuses[i], reasons[i] = REJECTED, problem
+    return out.with_columns(
+        pl.Series("status", statuses, dtype=pl.String),
+        pl.Series("reason", reasons, dtype=pl.String),
+    )
+
+
 @dataclass(frozen=True)
 class Built:
     frame: pl.DataFrame
@@ -448,7 +524,8 @@ def _rebase_percent_dividends(
             continue
         if status == APPLIED and factor is not None:
             applied.setdefault(keys[i], []).append((ex_dates[i], factor))
-        elif status == REJECTED:
+        elif status == REJECTED and frame["source"][i] != RECORDED_FILE.name:
+            # a rejected recorded row is our own transcription, not evidence of a split
             unusable.setdefault(keys[i], []).append(ex_dates[i])
     latest = _latest_symbols(history)
     reference = _reference_face_values(frame, keys, latest)
@@ -489,12 +566,17 @@ def _rebase_percent_dividends(
     return out, rebased, rejected
 
 
-def build_actions(raw: pl.DataFrame, history: pl.DataFrame | None = None) -> Built:
+def build_actions(
+    raw: pl.DataFrame,
+    history: pl.DataFrame | None = None,
+    prices: pl.DataFrame | None = None,
+) -> Built:
     """Parse every row, drop exact repeats (revised-purpose rows), reject conflicting rows.
 
     Percent dividends are converted at the face value on their ex-date (see
     `_rebase_percent_dividends`); `history` (the security master's symbol spells) lets a split
-    filed under a company's later symbol count.
+    filed under a company's later symbol count. Hand-recorded rows are built only as far as
+    `prices` confirms them (`confirm_recorded`), before any dividend is rebased on them.
     """
     rows: list[dict[str, Any]] = []
     not_modelled: Counter[str] = Counter()
@@ -550,6 +632,7 @@ def build_actions(raw: pl.DataFrame, history: pl.DataFrame | None = None) -> Bui
         .otherwise(pl.col("reason"))
         .alias("reason"),
     )
+    frame = confirm_recorded(frame, prices, history)
     frame, rebased, rejected_dividends = _rebase_percent_dividends(frame, history)
     frame = frame.drop(list(HELPERS))
     bonus_days = frame.filter((pl.col("kind") == "bonus") & (pl.col("status") == APPLIED)).select(

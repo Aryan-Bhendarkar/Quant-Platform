@@ -447,23 +447,26 @@ def _research_prices_frame(data_dir: Path, columns: list[str]) -> pl.DataFrame:
 @data_app.command("actions")
 def actions_data() -> None:
     """Build reference/corporate_actions.parquet from the NSE corporate-action CSVs in
-    raw/corporate_actions, add the clean-ratio price jumps with no action as `inferred` rows
-    (reported, never applied), and print what could not be parsed or matched."""
+    raw/corporate_actions and the hand-recorded actions (kept only where the prices show them),
+    add the clean-ratio price jumps with no action as `inferred` rows (reported, never applied),
+    and print what could not be parsed or matched."""
     data_dir = _data_dir()
     history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
     history = pl.read_parquet(history_file) if history_file.exists() else None
     try:
-        built = corporate_actions.build_actions(corporate_actions.read_nse_files(data_dir), history)
+        raw = pl.concat(
+            [corporate_actions.read_nse_files(data_dir), corporate_actions.read_recorded()]
+        )
     except (corporate_actions.ActionsError, OSError) as error:
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     prices = _research_prices_frame(data_dir, ["date", "symbol", "series", "close"])
+    built = corporate_actions.build_actions(raw, history, prices)
+    actions = built.frame
     inferred = quality.inferred_actions(
-        quality.explain_moves(quality.big_moves(prices), built.frame, history)
+        quality.explain_moves(quality.big_moves(prices), actions, history)
     )
-    table = pl.concat([built.frame, inferred.select(built.frame.columns)]).sort(
-        "ex_date", "symbol", "kind"
-    )
+    table = pl.concat([actions, inferred.select(actions.columns)]).sort("ex_date", "symbol", "kind")
     cutoff = holdout_start()
     unmatched = corporate_actions.unmatched_actions(
         table.filter(pl.col("status") != "inferred"),
@@ -474,6 +477,9 @@ def actions_data() -> None:
     file = corporate_actions.write_actions(table, data_dir)
     for key, value in built.report.items():
         typer.echo(f"{key}: {value}")
+    recorded = actions.filter(pl.col("source") == corporate_actions.RECORDED_FILE.name)
+    applied = recorded.filter(pl.col("status") == corporate_actions.APPLIED).height
+    typer.echo(f"recorded by hand: {applied} applied, {recorded.height - applied} rejected")
     typer.echo(
         f"inferred (clean ratio, no action; NOT applied, owner to confirm): {inferred.height}"
     )
