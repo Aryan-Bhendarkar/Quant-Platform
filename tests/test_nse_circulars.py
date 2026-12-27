@@ -652,3 +652,32 @@ def test_the_proof_report_does_not_call_a_large_gap_complete(tmp_path: Path) -> 
     ]
     text = nc.proof_report(_proofs(tmp_path, many), note=NOTE)
     assert "NOT PROVEN" in text
+
+
+# --- P0-18 review lows ---------------------------------------------------------------------------
+
+
+def test_a_null_desk_is_real_data_and_reads_as_empty() -> None:
+    """NSE sends `fileDept: null` on a few rows. Only a missing key is a shape change."""
+    rows = {("01-01-2008", "31-03-2008"): [entry("2", "20080220") | {"fileDept": None}]}
+    [row] = index(FakeIndex(rows), D(2008, 1, 1), D(2008, 3, 31))
+    assert row.department == ""
+    assert cost_candidates([row]) == [row]
+
+
+def test_a_refused_cached_response_names_the_file(tmp_path: Path) -> None:
+    fake = FakeIndex(ignore_range=True)
+    file = nc.cached_window(tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+    for _ in range(2):
+        with pytest.raises(CircularsError, match="echoed") as caught:
+            nc.prove_window(fake, tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+        assert str(file) in str(caught.value)
+
+
+def test_an_unreadable_cached_response_names_the_file(tmp_path: Path) -> None:
+    file = nc.cached_window(tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+    file.parent.mkdir(parents=True)
+    file.write_text("{cut", encoding="utf-8")
+    with pytest.raises(CircularsError) as caught:
+        nc.prove_window(FakeIndex(), tmp_path, D(2008, 1, 1), D(2008, 6, 30))
+    assert str(file) in str(caught.value)

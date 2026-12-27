@@ -158,7 +158,8 @@ NULL_LINK = re.compile(r"null\d*\.null$|/null$", re.IGNORECASE)
 
 
 # Keys every index row has. A row without one is a shape change: reading a missing subject or desk
-# as empty would drop a circular from the candidates without a word.
+# as empty would drop a circular from the candidates without a word. A `fileDept` that is there
+# but null is real NSE data and reads as an empty desk, which `cost_candidates` keeps.
 ROW_KEYS: Final = ("cirDate", "sub", "fileDept", "circFilelink", "circFilename")
 
 
@@ -347,8 +348,8 @@ def audit_window(transport: Any, start: date, end: date) -> dict[str, Any]:
 # --- P0-18: proving the windows were complete ---------------------------------------------------
 
 # The index gives no total, so a window is proven by three things: it echoes the range asked for,
-# it is far below the largest response ever seen, and a second cut of the same year (two halves)
-# finds what the whole-year search recorded.
+# it is under `WINDOW_ROW_LIMIT` rows, and a second cut of the same year (two halves) finds what
+# the whole-year search recorded.
 CACHE_SUBDIR: Final = Path("raw") / "nse" / "circular_index"
 _NOTE_DATE: Final = re.compile(r"candidate list \((\d{4}-\d{2}-\d{2})\)")
 _NOTE_YEAR: Final = re.compile(r"^\| (\d{4}) \| (\d+) \| (\d+) \|", re.MULTILINE)
@@ -394,10 +395,19 @@ def cached_window(data_dir: Path, start: date, end: date) -> Path:
 
 def prove_window(transport: Any, data_dir: Path, start: date, end: date) -> WindowProof:
     """`index()` for one window, from the cache if we hold it, with the evidence it rests on."""
-    source = _Cached(transport, data_dir, cached_window(data_dir, start, end))
-    rows = index(source, start, end)
-    if len(rows) >= WINDOW_ROW_LIMIT:
-        raise CircularsError(f"{start}..{end}: {len(rows)} rows, it may be truncated; split it")
+    file = cached_window(data_dir, start, end)
+    source = _Cached(transport, data_dir, file)
+    try:
+        rows = index(source, start, end)
+        if len(rows) >= WINDOW_ROW_LIMIT:
+            raise CircularsError(f"{start}..{end}: {len(rows)} rows, it may be truncated; split it")
+    except (CircularsError, ValueError) as error:
+        if not file.is_file():
+            raise
+        raise CircularsError(
+            f"{error} [cached response {file}: it is replayed instead of asking again; "
+            "move it aside to ask again]"
+        ) from error
     found: dict[str, Circular] = {}
     for row in rows:
         if row.identity not in found or not found[row.identity].url:

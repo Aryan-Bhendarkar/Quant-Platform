@@ -79,12 +79,29 @@ REFUSAL_STATE: Final = Path("state") / "nse_mcp_refusal.json"
 _refused: str | None = None
 
 # Rate-limit and status wording that `nse_web.DENIAL_TEXT` does not cover. A status number counts
-# only after "HTTP" or "status": a bare "code 451" can be a scrip or company code.
+# only after "HTTP", "status" or "error code": a bare "code 451" can be a scrip or company code.
+# "blocked" counts only when said of us: a scrip can be blocked for trading.
 _LIMIT_TEXT: Final = re.compile(
     r"\brate[\s_-]*limit|\bthrottled\b|\btoo[\s_-]*many[\s_-]*requests\b|\bquota\s+exceeded\b"
-    r"|\b(?:http(?:\s+status)?|status)(?:\s+code)?[\s:=]*(?:401|403|429|451)\b",
+    r"|\b(?:http(?:/\d(?:\.\d)?)?(?:\s+(?:status|error))?|status|error(?=\s+code))"
+    r"(?:\s+code)?[\s:=]*(?:401|403|429|451)\b"
+    r"|\b(?:you|your\s+(?:ip(?:\s+address)?|access|request|client))\s+"
+    r"(?:have\s+been|has\s+been|are|is)\s+blocked\b",
     re.IGNORECASE,
 )
+# Keys (lower case) whose value can be a refusing status, as a number or a string.
+_STATUS_KEYS: Final = frozenset(
+    {"code", "status", "statuscode", "status_code", "httpstatus", "http_status"}
+)
+_REFUSING: Final = frozenset(str(status) for status in nse_web.BLOCKED_STATUSES)
+
+
+def _words(value: Any) -> str:
+    """`str(value)`, or nothing for a value nested too deeply to print."""
+    try:
+        return str(value)
+    except RecursionError:
+        return ""
 
 
 def _says_no(text: str) -> bool:
@@ -96,28 +113,49 @@ def _is_page(text: str) -> bool:
     return text.lstrip("\ufeff \t\r\n").startswith("<")
 
 
-def _denied_error(error: Any, beside: Mapping[str, Any]) -> str | None:
-    """An `error` value that is a refusal, by its words or by a `code` or `status` in it or
-    beside it (a number or a string)."""
-    said, holders = str(error), [beside]
+def _refusing_status(holder: Mapping[str, Any]) -> str | None:
+    """The `key value` in `holder` that is a refusing status, or None."""
+    for key, value in holder.items():
+        if str(key).lower() in _STATUS_KEYS and _words(value) in _REFUSING:
+            return f"{key} {value}"
+    return None
+
+
+def _denied_one(error: Any, beside: Mapping[str, Any]) -> str | None:
+    """One error that is a refusal: by being a refusing status, by its words, or by a status in
+    it, in its `data` or beside it."""
+    said, holders = _words(error), [beside]
+    if said in _REFUSING:
+        return f"error {said}"
     if isinstance(error, dict):
-        keys = nse_web.DENIAL_KEYS | {"data"}
-        said = " ".join(str(v) for k, v in error.items() if k.lower() in keys)
+        keys = nse_web.DENIAL_KEYS | {"data", "type"}
+        said = " ".join(_words(v) for k, v in error.items() if k.lower() in keys)
         holders.append(error)
-    refusing = {str(status) for status in nse_web.BLOCKED_STATUSES}
+        if isinstance(data := error.get("data"), dict):
+            holders.append(data)
     for holder in holders:
-        for key in ("code", "status"):
-            if str(holder.get(key)) in refusing:
-                return f"{key} {holder[key]}: {said}"
+        if status := _refusing_status(holder):
+            return f"{status}: {said}"
     return said if _says_no(said) else None
 
 
+def _denied_errors(value: Mapping[str, Any]) -> str | None:
+    """A refusal under `error`, or in the `errors` list."""
+    if (error := value.get("error")) and (refusal := _denied_one(error, value)):
+        return refusal
+    errors = value.get("errors")
+    for item in errors if isinstance(errors, list) else [errors]:
+        if item is not None and (refusal := _denied_one(item, {})):
+            return refusal
+    return None
+
+
 def _denied_object(value: Any) -> str | None:
-    """A JSON denial. An `error` is always checked. A message or title counts, as in `nse_web`,
-    only in an object with no rows or nested data."""
+    """A JSON denial. `error` and `errors` are always checked. A message or title counts, as in
+    `nse_web`, only in an object with no rows or nested data."""
     if not isinstance(value, dict):
         return None
-    if (error := value.get("error")) and (refusal := _denied_error(error, value)):
+    if refusal := _denied_errors(value):
         return refusal
     if any(isinstance(v, list | dict) and v for v in value.values()):
         return None
@@ -128,7 +166,8 @@ def _denied_object(value: Any) -> str | None:
 
 
 def _denied_result(result: Mapping[str, Any]) -> str | None:
-    """A tool result, failed or not, that is a refusal."""
+    """A tool result, failed or not, that is a refusal. A status with no `error` beside it counts
+    only in a failed one: rows of an answer can hold the same numbers."""
     content = result.get("content")
     text = "".join(
         str(c.get("text", ""))
@@ -139,8 +178,10 @@ def _denied_result(result: Mapping[str, Any]) -> str | None:
         return text
     try:
         payload = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return text if _says_no(text) else None
+    if result.get("isError") and isinstance(payload, dict) and (s := _refusing_status(payload)):
+        return s
     return _denied_object(payload)
 
 
@@ -151,10 +192,12 @@ def _denial(reply: Any) -> str | None:
         return reply if _is_page(reply) or _says_no(reply) else None
     if not isinstance(reply, dict):
         return None
-    if (error := reply.get("error")) is not None:
-        return _denied_error(error, reply)
     result = reply.get("result")
-    return _denied_result(result) if isinstance(result, dict) else _denied_object(reply)
+    if reply.get("error"):
+        return _denied_errors(reply)
+    if isinstance(result, dict):
+        return _denied_errors(reply) or _denied_result(result)
+    return _refusing_status(reply) or _denied_object(reply)  # no result: a failed answer
 
 
 def _error_body_denies(error: urllib.error.HTTPError) -> bool:
@@ -168,7 +211,7 @@ def _error_body_denies(error: urllib.error.HTTPError) -> bool:
         return True
     try:
         parsed = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return isinstance(parsed, dict) and _denial(parsed) is not None
 
@@ -280,11 +323,11 @@ def _post_json(url: str, body: dict[str, Any]) -> Any:
         raw = response.read()
     try:
         return json.loads(raw.decode("utf-8"))
-    except ValueError:
+    except (ValueError, RecursionError) as error:
         text = str(raw.decode("utf-8", errors="replace"))
         if _denial(text):
             return text  # the client records it and stops
-        raise
+        raise ValueError("the answer is not JSON, or is nested too deeply") from error
 
 
 class NseMcp:
@@ -307,11 +350,12 @@ class NseMcp:
         self._today = today
         self._last_call: float | None = None
         self._next_id = 0
+        self._sent = 0
 
     @property
     def requests(self) -> int:
         """Requests sent so far, retries included."""
-        return self._next_id
+        return self._sent
 
     def call(
         self,
@@ -386,6 +430,7 @@ class NseMcp:
                     self._sleep(gap)
             self._require_clear()  # again after the wait, just before sending
             self._last_call = self._clock()
+            self._sent += 1
             try:
                 reply = self._transport(URL, body)
                 break
@@ -448,8 +493,7 @@ class NseMcp:
             valid=lambda p: isinstance(p, dict) and not p.get("error"),
         )
         if not isinstance(payload, dict) or payload.get("error"):
-            problem = payload.get("error") if isinstance(payload, dict) else "unexpected reply"
-            raise NseMcpError(f"corporate actions for {symbol}: {problem}")
+            raise NseMcpError(f"corporate actions for {symbol}: {_problem(payload)}")
         if payload.get("warning"):
             log.warning("corporate actions for %s: %s", symbol, payload["warning"])
         actions = payload.get("actions", [])
@@ -501,7 +545,7 @@ def _history_frame(rows: list[dict[str, Any]]) -> pl.DataFrame:
 
 
 def _problem(payload: Any) -> str:
-    return str(payload.get("error")) if isinstance(payload, dict) else "unexpected reply"
+    return _words(payload.get("error")) if isinstance(payload, dict) else "unexpected reply"
 
 
 def _payload(tool: str, reply: Any) -> Any:
@@ -510,7 +554,7 @@ def _payload(tool: str, reply: Any) -> Any:
     if "error" in reply:
         error = reply["error"]
         message = error.get("message", error) if isinstance(error, dict) else error
-        raise NseMcpError(f"{tool}: {message}")
+        raise NseMcpError(f"{tool}: {_words(message)[:200]}")
     result = reply.get("result")
     content = result.get("content") if isinstance(result, dict) else None
     if not isinstance(result, dict) or not isinstance(content, list):
@@ -522,7 +566,7 @@ def _payload(tool: str, reply: Any) -> Any:
         raise NseMcpError(f"{tool}: {text[:200]}")
     try:
         return json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise NseMcpError(f"{tool}: answer is not JSON ({text[:80]!r})") from None
 
 

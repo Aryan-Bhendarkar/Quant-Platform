@@ -1,5 +1,6 @@
 """Command-line entry point (`qp`). More commands are added by ticket P1-10."""
 
+import http.client
 import json
 import logging
 import os
@@ -185,6 +186,10 @@ def circulars_search(
         nse_web.NseBlockedError,
         nse_web.NseMovedError,
         nse_web.NseBudgetError,
+        # an ordinary failed request (HTTP 500, a dropped connection): reported, not retried
+        OSError,
+        http.client.HTTPException,
+        third_party.ThirdPartyError,
     ) as error:
         _remember_nse_refusal(data_dir, error)
         typer.echo(f"FAILED: {error}", err=True)
@@ -221,6 +226,10 @@ def circulars_prove(
         nse_web.NseBlockedError,
         nse_web.NseMovedError,
         nse_web.NseBudgetError,
+        # an ordinary failed request (HTTP 500, a dropped connection): reported, not retried
+        OSError,
+        http.client.HTTPException,
+        third_party.ThirdPartyError,
     ) as error:
         _remember_nse_refusal(data_dir, error)
         typer.echo(f"FAILED: {error} ({nse_web.requests_made()} requests)", err=True)
