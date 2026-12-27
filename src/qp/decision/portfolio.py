@@ -1056,7 +1056,7 @@ def _defensive_target(
         target = now
         if safe_fresh:
             asked = budget - sum(w for s, w in desired.items() if s != safe) - now
-            if not safe_buyable:
+            if not safe_buyable:  # not bought; over the budget it is still sold here
                 asked = min(asked, 0.0)
             spare = room - sold
             limited = limited or abs(asked) > spare + _DUST

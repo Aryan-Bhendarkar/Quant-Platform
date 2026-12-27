@@ -26,7 +26,8 @@ Output of `generate` (call it at the monthly rebalance; the cadence is the calle
   data, stale index features), fewer than `top_n` names are eligible, or the eligible names are
   under `MIN_ELIGIBLE_SHARE` of the stocks in `universe` (a partial data day). Unknown is NOT
   treated as off: missing data must not trigger selling. Stale data is the risk engine's kill
-  switch.
+  switch. `evaluate` names which (`NoViewReason`; for an unknown trend, the trend filter's
+  reason), and it is logged.
 
 The trend filter is read at every call, so between monthly calls nothing here goes defensive.
 """
@@ -42,7 +43,15 @@ from pathlib import Path
 import polars as pl
 
 from qp.features.store import FeatureView
-from qp.strategies.base import SIGNAL_SCHEMA, Role, StrategyConfigError, load_strategy_config
+from qp.strategies.base import (
+    SIGNAL_SCHEMA,
+    NoViewReason,
+    Role,
+    StrategyConfigError,
+    StrategyResult,
+    load_strategy_config,
+    log_no_view,
+)
 from qp.strategies.index_trend_filter import IndexTrendFilter
 
 NAME = "nifty200_momentum"
@@ -87,18 +96,33 @@ class Nifty200Momentum:
         return self._trend.risk_off
 
     def generate(self, asof: datetime, universe: list[str], features: FeatureView) -> pl.DataFrame:
-        trend = self._trend.generate(asof, self._trend.symbols, features)
-        if trend.is_empty():
-            return pl.DataFrame(schema=SIGNAL_SCHEMA)
-        held = trend.filter(pl.col("score") == 1.0)["symbol"].item()
+        return self.evaluate(asof, universe, features).signals
+
+    def evaluate(
+        self, asof: datetime, universe: list[str], features: FeatureView
+    ) -> StrategyResult:
+        return log_no_view(self.name, asof, self._decide(asof, universe, features))
+
+    def _decide(self, asof: datetime, universe: list[str], features: FeatureView) -> StrategyResult:
+        trend = self._trend.read(asof, self._trend.symbols, features)
+        if trend.no_view is not None:
+            return trend
+        held = trend.signals.filter(pl.col("score") == 1.0)["symbol"].item()
         if held == self._trend.risk_off:
             row = {"symbol": held, "score": 1.0, "confidence": 1.0}
-            return pl.DataFrame([row], schema=SIGNAL_SCHEMA)
+            return StrategyResult(pl.DataFrame([row], schema=SIGNAL_SCHEMA))
         ranked = self._ranked(asof, universe, features)
         asked = len(set(universe) - set(self._trend.symbols))
-        if ranked.height < self.top_n or ranked.height / asked < MIN_ELIGIBLE_SHARE:
-            return pl.DataFrame(schema=SIGNAL_SCHEMA)
-        return ranked.head(self.top_n)
+        counts = f"{ranked.height} of {asked} names eligible"
+        if ranked.height < self.top_n:
+            return StrategyResult.none(
+                NoViewReason.TOO_FEW_ELIGIBLE, f"{counts}, {self.top_n} needed"
+            )
+        if ranked.height / asked < MIN_ELIGIBLE_SHARE:
+            return StrategyResult.none(
+                NoViewReason.PARTIAL_UNIVERSE, f"{counts}, under {MIN_ELIGIBLE_SHARE:.0%}"
+            )
+        return StrategyResult(ranked.head(self.top_n))
 
     def _ranked(self, asof: datetime, universe: list[str], features: FeatureView) -> pl.DataFrame:
         """Every eligible name with its score, best first (ties by symbol)."""

@@ -1451,3 +1451,13 @@ def test_delisted_does_not_force_the_safe_etf_to_be_sold() -> None:
     # over the budget it is still trimmed, as it would be anyway
     over = _defensive({SAFE: _held(0.8)}, delisted=gone, budget=0.6)
     assert over.weights == pytest.approx({SAFE: 0.6})
+
+
+def test_a_delisted_safe_etf_over_the_budget_is_trimmed_by_the_defensive_step() -> None:
+    """The later limit pass would reach the same weight either way, but report it as `limit_cut`,
+    and say nothing when the sale does not fit in the turnover limit."""
+    gone = frozenset([SAFE])
+    out = _defensive({SAFE: _held(0.8)}, delisted=gone, budget=0.6)
+    assert out.weights == pytest.approx({SAFE: 0.6})
+    assert out.reasons[SAFE] == ("delisted", "defensive")
+    assert "turnover_limited" in _defensive({SAFE: _held(1.0)}, delisted=gone, budget=0.6).warnings

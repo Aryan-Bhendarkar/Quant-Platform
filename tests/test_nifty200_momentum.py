@@ -6,6 +6,7 @@ known non-zero number and the ranking by drift / wiggle is known in advance.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Collection
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -18,7 +19,7 @@ from hypothesis import strategies as st
 
 from qp.features.compute import FEATURE_VERSION, compute_features, known_after
 from qp.features.store import AsOfError, FeatureView
-from qp.strategies.base import SIGNAL_SCHEMA, Strategy, StrategyConfigError
+from qp.strategies.base import SIGNAL_SCHEMA, NoViewReason, Strategy, StrategyConfigError
 from qp.strategies.nifty200_momentum import Nifty200Momentum, Turnover, turnover
 
 START = date(2020, 1, 1)
@@ -399,3 +400,66 @@ def test_turnover_balances_the_change_in_invested_weight(
     assert moved.bought >= 0
     assert moved.sold >= 0
     assert moved.bought - moved.sold == pytest.approx(sum(new.values()) - sum(old.values()))
+
+
+# -- why there is no view -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("index", "at", "reason"),
+    [
+        (_path(0.001, days=200), AT, NoViewReason.NO_INDEX_FEATURES),
+        (None, AT + timedelta(days=11), NoViewReason.STALE_FEATURES),
+    ],
+    ids=["warm_up", "stale"],
+)
+def test_unknown_trend_passes_on_the_reason_and_logs_it_once(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    index: list[float] | None,
+    at: datetime,
+    reason: NoViewReason,
+) -> None:
+    strategy = Nifty200Momentum(_config(tmp_path))
+    with caplog.at_level(logging.WARNING, logger="qp.strategies"):
+        result = strategy.evaluate(at, list(DRIFTS), _view(_stocks(), index=index))
+    assert result.signals.is_empty()
+    assert result.no_view is not None
+    assert result.no_view.reason == reason
+    assert [r.getMessage().split(":")[0] for r in caplog.records] == ["nifty200_momentum"]
+
+
+def test_too_few_eligible_names_says_how_many(tmp_path: Path) -> None:
+    strategy = Nifty200Momentum(_config(tmp_path, top_n=5))
+    result = strategy.evaluate(AT, list(DRIFTS), _view(_stocks()))
+    assert result.no_view is not None
+    assert result.no_view.reason == NoViewReason.TOO_FEW_ELIGIBLE
+    assert "4 of 4" in result.no_view.detail
+
+
+def test_a_partial_data_day_says_how_partial(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    universe = [f"S{i:03d}" for i in range(200)]
+    stocks = {name: (0.2, 0.2, 0.2) for name in universe[:159]}
+    strategy = Nifty200Momentum(_config(tmp_path, top_n=25))
+    with caplog.at_level(logging.WARNING, logger="qp.strategies"):
+        result = strategy.evaluate(AT, universe, FeatureView(_table(stocks)))
+    assert result.no_view is not None
+    assert result.no_view.reason == NoViewReason.PARTIAL_UNIVERSE
+    assert "159 of 200" in result.no_view.detail
+    assert "partial_universe" in caplog.records[0].getMessage()
+
+
+@pytest.mark.parametrize("index", [_path(0.001), _path(-0.002)], ids=["ranked", "defensive"])
+def test_a_momentum_view_carries_no_reason(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, index: list[float]
+) -> None:
+    strategy = Nifty200Momentum(_config(tmp_path))
+    view = _view(_stocks(), index=index)
+    with caplog.at_level(logging.WARNING, logger="qp.strategies"):
+        result = strategy.evaluate(AT, list(DRIFTS), view)
+    assert result.no_view is None
+    assert result.signals.equals(strategy.generate(AT, list(DRIFTS), view))
+    assert not result.signals.is_empty()
+    assert not caplog.records
