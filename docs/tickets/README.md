@@ -22,7 +22,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-06](P0-06-point-in-time-index-membership.md) | Point-in-time index membership (reduced: cross-check for P0-15) | P0-04 | – | review |
 | [P0-07](P0-07-news-and-filings-logger-start-early.md) | News and filings logger (start early) | P0-09 | – | review (ADR 0016 proposed) |
 | [P0-17](P0-17-automated-news-and-market-research.md) | Automated news collection and Claude research | P0-09 | – | review |
-| [P0-18](P0-18-prove-the-circular-index-windows-were-complete.md) | Prove the circular index windows were complete | P0-16 | – | todo |
+| [P0-18](P0-18-prove-the-circular-index-windows-were-complete.md) | Prove the circular index windows were complete | P0-16 | – | review |
 | [P0-19](P0-19-keep-an-nse-refusal-across-scheduled-runs.md) | Keep an NSE refusal across scheduled runs | P0-17 | – | todo |
 | [P0-20](P0-20-reconcile-the-cost-model-by-hand-and-against-a-contract-note.md) | Reconcile the cost model by hand and against a contract note | P0-16 | yes | todo |
 | [P0-21](P0-21-capital-gains-tax-history-before-2008-and-2018.md) | Capital-gains tax history before 2008 and 2018 | P0-16 | yes | done |

@@ -198,6 +198,37 @@ def circulars_search(
     typer.echo(f"{len(candidates)} candidates -> {target} ({nse_web.requests_made()} requests)")
 
 
+@circulars_app.command("prove")
+def circulars_prove(
+    note: Annotated[Path, typer.Option(exists=True, help="The candidate list to check.")],
+    out: Annotated[Path, typer.Option(help="Where to write the evidence.")],
+    from_year: Annotated[int, typer.Option(help="First year to check.")] = 2005,
+) -> None:
+    """Prove the circular search missed nothing (P0-18): read every half year, keep the responses,
+    and compare with the candidate list. A response already held is not asked for again."""
+    data_dir = _data_dir()
+    _stop_if_nse_blocked(data_dir)
+    transport = nse_web.nse_transport()
+    proofs: list[nse_circulars.WindowProof] = []
+    try:
+        for start, end in nse_circulars.half_years(from_year, datetime.now(IST).date()):
+            proof = nse_circulars.prove_window(transport, data_dir, start, end)
+            proofs.append(proof)
+            typer.echo(f"{start}..{end}: {proof.raw_rows} rows ({nse_web.requests_made()} sent)")
+        report = nse_circulars.proof_report(proofs, note=note.read_text(encoding="utf-8"))
+    except (
+        nse_circulars.CircularsError,
+        nse_web.NseBlockedError,
+        nse_web.NseMovedError,
+        nse_web.NseBudgetError,
+    ) as error:
+        _remember_nse_refusal(data_dir, error)
+        typer.echo(f"FAILED: {error} ({nse_web.requests_made()} requests)", err=True)
+        raise typer.Exit(1) from error
+    out.write_text(report, encoding="utf-8", newline="\n")
+    typer.echo(f"{len(proofs)} windows -> {out} ({nse_web.requests_made()} requests)")
+
+
 @data_app.command("fetch")
 def fetch_files(
     listing: Annotated[Path, typer.Argument(exists=True, help="One NSE URL or file per line.")],

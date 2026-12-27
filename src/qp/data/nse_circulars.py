@@ -27,6 +27,8 @@ Department codes changed case over the years (`cmtr` in 2008, `CMTR` in 2026), s
 here is case-insensitive.
 """
 
+import json
+import os
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -34,7 +36,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from qp.data.nse_web import NseBlockedError, fetch, is_nse
+from qp.data.nse_web import NseBlockedError, fetch, is_nse, record_response
 
 INDEX_URL: Final = "https://www.nseindia.in/api/circulars"
 DATE_FORMAT: Final = "%d-%m-%Y"
@@ -155,6 +157,22 @@ def _day(value: object, fmt: str, what: str) -> date:
 NULL_LINK = re.compile(r"null\d*\.null$|/null$", re.IGNORECASE)
 
 
+# Keys every index row has. A row without one is a shape change: reading a missing subject or desk
+# as empty would drop a circular from the candidates without a word.
+ROW_KEYS: Final = ("cirDate", "sub", "fileDept", "circFilelink", "circFilename")
+
+
+def _require_row(entry: object) -> dict[str, Any]:
+    if (
+        not isinstance(entry, dict)
+        or any(key not in entry for key in ROW_KEYS)
+        or not isinstance(entry["sub"], str)
+        or not (entry.get("circDisplayNo") or entry.get("circNumber"))
+    ):
+        raise CircularsError(f"unexpected row shape, refusing the response: {str(entry)[:200]!r}")
+    return entry
+
+
 def _row(entry: dict[str, Any]) -> Circular:
     """One index row. A row whose link NSE filled in with the string "null" keeps its identity
     but loses its link: the circular exists, the PDF just cannot be addressed from this row.
@@ -205,7 +223,7 @@ def index(transport: Any, start: date, end: date) -> list[Circular]:
     entries = payload.get("data")
     if not isinstance(entries, list):
         raise CircularsError(f"{url}: 'data' is not a list (shape change?)")
-    rows = [_row(e) for e in entries if isinstance(e, dict)]
+    rows = [_row(_require_row(e)) for e in entries]
     if outside := [r for r in rows if not start <= r.day <= end]:
         raise CircularsError(
             f"{len(outside)} of {len(rows)} rows fall outside {start}..{end}, "
@@ -324,6 +342,142 @@ def audit_window(transport: Any, start: date, end: date) -> dict[str, Any]:
         "agrees": not missing and not extra,
         "truncated": len(missing) > AUDIT_TOLERANCE,
     }
+
+
+# --- P0-18: proving the windows were complete ---------------------------------------------------
+
+# The index gives no total, so a window is proven by three things: it echoes the range asked for,
+# it is far below the largest response ever seen, and a second cut of the same year (two halves)
+# finds what the whole-year search recorded.
+CACHE_SUBDIR: Final = Path("raw") / "nse" / "circular_index"
+_NOTE_DATE: Final = re.compile(r"candidate list \((\d{4}-\d{2}-\d{2})\)")
+_NOTE_YEAR: Final = re.compile(r"^\| (\d{4}) \| (\d+) \| (\d+) \|", re.MULTILINE)
+_NOTE_CIRCULAR: Final = re.compile(r"^\| (\S+/\S+) \| (\d{4})-\d{2}-\d{2} \|", re.MULTILINE)
+
+
+@dataclass(frozen=True)
+class WindowProof:
+    start: date
+    end: date
+    echoed_from: str
+    echoed_to: str
+    raw_rows: int
+    circulars: list[Circular]
+
+
+class _Cached:
+    """Keeps each index response on disk, so a window is asked for once (ADR 0017 clause 4). The
+    response is stored before it is checked: a refused answer stays refused, and is evidence."""
+
+    def __init__(self, transport: Any, data_dir: Path, file: Path) -> None:
+        self.transport = transport
+        self.data_dir = data_dir
+        self.file = file
+        self.payload: Any = None
+
+    def get_json(self, url: str) -> Any:
+        if self.file.is_file():
+            self.payload = json.loads(self.file.read_text(encoding="utf-8"))
+        else:
+            self.payload = self.transport.get_json(url)
+            self.file.parent.mkdir(parents=True, exist_ok=True)
+            partial = self.file.with_name(self.file.name + ".part")
+            partial.write_text(json.dumps(self.payload), encoding="utf-8")
+            os.replace(partial, self.file)
+            record_response(self.data_dir, self.file, url)
+        return self.payload
+
+
+def cached_window(data_dir: Path, start: date, end: date) -> Path:
+    return data_dir / CACHE_SUBDIR / f"{start:%Y%m%d}_{end:%Y%m%d}.json"
+
+
+def prove_window(transport: Any, data_dir: Path, start: date, end: date) -> WindowProof:
+    """`index()` for one window, from the cache if we hold it, with the evidence it rests on."""
+    source = _Cached(transport, data_dir, cached_window(data_dir, start, end))
+    rows = index(source, start, end)
+    if len(rows) >= WINDOW_ROW_LIMIT:
+        raise CircularsError(f"{start}..{end}: {len(rows)} rows, it may be truncated; split it")
+    found: dict[str, Circular] = {}
+    for row in rows:
+        if row.identity not in found or not found[row.identity].url:
+            found[row.identity] = row
+    return WindowProof(
+        start=start,
+        end=end,
+        echoed_from=source.payload["fromDate"],
+        echoed_to=source.payload["toDate"],
+        raw_rows=len(rows),
+        circulars=list(found.values()),
+    )
+
+
+def half_years(first_year: int, last: date) -> list[tuple[date, date]]:
+    """Jan-Jun and Jul-Dec of each year up to `last`: every day once."""
+    halves = [
+        half
+        for year in range(first_year, last.year + 1)
+        for half in (
+            (date(year, 1, 1), date(year, 6, 30)),
+            (date(year, 7, 1), date(year, 12, 31)),
+        )
+    ]
+    return [(start, min(end, last)) for start, end in halves if start <= last]
+
+
+def proof_report(proofs: Sequence[WindowProof], *, note: str) -> str:
+    """The half-year reads against the candidate note of the P0-16 search: per window the echoed
+    range and row count, per year the distinct circulars, and every candidate on one side only."""
+    dated = _NOTE_DATE.search(note)
+    recorded = {int(y): (int(n), int(c)) for y, n, c in _NOTE_YEAR.findall(note)}
+    if dated is None or not recorded:
+        raise CircularsError("the candidate note has no search date or per-year table")
+    searched_on = date.fromisoformat(dated.group(1))
+    found = {c.identity: c for proof in proofs for c in proof.circulars}
+    years = sorted({p.start.year for p in proofs})
+    listed = {no for no, year in _NOTE_CIRCULAR.findall(note) if int(year) in years}
+    candidates = {c.identity: c for c in cost_candidates(list(found.values()))}
+
+    lines = [
+        "## Windows",
+        "",
+        "| Window asked | Echoed | Rows | Distinct |",
+        "| --- | --- | --- | --- |",
+    ]
+    lines += [
+        f"| {p.start:{DATE_FORMAT}}..{p.end:{DATE_FORMAT}} | {p.echoed_from}..{p.echoed_to} "
+        f"| {p.raw_rows} | {len(p.circulars)} |"
+        for p in proofs
+    ]
+    lines += [
+        "",
+        f"## Years, up to the search date {searched_on.isoformat()}",
+        "",
+        "| Year | P0-16 whole-year distinct | Halves distinct | Difference "
+        "| Candidates not listed | Verdict |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for year in years:
+        then = [c for c in found.values() if c.day.year == year and c.day <= searched_on]
+        new = [c for c in then if c.identity in candidates and c.identity not in listed]
+        before = recorded.get(year, (0, 0))[0]
+        difference = len(then) - before
+        spans = [p for p in proofs if p.start.year == year]
+        complete = (
+            before > 0 and abs(difference) <= AUDIT_TOLERANCE and all(p.circulars for p in spans)
+        )
+        lines.append(
+            f"| {year} | {before} | {len(then)} | {difference} | {len(new)} "
+            f"| {'complete' if complete else 'NOT PROVEN'} |"
+        )
+    late = sorted(
+        (c for key, c in candidates.items() if key not in listed), key=lambda c: (c.day, c.identity)
+    )
+    gone = sorted(listed - candidates.keys())
+    lines += ["", "## Late circulars: none" if not late else "## Late circulars", ""]
+    lines += [f"- {c.identity} ({c.day.isoformat()}): {c.as_row()['subject']}" for c in late]
+    lines += ["", f"Listed in the note but not in these reads: {', '.join(gone) or 'none'}.", ""]
+    return "\n".join(lines)
 
 
 def candidate_report(

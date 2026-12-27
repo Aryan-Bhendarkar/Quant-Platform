@@ -726,6 +726,15 @@ def _record(  # noqa: PLR0917 (a manifest row; keyword-only at the one call site
         )
 
 
+def record_response(data_dir: Path, file: Path, url: str) -> None:
+    """A manifest row for an index response kept under `raw_dir` (ADR 0017 clause 4). The hash
+    is of the stored JSON, not of the bytes NSE sent."""
+    body = file.read_bytes()
+    name = file.relative_to(raw_dir(data_dir)).as_posix()
+    when = datetime.fromtimestamp(file.stat().st_mtime, UTC)
+    _record(data_dir, name, url, hashlib.sha256(body).hexdigest(), len(body), when)
+
+
 def fetch(
     transport: Transport,
     url: str,
