@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 from qp.cli import app
 from qp.data import nse_files
 from qp.data import risk_flags as rf
-from qp.data.calendar import CalendarError
+from qp.data.calendar import IST, CalendarError
 
 HEADER = (
     "ScripCode,Symbol,Nse Exclusive,Status,Series,GSM,"
@@ -533,3 +533,162 @@ def test_cli_rejects_a_bad_asof_before_saving_anything(
     assert "YYYY-MM-DD" in result.output
     assert isinstance(result.exception, SystemExit)
     assert not (tmp_path / rf.SNAPSHOTS_FILE).exists()
+
+
+# ---- a file known to be bad leaves the flags unknown ----------------------------------------
+
+D11 = date(2026, 12, 11)
+
+
+def _ist(day: date, hour: int, minute: int = 0) -> datetime:
+    return datetime.combine(day, time(hour, minute), IST)
+
+
+def _rebuild(tmp_path: Path, now: datetime) -> None:
+    nse_files.rebuild(tmp_path, next_session=_next, now=now)
+
+
+def _ask(tmp_path: Path, asof: date) -> set[str]:
+    return rf.flagged_symbols(rf.load(tmp_path), asof, {"gsm_stage"}, universe={"AAA"}, **CAL)
+
+
+def _bad(tmp_path: Path, name: str = "081226 (1)") -> Path:
+    path = tmp_path / rf.REG_IND_DIR / f"REG_IND{name}.csv"
+    path.write_text("Symbol\nAAA\n", encoding="utf-8")
+    return path
+
+
+def _good_day(tmp_path: Path) -> None:
+    _file(tmp_path / rf.REG_IND_DIR, "081226", [CLEAR_A])
+    _rebuild(tmp_path, _ist(D8, 19, 30))
+    assert _ask(tmp_path, D9) == set()
+
+
+@pytest.mark.parametrize("seen", [_ist(D8, 20), _ist(D9, 8)], ids=["evening", "before_open"])
+def test_a_bad_newer_file_stops_the_old_flags_reading_clear(tmp_path: Path, seen: datetime) -> None:
+    _good_day(tmp_path)
+    _bad(tmp_path)
+    with pytest.raises(rf.RiskFlagError):
+        _rebuild(tmp_path, seen)
+    with pytest.raises(rf.FlagsUnavailable, match="known to be bad"):
+        _ask(tmp_path, D9)
+    with pytest.raises(rf.FlagsUnavailable, match="known to be bad"):
+        rf.flags_at(rf.load(tmp_path), D9, **CAL)
+
+
+@pytest.mark.leakage
+def test_an_error_seen_after_the_open_changes_nothing_known_at_that_open(tmp_path: Path) -> None:
+    _good_day(tmp_path)
+    _bad(tmp_path)
+    with pytest.raises(rf.RiskFlagError):
+        _rebuild(tmp_path, _ist(D9, 19, 30))
+    assert _ask(tmp_path, D9) == set()  # nobody knew at the open of the 9th
+    with pytest.raises(rf.FlagsUnavailable):
+        _ask(tmp_path, D10)
+
+
+@pytest.mark.leakage
+def test_fixing_the_file_does_not_rewrite_the_days_it_was_bad(tmp_path: Path) -> None:
+    _good_day(tmp_path)
+    bad = _bad(tmp_path)
+    for seen in (_ist(D8, 20), _ist(D9, 7)):  # still bad: the first sighting is the one kept
+        with pytest.raises(rf.RiskFlagError):
+            _rebuild(tmp_path, seen)
+    bad.unlink()
+    _file(tmp_path / rf.REG_IND_DIR, "081226 (1)", [FLAGGED_A])
+    _rebuild(tmp_path, _ist(D9, 8))  # fixed before the open, but usable only from the 10th
+    with pytest.raises(rf.FlagsUnavailable):
+        _ask(tmp_path, D9)
+    _file(tmp_path / rf.REG_IND_DIR, "091226", [FLAGGED_A])
+    _rebuild(tmp_path, _ist(D9, 19))
+    assert _ask(tmp_path, D10) == {"AAA"}
+    _file(tmp_path / rf.REG_IND_DIR, "101226", [CLEAR_A])
+    _rebuild(tmp_path, _ist(D10, 19))
+    assert _ask(tmp_path, D11) == set()
+    with pytest.raises(rf.FlagsUnavailable):  # still unknown, as it was at the time
+        _ask(tmp_path, D9)
+
+
+def test_an_unreadable_record_of_bad_files_is_unknown_not_clear(tmp_path: Path) -> None:
+    _good_day(tmp_path)
+    (tmp_path / rf.REG_IND_DIR / rf.BAD_WINDOWS).write_text("{", encoding="utf-8")
+    with pytest.raises(rf.FlagsUnavailable):
+        rf.load(tmp_path)
+    with pytest.raises(rf.RiskFlagError, match=rf.BAD_WINDOWS):
+        _rebuild(tmp_path, _ist(D9, 19))
+    with pytest.raises(rf.FlagsUnavailable):
+        rf.load(tmp_path)
+
+
+def test_if_the_bad_window_cannot_be_recorded_the_old_flags_are_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _good_day(tmp_path)
+    _bad(tmp_path)
+
+    def full(*_: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rf, "write_json", full)
+    with pytest.raises((rf.RiskFlagError, OSError)):
+        _rebuild(tmp_path, _ist(D8, 20))
+    with pytest.raises(rf.FlagsUnavailable):
+        rf.load(tmp_path)
+
+
+def test_cli_flags_failure_leaves_the_flags_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _file(tmp_path / rf.REG_IND_DIR, "081226", [CLEAR_A])
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    assert CliRunner().invoke(app, ["data", "flags"]).exit_code == 0
+    _bad(tmp_path, "091226")
+    assert CliRunner().invoke(app, ["data", "flags"]).exit_code == 1
+    (window,) = rf.read_bad_windows(tmp_path)
+    assert window.until is None
+
+
+@pytest.mark.parametrize(
+    "name", ["RE_GIND081226.csv", "081226.csv", "REGIN081226.CSV", "notes.csv"]
+)
+def test_any_other_csv_in_the_folder_raises(tmp_path: Path, name: str) -> None:
+    _flags(tmp_path)
+    (tmp_path / rf.REG_IND_DIR / name).write_text("x", encoding="utf-8")
+    with pytest.raises(rf.RiskFlagError, match="not recognised"):
+        rf.build(tmp_path, next_session=_next)
+
+
+def test_files_that_are_not_csv_are_left_alone(tmp_path: Path) -> None:
+    _flags(tmp_path)
+    for name in ("desktop.ini", rf.MISSES, "081226.csv.part"):
+        (tmp_path / rf.REG_IND_DIR / name).write_text("{}", encoding="utf-8")
+    assert rf.build(tmp_path, next_session=_next).snapshots.height == 2
+
+
+def test_the_documented_recovery_of_a_lost_record_keeps_the_days_unknown(tmp_path: Path) -> None:
+    _good_day(tmp_path)
+    record = tmp_path / rf.REG_IND_DIR / rf.BAD_WINDOWS
+    record.write_text("{", encoding="utf-8")
+    with pytest.raises(rf.RiskFlagError):
+        _rebuild(tmp_path, _ist(D8, 20))
+    record.write_text(
+        '[{"since": "2026-12-01T00:00:00+05:30", "until": null, "error": "record lost"}]',
+        encoding="utf-8",
+    )
+    _rebuild(tmp_path, _ist(D8, 21))
+    assert _ask(tmp_path, D9) == set()  # from the session after the fix
+    with pytest.raises(rf.FlagsUnavailable):
+        _ask(tmp_path, D8)
+
+
+@pytest.mark.parametrize("content", ["{}", '""', "", "null", '{"since": 1}'])
+def test_a_record_of_bad_files_that_is_not_a_list_is_unreadable(
+    tmp_path: Path, content: str
+) -> None:
+    """An empty object or string would otherwise read as "no file was ever bad"."""
+    _good_day(tmp_path)
+    (tmp_path / rf.REG_IND_DIR / rf.BAD_WINDOWS).write_text(content, encoding="utf-8")
+    with pytest.raises(rf.RiskFlagError, match="unreadable"):
+        rf.read_bad_windows(tmp_path)
+    with pytest.raises(rf.FlagsUnavailable):
+        rf.load(tmp_path)

@@ -7,21 +7,25 @@ free-text purpose ("Bonus 1:1 / Face Value Split From Rs 10/- To Re 1/- / Divide
 one row may
 become several table rows. Columns: see `ACTION_SCHEMA`.
 
-- `kind`: `split`, `bonus`, `dividend`, or `split_or_bonus` (inferred from a price jump).
+- `kind`: `split`, `bonus`, `dividend`, `demerger`, or `split_or_bonus` (inferred from a price
+  jump).
 - `factor`: for split and bonus, the multiplier for prices **before** the ex-date (new face value
   over old; bonus a:b is b / (a + b)). Null for dividends. `amount`: rupees per share.
 - `as_of`: the first day the row is knowable. The CSVs carry no announcement date, so it is the
   ex-date, the one day we can show the market knew (a later date is never wrong, an earlier one
   could leak).
 - `status`: `applied` (parsed from a source row, used for adjustment), `inferred` (a clean-ratio
-  price jump with no action; reported, never applied) or `rejected` (parsed but unusable, with
-  the reason; never applied).
+  price jump with no action; reported, never applied), `rejected` (parsed but unusable, with
+  the reason; never applied) or `listed` (a demerger: NSE names the ex-date and no factor, so
+  nothing is adjusted and `adjusted_prices` only marks where the series breaks).
 
 Never guess: purposes that cannot be parsed are counted and reported, not dropped. Rights,
-demergers, buy-backs and mergers are not modelled and are counted by category.
+demergers, buy-backs and mergers are not modelled and are counted by category (a demerger also
+gives a `listed` row, so that features do not read a return across it).
 
 `read_actions` returns only rows with `ex_date` before the holdout start; `write_actions` (the
-build) stores them all.
+build) stores them all. `read_actions` refuses a table without this version's mark
+(`TABLE_FORMAT`): one written before demerger rows existed would build features that look right.
 
 Point in time: `adjusted_prices(prices, actions, asof)` uses only applied actions with
 `ex_date <= asof` and `as_of <= asof`, and only price rows with `date <= asof`. Adjustment is
@@ -50,6 +54,7 @@ history is read by the caller and passed in as a frame, and nothing here reads p
 
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -80,11 +85,20 @@ TABLE_NAME = "corporate_actions.parquet"
 APPLIED = "applied"
 INFERRED = "inferred"
 REJECTED = "rejected"
+LISTED = "listed"
+DEMERGER = "demerger"
+DEMERGER_WORD = re.compile(r"de[\s-]?merger|demeger")  # also "Rights/Demerger", which counts once
+DEMERGER_SERIES = ("EQ", "BE", "BZ")  # the share's rows: a bond's ex-date can differ (IDFC 2015)
 FACTOR_KINDS = ("split", "bonus")
+# kept in the parquet's metadata, so that a table an older build wrote is not taken for this one
+FORMAT_KEY = "qp_actions_format"
+TABLE_FORMAT = "2"  # 2: demerger rows
 RAW_FOLDER = ("raw", "corporate_actions", "equity")
 RECORDED_FILE = Path(__file__).with_name("corporate_actions_recorded.csv")
 RECORDED_TOLERANCE = 0.05  # how far the ex-date price move may be from a recorded factor
 RECORDED_WINDOW_DAYS = 10  # about a week of sessions: one event, however NSE dates it
+# the reason on an NSE row that gives way to a recorded one (`confirm_recorded`)
+MISDATED = "misdated: the stored prices show this factor on the recorded ex-date, not on this one"
 NUMBER = r"(\d+(?:\.\d+)?)"
 TWO_FACE_VALUES = 2
 
@@ -110,6 +124,7 @@ class ParseResult:
     unparsed_dividend: bool = False
     dividend_partial: bool = False
     not_modelled: str | None = None
+    demerger: bool = False
 
 
 BONUS = re.compile(
@@ -331,6 +346,7 @@ def parse_purpose(purpose: str, face_value: float | None) -> ParseResult:
         result.actions.append(dividend)
     result.unparsed_dividend = unparsed
     result.dividend_partial = partial
+    result.demerger = DEMERGER_WORD.search(text) is not None
     for name, pattern in CATEGORIES:
         if pattern.search(text):
             result.not_modelled = name
@@ -388,6 +404,42 @@ def read_recorded(path: Path = RECORDED_FILE) -> pl.DataFrame:
     )
 
 
+def _closes(ordered: pl.DataFrame, symbol: str) -> tuple[list[date], list[float]]:
+    """One close per day of `symbol`, oldest first. `ordered` has the EQ rows first."""
+    days = (
+        ordered.filter((pl.col("symbol") == symbol) & pl.col("close").is_not_null())
+        .unique(subset="date", keep="first", maintain_order=True)
+        .sort("date")
+    )
+    return days["date"].to_list(), days["close"].to_list()
+
+
+def _shows(days: list[date], closes: list[float], ex: date, factor: float) -> bool:
+    """Whether the first close on or after `ex` over the last one before it is `factor`: what
+    applying a factor from `ex` needs to be true."""
+    at = bisect_left(days, ex)
+    return 0 < at < len(days) and math.isclose(
+        closes[at] / closes[at - 1], factor, rel_tol=RECORDED_TOLERANCE
+    )
+
+
+def _misdated(
+    near: list[dict[str, Any]], factor: float, days: list[date], closes: list[float]
+) -> bool:
+    """Whether every split or bonus near a recorded one (which the prices show) is that same event
+    on a wrong date: they are NSE rows, those of each date multiply to the recorded factor, and the
+    prices do not show it at that date."""
+    per_day: dict[date, float] = {}
+    for row in near:
+        if row["source"] == RECORDED_FILE.name:
+            return False
+        per_day[row["ex_date"]] = per_day.get(row["ex_date"], 1.0) * row["factor"]
+    return all(
+        math.isclose(product, factor, rel_tol=1e-6) and not _shows(days, closes, ex, product)
+        for ex, product in per_day.items()
+    )
+
+
 def confirm_recorded(
     table: pl.DataFrame, prices: pl.DataFrame | None, history: pl.DataFrame | None = None
 ) -> pl.DataFrame:
@@ -398,9 +450,12 @@ def confirm_recorded(
     before it is within `RECORDED_TOLERANCE` of its factor (a dividend has no factor, so it cannot
     be recorded this way). It is also rejected when the same security has another applied split or
     bonus within `RECORDED_WINDOW_DAYS`: NSE may date or word the same event differently, and it
-    must not count twice. Rows on a symbol `prices` does not hold, and all recorded rows when
-    there are no prices, are left out. NSE rows pass unchanged. Uses no price after the
-    ex-date."""
+    must not count twice. The exception (`_misdated`): where those are NSE rows with the same
+    factor that the prices do not show on their dates, they are rejected (`MISDATED`) and the
+    recorded row stays. Rows on a symbol `prices` does not hold, and all recorded rows when there
+    are no prices, are left out. Other NSE rows are not checked against prices. Uses no price
+    after the later of the two ex-dates (or the first trade after it).
+    """
     held = set() if prices is None else set(prices["symbol"].unique().to_list())
     out = table.filter((pl.col("source") != RECORDED_FILE.name) | pl.col("symbol").is_in(held))
     if prices is None or out.is_empty():
@@ -418,27 +473,27 @@ def confirm_recorded(
     for i, row in enumerate(rows):
         if row["source"] != RECORDED_FILE.name or row["status"] != APPLIED:
             continue
-        days = (
-            ordered.filter((pl.col("symbol") == row["symbol"]) & (pl.col("date") <= row["ex_date"]))
-            .unique(subset="date", keep="first", maintain_order=True)
-            .sort("date")
-            .tail(2)
-        )
-        shown = (
-            row["factor"] is not None
-            and row["ex_date"] in days["date"][1:].to_list()  # a close on the day, and one before
-            and math.isclose(
-                days["close"][-1] / days["close"][0], row["factor"], rel_tol=RECORDED_TOLERANCE
-            )
-        )
-        problem = "" if shown else "recorded action not shown by the stored prices on its ex-date"
-        if shown and any(
-            j != i and key == keys[i] and abs((ex - row["ex_date"]).days) <= RECORDED_WINDOW_DAYS
-            for j, key, ex in factors
-        ):
-            problem = "another applied split or bonus of this security is within days of it"
-        if problem:
-            statuses[i], reasons[i] = REJECTED, problem
+        days, closes = _closes(ordered, row["symbol"])
+        ex, factor = row["ex_date"], row["factor"]
+        # a close on the day itself, not only after it
+        shown = factor is not None and ex in days and _shows(days, closes, ex, factor)
+        if not shown:
+            statuses[i] = REJECTED
+            reasons[i] = "recorded action not shown by the stored prices on its ex-date"
+            continue
+        near = [
+            j
+            for j, key, other in factors
+            if j != i and key == keys[i] and abs((other - ex).days) <= RECORDED_WINDOW_DAYS
+        ]
+        if not near:
+            continue
+        if _misdated([rows[j] for j in near], factor, days, closes):
+            for j in near:
+                statuses[j], reasons[j] = REJECTED, MISDATED
+        else:
+            statuses[i] = REJECTED
+            reasons[i] = "another applied split or bonus of this security is within days of it"
     return out.with_columns(
         pl.Series("status", statuses, dtype=pl.String),
         pl.Series("reason", reasons, dtype=pl.String),
@@ -456,12 +511,16 @@ NO_DATE = date(9999, 12, 31)
 
 
 def _ambiguous_base(
-    ex: date, same_row: bool, applied: list[tuple[date, float]], unusable: list[date]
+    ex: date,
+    same_row: bool,
+    applied: list[tuple[date, float]],
+    unusable: list[date],
+    moved: bool,
 ) -> str:
     """Why the face value on `ex` cannot be known, or an empty string when it can."""
     if same_row:
         return "percent dividend in the same row as a split: face value base is ambiguous"
-    if any(d == ex for d, _ in applied) or ex in unusable:
+    if moved or any(d == ex for d, _ in applied) or ex in unusable:
         return "percent dividend on a split's ex-date: face value base is ambiguous"
     if any(d > ex for d in unusable):
         return "percent dividend before a split with no usable ratio: face value unknown"
@@ -520,13 +579,19 @@ def _rebase_percent_dividends(
     for i, (kind, status, factor) in enumerate(
         zip(frame["kind"], frame["status"], frame["factor"], strict=True)
     ):
-        if kind != "split":
-            continue
+        if kind != "split" or frame["reason"][i] == MISDATED:
+            continue  # a misdated row is not a split of unknown ratio: the recorded row counts it
         if status == APPLIED and factor is not None:
             applied.setdefault(keys[i], []).append((ex_dates[i], factor))
         elif status == REJECTED and frame["source"][i] != RECORDED_FILE.name:
             # a rejected recorded row is our own transcription, not evidence of a split
             unusable.setdefault(keys[i], []).append(ex_dates[i])
+    # where NSE put a split the recorded file dates better: a percent there stays ambiguous
+    moved = {
+        (keys[i], ex_dates[i])
+        for i, (kind, reason) in enumerate(zip(frame["kind"], frame["reason"], strict=True))
+        if kind == "split" and reason == MISDATED
+    }
     latest = _latest_symbols(history)
     reference = _reference_face_values(frame, keys, latest)
     statuses, reasons = frame["status"].to_list(), frame["reason"].to_list()
@@ -538,7 +603,9 @@ def _rebase_percent_dividends(
         if percent is None or statuses[i] != APPLIED:
             continue
         ex, key = ex_dates[i], keys[i]
-        problem = _ambiguous_base(ex, same_row, applied.get(key, []), unusable.get(key, []))
+        problem = _ambiguous_base(
+            ex, same_row, applied.get(key, []), unusable.get(key, []), (key, ex) in moved
+        )
         if not problem and key in latest:
             known = reference.get(key)
             if known is not None and not math.isclose(face_value, known):
@@ -589,7 +656,9 @@ def build_actions(
         partial_dividends += parsed.dividend_partial
         if parsed.not_modelled:
             not_modelled[parsed.not_modelled] += 1
-        for action in parsed.actions:
+        demerger = parsed.demerger and row["series"] in DEMERGER_SERIES
+        listed = [ParsedAction(DEMERGER, LISTED)] if demerger else []
+        for action in [*parsed.actions, *listed]:
             rows.append(
                 {
                     "symbol": row["symbol"],
@@ -651,6 +720,7 @@ def build_actions(
         "dividend_on_bonus_exdate": on_bonus.height,
         "dividend_percent_rebased_to_ex_date_face_value": rebased,
         "dividend_rejected_face_value": rejected_dividends,
+        "nse_rows_rejected_as_misdated": frame.filter(pl.col("reason") == MISDATED).height,
         "not_modelled": dict(not_modelled),
         "by_kind_status": {
             f"{r['kind']}/{r['status']}": r["n"]
@@ -663,7 +733,7 @@ def build_actions(
 def write_actions(frame: pl.DataFrame, data_dir: Path) -> Path:
     file = data_dir / "reference" / TABLE_NAME
     file.parent.mkdir(parents=True, exist_ok=True)
-    frame.write_parquet(file)
+    frame.write_parquet(file, metadata={FORMAT_KEY: TABLE_FORMAT})
     return file
 
 
@@ -674,6 +744,11 @@ def read_actions(data_dir: Path) -> pl.DataFrame:
     file = data_dir / "reference" / TABLE_NAME
     if not file.exists():
         raise ActionsError(f"no {TABLE_NAME} in {file.parent}: run `qp data actions`")
+    if pl.read_parquet_metadata(file).get(FORMAT_KEY) != TABLE_FORMAT:
+        raise ActionsError(
+            f"{file} was written by another version of the code (it may lack the demerger rows): "
+            "run `qp data actions` first, then `qp features build`"
+        )
     try:
         cutoff = holdout_start()
     except HoldoutError as error:
@@ -853,6 +928,40 @@ def _prepared(
     return px, factors, divs
 
 
+def _mark_breaks(
+    px: pl.DataFrame, actions: pl.DataFrame, asof: date, history: pl.DataFrame | None
+) -> pl.DataFrame:
+    """Add `price_break` when a demerger is due: see `adjusted_prices`."""
+    due = actions.filter(
+        (pl.col("kind") == DEMERGER)
+        & (pl.col("status") == LISTED)
+        & (pl.col("ex_date") <= asof)
+        & (pl.col("as_of") <= asof)
+    )
+    if due.is_empty():
+        return px
+    owners = _spells(history, NO_DATE) if history is not None else None
+    first = (
+        _keyed(due, "ex_date", owners)
+        .select("_key", "ex_date")
+        .sort("ex_date")
+        .join_asof(
+            px.select("_key", "date").unique().sort("date"),
+            left_on="ex_date",
+            right_on="date",
+            by="_key",
+            strategy="forward",
+            check_sortedness=False,
+        )
+        .drop_nulls("date")
+        .select("_key", "date", pl.lit(True).alias("price_break"))
+        .unique()
+    )
+    return px.join(first, on=["_key", "date"], how="left").with_columns(
+        pl.col("price_break").fill_null(False)
+    )
+
+
 def adjusted_prices(
     prices: pl.DataFrame,
     actions: pl.DataFrame,
@@ -861,6 +970,9 @@ def adjusted_prices(
     keep_key: bool = False,
 ) -> pl.DataFrame:
     """`prices` up to `asof`, with the factors a backtest standing at `asof` may use.
+
+    Where a listed demerger is due, a `price_break` column is added: true on the company's first
+    row from its ex-date. No price is changed for it.
 
     Adds `adj_factor` (splits and bonuses: price continuity), `adj_open/high/low/close`,
     `adj_volume` (volume divided by the factor), `tr_factor` (price factor times the dividend
@@ -888,6 +1000,7 @@ def adjusted_prices(
         for name in ("open", "high", "low", "close")
         if name in px.columns
     ]
+    px = _mark_breaks(px, actions, asof, history)
     out = px.sort("_i").with_columns(
         *scaled,
         (pl.col("volume").cast(pl.Float64) / pl.col("adj_factor")).alias("adj_volume"),

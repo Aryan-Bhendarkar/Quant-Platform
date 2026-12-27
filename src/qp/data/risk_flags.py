@@ -41,8 +41,21 @@ Revisions. One day may have several files, with the names a browser or `qp.data.
 says which is right, so every version in hand by the query day counts: a symbol flagged in any of
 them is flagged, until the next day's file replaces them all. A symbol flagged in none of them is
 clear only if every one of them lists it, else it is unknown: one of them may be cut off. A flag
-name must be in every one of them. A file with fewer than `MIN_SECURITIES` symbols, or any other
-file named like REG_IND, is an error, never skipped.
+name must be in every one of them. A file with fewer than `MIN_SECURITIES` symbols, any other
+file named like REG_IND, or any other `.csv` in the folder, is an error, never skipped.
+
+A file known to be bad. When the flags cannot be rebuilt, the tables saved before it are older than
+what we hold, so they must not read as clear: the time of the failure is kept (`BAD_WINDOWS`) until
+a build succeeds. A trade date whose open (09:15 IST) falls after the failure was seen is unknown
+(`FlagsUnavailable`), unless the build succeeded on a day before it (like a file, a fix counts from
+the session after it). Nothing already known at an earlier open changes, and a later fix does not
+make those trade dates known again. A file nobody has tried to read yet is not "known".
+
+Recovering an unreadable `BAD_WINDOWS` file (nothing reads as clear until then): restore it from a
+backup. Without one, do not just delete it, which forgets the unknown days; replace its content with
+one window that starts before the damage, then run `qp data flags`:
+`[{"since": "2026-12-01T00:00:00+05:30", "until": null, "error": "record lost"}]`
+Every trade date from `since` to the day of that run stays unknown.
 
 Not sourced here, and not held as of 2026-12-22: price bands, pledge percentages, the results
 (board meeting) calendar. See docs/tickets/P1-11.
@@ -50,16 +63,19 @@ Not sourced here, and not held as of 2026-12-22: price bands, pledge percentages
 
 import hashlib
 import json
+import logging
 import os
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Final
 
 import polars as pl
+
+log = logging.getLogger("qp.daily")
 
 NOT_APPLICABLE: Final = "100"
 REG_IND_DIR: Final = Path("raw") / "surveillance" / "reg_ind"
@@ -77,6 +93,12 @@ MISSES: Final = "not_published.json"
 #  "files": {file name: {"day": the day we first had it, or null for history dated by its name,
 #                        "sha256": of the content that day is for}}}
 FIRST_HELD: Final = "first_held.json"
+# [{"since": when a build first failed, "until": when one next succeeded or null, "error": why}]
+BAD_WINDOWS: Final = "bad_windows.json"
+IST: Final = timezone(timedelta(hours=5, minutes=30))  # qp.data.calendar.IST, not importable here
+SESSION_OPEN: Final = time(9, 15)  # IST: what was known before this counts for that trade date
+ERROR_LENGTH: Final = 300
+UNPROTECTED: Final = "DO NOT TRUST THE SAVED RISK FLAGS: not marked unknown and not removed"
 
 ROW_SCHEMA: Final = {
     "symbol": pl.Utf8,
@@ -158,9 +180,17 @@ class Snapshot:
 
 
 @dataclass(frozen=True)
+class BadWindow:
+    since: datetime  # the flags could not be rebuilt
+    until: datetime | None  # and then could, or not yet
+    error: str
+
+
+@dataclass(frozen=True)
 class RiskFlags:
     rows: pl.DataFrame  # flagged rows only: ROW_SCHEMA
     snapshots: pl.DataFrame  # every snapshot read, flagged or not: SNAPSHOT_SCHEMA
+    bad_windows: tuple[BadWindow, ...] = ()
 
 
 def _slug(column: str) -> str:
@@ -234,6 +264,74 @@ def write_json(target: Path, body: object) -> None:
     os.replace(partial, target)
 
 
+def read_bad_windows(data_dir: Path) -> tuple[BadWindow, ...]:
+    path = data_dir / REG_IND_DIR / BAD_WINDOWS
+    if not path.exists():
+        return ()
+
+    def moment(text: str) -> datetime:
+        value = datetime.fromisoformat(text)
+        if value.tzinfo is None:
+            raise ValueError(f"no timezone: {text}")
+        return value
+
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(entries, list):  # {} or "" would read as "no file was ever bad"
+            raise TypeError("not a list of windows")
+        return tuple(
+            BadWindow(
+                moment(entry["since"]),
+                None if entry["until"] is None else moment(entry["until"]),
+                str(entry["error"]),
+            )
+            for entry in entries
+        )
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+        raise RiskFlagError(
+            f"{path} is unreadable ({error}). Restore it from a backup; deleting it forgets which "
+            "days the flags were unknown (recovery: see qp.data.risk_flags)"
+        ) from error
+
+
+def _write_bad_windows(data_dir: Path, windows: Iterable[BadWindow]) -> None:
+    body = [
+        {
+            "since": window.since.isoformat(),
+            "until": window.until.isoformat() if window.until else None,
+            "error": window.error,
+        }
+        for window in windows
+    ]
+    write_json(data_dir / REG_IND_DIR / BAD_WINDOWS, body)
+
+
+def note_build_failed(data_dir: Path, now: datetime, error: str) -> str:
+    """Keep that from `now` the saved flags are behind a file we hold. Never raises: if that cannot
+    be recorded, the saved flags are removed, which also leaves them unknown. Returns
+    `UNPROTECTED` if neither could be done, so that the caller says so, else ""."""
+    try:
+        windows = read_bad_windows(data_dir)
+        if all(window.until is not None for window in windows):  # the first sighting is kept
+            _write_bad_windows(data_dir, [*windows, BadWindow(now, None, error[:ERROR_LENGTH])])
+    except (RiskFlagError, OSError) as fault:
+        log.warning("bad REG_IND window not recorded, saved flags removed: %s", fault)
+        try:
+            (data_dir / SNAPSHOTS_FILE).unlink(missing_ok=True)
+        except OSError as stuck:
+            log.error("%s: %s", UNPROTECTED, stuck)
+            return UNPROTECTED
+    return ""
+
+
+def note_build_ok(data_dir: Path, now: datetime) -> None:
+    windows = read_bad_windows(data_dir)
+    if any(window.until is None for window in windows):
+        _write_bad_windows(
+            data_dir, [w if w.until is not None else replace(w, until=now) for w in windows]
+        )
+
+
 def file_day(name: str) -> date:
     match = NAME.match(name)
     if match is None:
@@ -245,12 +343,15 @@ def file_day(name: str) -> date:
 
 
 def held_files(data_dir: Path) -> list[Path]:
-    """Every REG_IND file held, by day, the plain name first. A name that looks like REG_IND but
-    is not recognised raises: it may be a correction, and skipping it could read as clear."""
+    """Every REG_IND file held, by day, the plain name first. A `.csv`, or a name that looks like
+    REG_IND, that is not recognised raises: it may be a correction (mistyped), and skipping it
+    could read as clear."""
     folder = data_dir / REG_IND_DIR
     files = []
     for path in folder.iterdir() if folder.is_dir() else []:
-        if not LOOKS_LIKE.search(path.name) or path.name.lower().endswith(UNFINISHED):
+        name = path.name.lower()
+        ours = name.endswith(".csv") or LOOKS_LIKE.search(name)
+        if not ours or name.endswith(UNFINISHED):
             continue
         if not NAME.match(path.name):
             raise RiskFlagError(
@@ -389,6 +490,7 @@ def build(data_dir: Path, *, next_session: Callable[[date], date]) -> RiskFlags:
         check_count(path.name, snap.symbols)
         snaps.append(snap)
     return RiskFlags(
+        bad_windows=read_bad_windows(data_dir),
         rows=pl.concat([s.rows for s in snaps]),
         snapshots=pl.DataFrame(
             {
@@ -436,7 +538,11 @@ def load(data_dir: Path) -> RiskFlags:
     )
     if not matches:
         raise FlagsUnavailable(f"risk flag rows and snapshots are from different builds: {rebuild}")
-    return RiskFlags(rows=rows, snapshots=snapshots)
+    try:
+        bad_windows = read_bad_windows(data_dir)
+    except RiskFlagError as error:
+        raise FlagsUnavailable(str(error)) from error
+    return RiskFlags(rows=rows, snapshots=snapshots, bad_windows=bad_windows)
 
 
 def _newest(
@@ -447,7 +553,17 @@ def _newest(
     previous_session: Callable[[date], date],
 ) -> pl.DataFrame:
     """The snapshots in force on `asof`: of those usable by then, every version of the newest day.
-    `FlagsUnavailable` if there is none or it is not fresh enough."""
+    `FlagsUnavailable` if there is none, it is not fresh enough, or a file was known to be bad."""
+    opened = datetime.combine(asof, SESSION_OPEN, IST)
+    for window in flags.bad_windows:
+        fixed = window.until
+        if window.since < opened and (
+            fixed is None or asof < _session(next_session, fixed.astimezone(IST).date())
+        ):
+            raise FlagsUnavailable(
+                f"a REG_IND file or record was known to be bad at the open of {asof} "
+                f"({window.error}): the flags are unknown, not clear"
+            )
     usable = flags.snapshots.filter(pl.col("valid_from") <= asof)
     if usable.is_empty():
         raise FlagsUnavailable(f"no REG_IND snapshot usable on {asof}")

@@ -58,7 +58,8 @@ Features are computed once, stored with the time they were known, and can't leak
   ratios was tried and dropped: at 5% it misses ITC and hits falls that look real (GTL 2011-06-20).
 - **Still NOT caught:** actions milder than x0.22 that are no clean ratio or move the price by less
   than 40%: a 1:2 bonus alone (x0.67), a 5:1 split on a day the share rises 15% (OCL 2005-08-02,
-  x0.230), most demergers and rights. Their windows hold a false return.
+  x0.230), rights, and demergers no NSE corporate-action file lists. Their windows hold a false
+  return. Since `v4` a listed demerger is a jump whatever its move (ADR 0022).
 - **Version.** `v1` -> `v2` -> `v3`. `FeatureView.open` refuses a table of another version, so an
   older table in the data folder must be rebuilt with `qp features build` before anything reads it.
 - **Renames.** `qp features build` stops with exit 1 if `symbol_history.parquet` is missing or empty.
