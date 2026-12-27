@@ -39,10 +39,12 @@ A small, polite client for NSE's official MCP servers, used for verification, in
 - On a normal night (no catch-up) the bulk quotes must be for the checked session; if they are
   already past it, the one-day-lag assumption is wrong and the check reports `incomplete`
   (`lag_problem`), so three such nights fail the run instead of passing on samples.
+  Changed 2026-12-27 (ADR 0024): when NSE had moved on and the whole sample was confirmed, the
+  night is degraded and alerted, is still no pass, and is passed over in the count of three.
 - Re-checks go to SmartAPI-sourced rows before bhavcopy rows; earlier mismatches are always
   re-checked in full, beyond the cap of 30.
-- A `suspect` session stays suspect until a later check passes; its mismatched symbols are
-  re-checked first. Runbook: import the session's bhavcopy if the broker row was wrong; if NSE's
+- A `suspect` session stays suspect until a later check passes and confirms every symbol that
+  differed, or the owner accepts it (ADR 0024); those symbols are re-checked first. Runbook: import the session's bhavcopy if the broker row was wrong; if NSE's
   own data changed, record the symbol with a reason in `checks/nse_mcp/accepted.json`
   (`{"YYYY-MM-DD": {"SYMBOL": "reason"}}`); the reason is copied into the report.
   The file is for the owner only: agents must not write it. Accepted symbols are logged as a

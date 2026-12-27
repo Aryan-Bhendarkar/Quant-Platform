@@ -21,6 +21,16 @@ Orders flow through one path; for now only to the paper adapter.
 - [ ] Paper fills apply slippage from `config/validation.yaml` as well as `charges()`, so paper and
       backtest cost the same trade identically (ADR 0015 §7)
 
+- [ ] Unverified closes never pass silently (ADR 0024): before an order is created, a paper fill is
+      booked or P&L is computed, `qp.data.nse_mcp.close_verification(data_dir, session, symbols)` is
+      asked for every symbol and session whose stored close is used. An unverified symbol gets no
+      new order (refused, with its reason); a paper fill or P&L figure that rests on one is refused
+      or carries an "unverified" flag into the report and alert. Tests: a broker-only close, a
+      `suspect` session, a missing close. The pipeline calls it and passes the result in
+      (`qp.execution` may not import `qp.data`). Do not gate on `needs=("nse_check",)`: that step
+      is `degraded` on ordinary evenings. Today nothing calls the accessor. It has no as-of (it
+      reads what is known now), so it is for live gating only: never use it in a backtest or to
+      replay past decisions
 - [ ] Idempotent client order IDs; retries cannot double-send
 - [ ] Limit orders within the price band; algo tag field carried on every order
 - [ ] Adapters: `PaperAdapter` (next-open fills with slippage + `costs.charges`; disaster stop triggers on the day's low, fills at the stop or at the open on a gap) and `OpenAlgoAdapter` (disabled unless mode is live)

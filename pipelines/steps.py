@@ -9,9 +9,9 @@ import shutil
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import polars as pl
 import yaml
@@ -20,6 +20,7 @@ from qp.data.broker_jobs import CandleSource, daily_symbols, fetch_broker_sessio
 from qp.data.calendar import IST
 from qp.data.nse_files import NOTE_LENGTH
 from qp.data.nse_mcp import (
+    PASSING,
     CheckReport,
     NseMcp,
     NseMcpError,
@@ -27,8 +28,8 @@ from qp.data.nse_mcp import (
     block_reason,
     check_closes,
     read_report,
-    read_status,
     recent_statuses,
+    since_last_pass,
     stored_closes,
     write_report,
 )
@@ -45,8 +46,8 @@ from qp.data.update import MissingDataError, update_day
 
 log = logging.getLogger("qp.daily")
 MIN_FREE_BYTES = 1_000_000_000
-PASSING = frozenset({"ok", "sampled"})  # NSE check statuses that count as a pass
 MAX_UNCHECKED_SESSIONS = 3  # NSE check not passing this many sessions in a row fails the run
+PARTLY_VERIFIED_WARN = 5  # from this many partly verified sessions in a row, the note says so
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 
 # Opens a candle source (used as a context manager) and returns it with the symbol-to-token map.
@@ -95,7 +96,8 @@ def _blocked_note(report: CheckReport) -> str:
 
 def _fail_if_unchecked_too_long(folder: Path, target: date, status: str, detail: str) -> None:
     """Fail the run when the check has not passed for `MAX_UNCHECKED_SESSIONS` sessions in a row.
-    Not for `blocked`: only the owner can end that, and the run's note tells them (ADR 0023)."""
+    Not for `blocked`: only the owner can end that, and the run's note tells them (ADR 0023).
+    Partly verified sessions are passed over: they neither count nor reset (ADR 0024)."""
     if status == "blocked":
         return
     earlier = recent_statuses(folder, target, MAX_UNCHECKED_SESSIONS - 1)
@@ -104,6 +106,66 @@ def _fail_if_unchecked_too_long(folder: Path, target: date, status: str, detail:
             f"the NSE MCP check has not passed for {MAX_UNCHECKED_SESSIONS} sessions "
             f"up to {target} ({status}: {detail})"
         )
+
+
+def _expected_symbols(data_dir: Path, etfs: Sequence[str], target: date, today: int) -> int:
+    """How many daily symbols a full day holds: the larger of the target day's count (`today`) and
+    that of the stored session before it, so a short day cannot shrink it (ADR 0024)."""
+    try:
+        before = daily_symbols(data_dir, etfs, on_or_before=target - timedelta(days=1))
+    except MissingDataError:
+        return today
+    return max(today, len(before))
+
+
+def _hold_suspect(
+    folder: Path,
+    previous: Mapping[str, Any],
+    report: CheckReport,
+    status: str,
+    *,
+    detail: str,
+    blocked: str,
+) -> None:
+    """A suspect session stays suspect until a passing check confirms every symbol that differed,
+    or the owner has accepted it: an ordinary pass tolerates a few unverified symbols, and one of
+    those may be the one that differed. Raises while it stays suspect, keeping the earlier
+    mismatches in the report."""
+    if previous.get("status") != "suspect":
+        return
+    before = previous.get("mismatches") or {}
+    accepted = accepted_differences(folder, report.session)
+    still = [s for s in before if s not in report.confirmed and s not in accepted]
+    if not still and status in PASSING:
+        report.accepted.update({s: accepted[s] for s in before if s in accepted})
+        return
+    if report.mismatches:  # record what this run found without losing the earlier ones
+        report.mismatches = {**{s: tuple(before[s]) for s in still}, **report.mismatches}
+        write_report(folder, report, "suspect", detail)
+    names = f"; not confirmed or accepted: {', '.join(still)}" if still else ""
+    raise RuntimeError(
+        f"{report.session}: still suspect (see checks/nse_mcp/{report.session}.json){names} "
+        f"{blocked}".rstrip()
+    )
+
+
+def _not_passed(folder: Path, report: CheckReport, status: str, detail: str) -> str:
+    """A check that did not pass and found no mismatch. On a partly verified night (ADR 0024) the
+    note for the run's result and alert; else "", after failing a run that has gone on too long."""
+    if not report.lag_only:
+        log.warning("NSE MCP check %s for %s: %s", status, report.session, detail)
+        _fail_if_unchecked_too_long(folder, report.session, status, detail)
+        return ""
+    unpassed, partly = since_last_pass(folder, report.session)
+    note = (
+        f"{report.session}: only partly verified, not a pass: {report.checked} of "
+        f"{report.in_scope} daily symbols confirmed against NSE (its bulk quotes had moved on); "
+        f"{partly + 1} partly verified session(s) in a row since the last passing check"
+    )
+    if partly + 1 >= PARTLY_VERIFIED_WARN:
+        note += f". NEEDS A LOOK: the cross-check has not fully passed for {unpassed + 1} sessions"
+    log.warning("NSE MCP check %s", note)
+    return note
 
 
 def nse_check_step(
@@ -121,9 +183,16 @@ def nse_check_step(
         """Compare the previous session's stored closes with NSE's MCP server (it lags a day).
 
         Scope: the daily symbols and allowed ETFs. A confirmed close mismatch fails the step and
-        stays `suspect` until a later check passes (e.g. after importing that day's bhavcopy).
+        stays `suspect` until a later check passes and confirms every symbol that differed (e.g.
+        after importing that day's bhavcopy), or the owner has accepted it.
         `skipped` or `incomplete` do not fail the run, unless the check has not passed for
         `MAX_UNCHECKED_SESSIONS` sessions in a row.
+
+        The one exception (ADR 0024, `CheckReport.lag_only`): on a normal night where NSE's bulk
+        quotes had moved on, the whole sample was confirmed and closes were held for nearly all
+        the daily symbols, the step returns a note, so it is recorded as `degraded` and the owner
+        is alerted. Such a session is not a pass, and does
+        not count towards those sessions or reset them.
 
         A refusal (ADR 0023) gives the status `blocked`, which is not a pass and never fails the
         run by itself, and a returned note for the run's result and alert. Nothing is sent while it
@@ -137,9 +206,14 @@ def nse_check_step(
         etf_list = list(etfs) if etfs is not None else allowed_etfs()
         try:
             scope = set(daily_symbols(data_dir, etf_list, on_or_before=target))
+            expected = _expected_symbols(data_dir, etf_list, target, len(scope))
         except MissingDataError:
-            scope = set(stored["symbol"])
-        stored = stored.filter(pl.col("symbol").is_in(sorted(scope)))
+            scope, expected = set(stored["symbol"]), 0  # unknown: nothing is exempt
+        previous = read_report(folder, target)
+        differed = list(previous.get("mismatches") or {})
+        held = stored.filter(pl.col("symbol").is_in(sorted(scope))).height
+        # a symbol that differed is checked again even if it has left the daily list
+        stored = stored.filter(pl.col("symbol").is_in(sorted(scope | set(differed))))
         report, detail = CheckReport(target), ""
         if reason := block_reason(data_dir):
             status, detail, report.blocked = "blocked", reason, reason
@@ -149,7 +223,6 @@ def nse_check_step(
             try:
                 if not clients:
                     clients.append(nse())
-                previous = read_report(folder, target)
                 accepted = accepted_differences(folder, target)
                 if accepted:
                     log.warning("NSE check %s: owner-accepted differences %s", target, accepted)
@@ -158,10 +231,11 @@ def nse_check_step(
                     clients[0],
                     stored,
                     target,
-                    required=list(previous.get("mismatches", {})),
+                    required=differed,
                     priority=sorted(broker_rows),
                     accepted=accepted,
                 )
+                report.in_scope, report.held = expected, held
                 # A normal night is the run on the session's own evening. NSE's bulk quotes move
                 # on at the next session, so a run on a later day (next morning, weekend) only
                 # sees a sample, which is expected, not a lag problem (P0-24).
@@ -180,20 +254,16 @@ def nse_check_step(
             except NseMcpError as error:  # a check, not a data source
                 status, detail = "skipped", str(error)
         blocked = _blocked_note(report)
-        if status not in PASSING and read_status(folder, target) == "suspect":
-            raise RuntimeError(
-                f"{target}: still suspect (see checks/nse_mcp/{target}.json) {blocked}".rstrip()
-            )
+        _hold_suspect(folder, previous, report, status, detail=detail, blocked=blocked)
         write_report(folder, report, status, detail)
         if status == "suspect":
             raise RuntimeError(
                 f"{target}: stored closes differ from NSE for {len(report.mismatches)} symbols "
                 f"(stored, NSE): {report.mismatches} {blocked}".rstrip()
             )
-        if status not in PASSING:
-            log.warning("NSE MCP check %s for %s: %s", status, target, detail)
-            _fail_if_unchecked_too_long(folder, target, status, detail)
-        return blocked or None
+        passed = status in PASSING
+        partial = "" if passed else _not_passed(folder, report, status, detail)
+        return blocked or partial or None
 
     return nse_check
 

@@ -359,3 +359,6 @@ protected files still need Aryan. This replaces "merge PRs by hand" above.
 change it.
 
 **Still needed before 2026-12-29:** the decision on the nightly NSE cross-check (above).
+
+**Decided and built (ADR 0024):** the nightly cross-check change asked for above. A partly verified
+night is degraded, never a pass. Check `lag_only` in the first evening report after the merge.

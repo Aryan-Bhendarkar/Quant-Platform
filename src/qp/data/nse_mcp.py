@@ -8,18 +8,23 @@ so history is filtered to `EQ` and a bulk-quote mismatch is re-checked on `EQ` h
 A 401, 403, 429 or 451, a redirect, a web page or captcha, or an error worded as a denial is a
 stop (ADR 0023): it is not retried, and nothing more is sent, in this run or a later one, until the
 owner runs `qp data nse-mcp-clear`.
+
+A night on which the bulk quotes had already moved past the session is only partly verified: not a
+pass and, on its own, not a failure (ADR 0024). `close_verification` says which stored closes may
+be trusted.
 """
 
 import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -28,7 +33,10 @@ from typing import Any, Final
 import polars as pl
 
 from qp.data import nse_web
+from qp.data.bhavcopy import SOURCE as OFFICIAL_SOURCE
 from qp.data.calendar import IST
+from qp.data.smartapi import read_broker_prices
+from qp.data.store import scan_prices
 
 URL = "https://mcp.nseindia.in/bhavcopy/cm/mcp"
 TOOLS = frozenset(
@@ -52,6 +60,8 @@ MAX_BULK = 50
 MAX_RECHECKS = 30  # EQ-history re-checks per run (1.1 s each)
 MAX_UNVERIFIED_SHARE = 0.1  # above this, the check is incomplete
 CLOSE_TOLERANCE = 0.01  # rupees
+PASSING = frozenset({"ok", "sampled"})  # check statuses that count as a pass
+MIN_HELD_SHARE = 0.9  # a partly verified night needs closes for this share of the daily symbols
 VOLUME_TOLERANCE = 1  # shares
 REDIRECTS = range(300, 400)  # never followed; a stop (ADR 0023)
 MAX_ERROR_BODY = 65_536  # bytes of an error status's body that are read
@@ -582,6 +592,10 @@ class CheckReport:
     lag_problem: bool = False  # bulk quotes past the session on a normal night: lag assumption
     bulk_current: bool = False  # some bulk quote was for the session
     blocked: str = ""  # why the check was cut short by a refusal
+    bulk_past: bool = False  # some bulk quote was for a later day than the session
+    confirmed: dict[str, float] = field(default_factory=dict)  # symbol -> stored close NSE agreed
+    in_scope: int = 0  # daily symbols a full day should hold; 0: not known
+    held: int = 0  # daily symbols with a stored close for the session
 
     @property
     def status(self) -> str:
@@ -599,9 +613,36 @@ class CheckReport:
             return "incomplete"
         return "sampled" if self.not_sampled else "ok"
 
+    @property
+    def lag_only(self) -> bool:
+        """`incomplete` for one reason only: NSE's bulk quotes had moved past the session on a
+        normal night and every symbol re-checked on `EQ` history was confirmed. Also required:
+        closes held for at least `MIN_HELD_SHARE` of `in_scope`, and at least a whole sample
+        confirmed (`in_scope` closes if that is smaller). Not a pass, and neutral in the run's
+        count of unchecked sessions (ADR 0024)."""
+        return (
+            self.status == "incomplete"  # so no mismatch and no refusal
+            and self.lag_problem
+            and self.bulk_past
+            and not self.unverified
+            and self.in_scope > 0
+            and self.held / self.in_scope >= MIN_HELD_SHARE
+            and self.checked >= min(MAX_RECHECKS, self.in_scope)
+        )
+
 
 def _number(value: Any) -> float | None:
-    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+    """`value` as a finite number, else None. NaN fails no `>` test, so it must never get there."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def _is_later(quoted: Any, session: date) -> bool:
+    try:
+        return date.fromisoformat(str(quoted)) > session
+    except ValueError:
+        return False
 
 
 def _sample_order(symbol: str, session: date) -> str:
@@ -629,10 +670,16 @@ def _recheck_on_history(
             continue
         if eq.is_empty():
             report.unverified.append(symbol)
-        elif abs(mine["close"] - eq["close"][0]) > CLOSE_TOLERANCE:
-            report.mismatches[symbol] = (mine["close"], eq["close"][0])
+            continue
+        ours, theirs = _number(mine["close"]), _number(eq["close"][0])
+        if ours is None or theirs is None:
+            log.warning("%s %s: a close is not a finite number", symbol, session)
+            report.unverified.append(symbol)
+        elif not abs(ours - theirs) <= CLOSE_TOLERANCE:
+            report.mismatches[symbol] = (ours, theirs)
         else:
             report.checked += 1
+            report.confirmed[symbol] = mine["close"]
             if abs(mine["volume"] - eq["volume"][0]) > VOLUME_TOLERANCE:
                 report.volume_only.append(symbol)
 
@@ -692,15 +739,20 @@ def _compare(
             volume = _number(quote.get("volume")) if quote else None
             same_day = quote is not None and quote.get("date") == session.isoformat()
             bulk_current = bulk_current or same_day
+            if quote is not None and _is_later(quote.get("date"), session):
+                report.bulk_past = True
+            ours = _number(mine["close"])
             equal = (
                 same_day
+                and ours is not None
                 and close is not None
                 and volume is not None
-                and abs(mine["close"] - close) <= CLOSE_TOLERANCE
+                and abs(ours - close) <= CLOSE_TOLERANCE
                 and abs(mine["volume"] - volume) <= VOLUME_TOLERANCE
             )
             if equal:
                 report.checked += 1
+                report.confirmed[symbol] = mine["close"]
                 continue
             recheck.append(symbol)
     must = [s for s in required if s in rows]
@@ -708,7 +760,8 @@ def _compare(
     first = [s for s in priority if s in recheck]
     rest = [s for s in recheck if s not in first]
     report.bulk_current = bulk_current
-    if not bulk_current:
+    if not bulk_current:  # a sample: priority rows too, or a broker night repeats the same ones
+        first.sort(key=lambda s: _sample_order(s, session))
         rest.sort(key=lambda s: _sample_order(s, session))
     recheck = first + rest
     _recheck_on_history(api, rows, must, session, report)
@@ -761,12 +814,95 @@ def accepted_differences(folder: Path, session: date) -> dict[str, str]:
     return {str(k): str(v) for k, v in day.items()} if isinstance(day, dict) else {}
 
 
-def recent_statuses(folder: Path, before: date, count: int) -> list[str]:
-    """Statuses of the latest `count` reports for sessions before `before`, newest first."""
+def _earlier_reports(folder: Path, before: date) -> Iterator[dict[str, Any]]:
+    """The reports for sessions before `before`, newest first ({} for an unreadable one)."""
     names = sorted(
         (p.stem for p in folder.glob("*.json") if p.stem < before.isoformat()), reverse=True
     )
-    return [read_status(folder, date.fromisoformat(n)) or "unreadable" for n in names[:count]]
+    for name in names:
+        yield read_report(folder, date.fromisoformat(name))
+
+
+def recent_statuses(folder: Path, before: date, count: int) -> list[str]:
+    """Statuses of the latest `count` reports for sessions before `before`, newest first. A partly
+    verified one (`lag_only`, ADR 0024) is neutral: it is passed over."""
+    found: list[str] = []
+    for report in _earlier_reports(folder, before):
+        if len(found) == count:
+            break
+        if report.get("lag_only") is not True:
+            status = report.get("status")
+            found.append(str(status) if status is not None else "unreadable")
+    return found
+
+
+def since_last_pass(folder: Path, session: date) -> tuple[int, int]:
+    """Before `session`, since the last passing check: the sessions reported on, and how many of
+    them were partly verified (`lag_only`)."""
+    unpassed = partly = 0
+    for report in _earlier_reports(folder, session):
+        if str(report.get("status")) in PASSING:
+            break
+        unpassed += 1
+        partly += report.get("lag_only") is True
+    return unpassed, partly
+
+
+@dataclass(frozen=True)
+class CloseVerification:
+    """Which of the closes asked about for `session` are not verified, and why."""
+
+    session: date
+    asked: int
+    unverified: dict[str, str]  # symbol -> reason
+
+    @property
+    def verified(self) -> bool:
+        """True only if something was asked about and every one of them is verified."""
+        return self.asked > 0 and not self.unverified
+
+
+def close_verification(
+    data_dir: Path, session: date, symbols: Collection[str] | None = None
+) -> CloseVerification:
+    """Whether the stored `EQ` closes of `symbols` for `session` (all held, if None) may be used
+    for orders, fills or P&L. A close is verified if it is the official bhavcopy's row, or the
+    nightly check confirmed that very close against NSE. Nothing is verified on a session that is
+    suspect or whose report cannot be read. A passing status alone verifies nothing: a `sampled`
+    check compares only some of the symbols."""
+    rows = scan_prices(data_dir).filter(pl.col("date") == session).collect()
+    held = dict(
+        stored_closes(rows, read_broker_prices(data_dir), session)
+        .select("symbol", "close")
+        .iter_rows()
+    )
+    official = set(
+        rows.filter((pl.col("series") == "EQ") & (pl.col("source") == OFFICIAL_SOURCE))["symbol"]
+    )
+    folder = data_dir / "checks" / "nse_mcp"
+    report = read_report(folder, session)
+    distrust = ""
+    if not report and (folder / f"{session.isoformat()}.json").exists():
+        distrust = "the NSE check report for the session cannot be read"
+    elif report.get("status") == "suspect":
+        distrust = "the session is suspect: NSE showed a different close"
+    found = report.get("confirmed")
+    confirmed: dict[str, Any] = found if isinstance(found, dict) else {}
+    asked = sorted(set(held) if symbols is None else set(symbols))
+    unverified: dict[str, str] = {}
+    for symbol in asked:
+        agreed = _number(confirmed.get(symbol))
+        if symbol not in held:
+            unverified[symbol] = "no stored EQ close"
+        elif distrust:
+            unverified[symbol] = distrust
+        elif (ours := _number(held[symbol])) is None:
+            unverified[symbol] = "the stored close is not a finite number"
+        elif symbol not in official and (
+            agreed is None or not abs(ours - agreed) <= CLOSE_TOLERANCE
+        ):
+            unverified[symbol] = "not the official bhavcopy close and not confirmed against NSE"
+    return CloseVerification(session, len(asked), unverified)
 
 
 def write_report(folder: Path, report: CheckReport, status: str, detail: str = "") -> Path:
@@ -783,6 +919,11 @@ def write_report(folder: Path, report: CheckReport, status: str, detail: str = "
         "not_sampled": report.not_sampled,
         "accepted": report.accepted,
         "lag_problem": report.lag_problem,
+        "lag_only": report.lag_only,
+        "bulk_past": report.bulk_past,
+        "confirmed": report.confirmed,
+        "in_scope": report.in_scope,
+        "held": report.held,
         "source": "nse_mcp",
         "note": "checked a session after its decisions were made; orders were not gated by it",
     }
