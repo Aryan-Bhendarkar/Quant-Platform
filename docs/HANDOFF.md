@@ -293,7 +293,8 @@ still give a top 25); #40 needs the two low gaps in its description settled.
 **Owner decisions:** ADR 0021 (a refusal never expires); P1-07's defensive-mode, exemption and
 averaging-down choices, and its 20% unpriced-book threshold; a sector data source.
 
-**Other follow-ups:** P0-25 (NSE MCP retries a 403/429); demergers milder than x0.22 are not caught;
+**Other follow-ups:** P0-25 (NSE MCP retries a 403/429); demergers milder than x0.22 are caught only
+if NSE's files list them (feature `v4`, ADR 0022; run `qp data actions`, then `qp features build`);
 a full feature build peaks near 3.8 GB.
 
 ## Update 2026-12-26 (lead, gaps run)
