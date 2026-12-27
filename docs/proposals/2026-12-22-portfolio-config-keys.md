@@ -35,6 +35,8 @@ below the limit, not up to a looser one. A pro-rata sector or volatility trim ca
 sells in each name; what the margin stops is their repeating every session.
 
 `vol_floor` is the code constant `VOL_FLOOR`. It applies to sizing only, not to the measured
-portfolio volatility. 10% is a judgement, set below the usual volatility of an NSE stock; it has
-not been measured on real data. Without it a nearly flat price takes almost all the raw weight
-and the rest of the book is sold.
+portfolio volatility. 10% is a judgement, set below the usual volatility of an NSE stock. How often
+it binds, measured on 2026-12-27 (`liquid(200)` at each month end, 2005-07 to 2024-12, the EWMA
+estimate the builder uses): 11 of 46,781 stock-months (0.024%). That is how often it acts, not what it does to results: the value is not
+tuned or backtested. Without it a nearly flat price takes almost all the raw weight and the rest of
+the book is sold.
