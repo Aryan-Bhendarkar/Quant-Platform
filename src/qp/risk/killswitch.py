@@ -1,0 +1,410 @@
+"""PROTECTED. The kill switch: five triggers and a halt that survives restarts.
+
+State is one JSON file, replaced atomically, plus one halt marker (an empty file with a unique
+name) per recorded trip. A marker is created before the lock is taken, so a held lock or an open
+handle on the state file (Windows refuses to replace one) cannot lose a halt. Any marker, no state
+file, or one that cannot be read, is HALTED. A trip that could not write the state raises
+`KillSwitchError`: the caller must stop and alert.
+
+The only way to a running state is `restart`, which alone removes markers. It needs a named human,
+a post-mortem that cites the halt id and names every trigger of the halt, and a paper pass: a JSON
+file `{"result": "pass", "halt_id": ..., "completed_at": <ISO time with zone, after the latest
+trip>, "triggers": [every trigger of the halt]}`. Code cannot prove a human wrote them; it can only
+refuse to start without them, and records their hashes.
+
+There is no initialiser: the very first run is halted too, and is started by the same `restart`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from filelock import FileLock
+
+from qp.risk.config import TRIGGERS, RiskConfig
+
+if TYPE_CHECKING:
+    from qp.risk.gate import Order, Position
+
+STATE_FILE = "kill_switch.json"
+LOCK_TIMEOUT = 30
+MARKER = ".marker"
+# waits between tries to replace or remove a file another process still has open
+RETRY_SECONDS = (0.05, 0.1, 0.2, 0.4)
+
+
+class KillSwitchError(Exception):
+    """The halt could not be saved. The caller must stop and alert."""
+
+
+class RestartRefused(Exception):  # noqa: N818 - a refusal, not a fault
+    """A restart condition is missing: the switch stays halted."""
+
+
+@dataclass(frozen=True)
+class KillStatus:
+    halted: bool
+    reason: str
+    halt_id: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Observations:
+    """What the run saw. `None` means unknown, which fires the trigger, except `drawdown`: an
+    unpriced holding makes it unknown, and the gate already refuses every buy then."""
+
+    drawdown: Decimal | None
+    reconciled: bool | None
+    order_errors: int | None
+    pending_sessions: int | None
+    manual: bool = False
+
+
+def evaluate(seen: Observations, config: RiskConfig) -> tuple[str, ...]:
+    """The triggers that fire on `seen`."""
+    errors, pending = seen.order_errors, seen.pending_sessions
+    fired = {
+        "drawdown_ladder": seen.drawdown is not None
+        and seen.drawdown >= config.drawdown_ladder[-1].drawdown,
+        "reconciliation_mismatch": seen.reconciled is not True,
+        # a negative count is not a count: unknown
+        "order_errors": errors is None
+        or not 0 <= errors < config.orders.max_order_errors_before_halt,
+        "stale_data": pending is None
+        or not 0 <= pending <= config.data.max_pending_sessions_to_catch_up,
+        "manual": seen.manual,
+    }
+    return tuple(name for name in TRIGGERS if fired[name])
+
+
+@dataclass(frozen=True)
+class FirePlan:
+    """What `on_fire` asks of execution. Prices are not chosen here."""
+
+    cancel: tuple[Order, ...]
+    sell: dict[str, int]
+    buy: str  # the safe ETF, with the cash available, through the gate as a `kill_switch` order
+    stop_strategies: bool
+    alert: str
+
+
+def fire_plan(
+    config: RiskConfig, holdings: Mapping[str, Position], open_orders: Sequence[Order]
+) -> FirePlan:
+    safe = config.kill_switch.safe_etf
+    sell = {s: p.quantity for s, p in sorted(holdings.items()) if s != safe and p.quantity > 0}
+    return FirePlan(
+        cancel=tuple(open_orders),
+        sell=sell,
+        buy=safe,
+        stop_strategies=True,
+        alert=(
+            f"KILL SWITCH: cancel {len(open_orders)} order(s), sell {sell}, "
+            f"move to {safe}. Strategies are stopped."
+        ),
+    )
+
+
+def _check_aware(now: datetime) -> None:
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+
+
+def _current(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The events of the halt in force: those after the last restart."""
+    start = max((i + 1 for i, e in enumerate(events) if e["kind"] == "restart"), default=0)
+    return events[start:]
+
+
+def _triggers(events: list[dict[str, Any]]) -> set[str]:
+    return {e["trigger"] for e in events if e.get("trigger") in TRIGGERS}
+
+
+def _event(trigger: str | None, reason: str, at: datetime, marker: str | None) -> dict[str, Any]:
+    return {
+        "kind": "trip",
+        "at": at.isoformat(),
+        "reason": reason,
+        "trigger": trigger,
+        "marker": marker,
+    }
+
+
+def _marker_name(trigger: str, now: datetime) -> str:
+    return f"halt--{trigger}--{int(now.timestamp() * 1e6)}--{uuid.uuid4().hex}{MARKER}"
+
+
+def _from_marker(name: str, now: datetime) -> dict[str, Any]:
+    """The event a marker stands for. One with a name we did not write names no trigger."""
+    try:
+        _, trigger, stamp, _ = name.split("--")
+        at = datetime.fromtimestamp(int(stamp) / 1e6, UTC)
+    except (ValueError, OverflowError, OSError):
+        return _event(None, "unrecognised halt marker", now, name)
+    if trigger not in TRIGGERS:
+        return _event(None, "unrecognised halt marker", now, name)
+    return _event(trigger, f"{trigger}: from its halt marker", at, name)
+
+
+def _create(path: Path) -> None:
+    with open(path, "xb") as handle:
+        os.fsync(handle.fileno())
+
+
+def _retry(action: Callable[[], object]) -> None:
+    for wait in RETRY_SECONDS:
+        try:
+            action()
+            return
+        except OSError:
+            time.sleep(wait)
+    action()
+
+
+def _valid(state: Any) -> bool:
+    """A state file is trusted only if whole, and running only if its last event is a restart."""
+    try:
+        if state["version"] != 1 or not isinstance(state["halted"], bool):
+            return False
+        if not isinstance(state["halt_id"], str) or not isinstance(state["events"], list):
+            return False
+        if state["halted"]:
+            current = _current(state["events"])
+            return bool(current) and all(
+                isinstance(e["reason"], str) and datetime.fromisoformat(e["at"]).tzinfo is not None
+                for e in current
+            )
+        last = state["events"][-1]
+        return last["kind"] == "restart" and all(
+            isinstance(last[key], str) and last[key]
+            for key in ("human", "post_mortem_sha256", "paper_pass_sha256")
+        )
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+
+
+def _read_document(name: str, path: Path, halt_id: str) -> bytes:
+    try:
+        content = path.read_bytes()
+    except OSError as error:
+        raise RestartRefused(f"no {name}: {error}") from error
+    if halt_id.encode() not in content:
+        raise RestartRefused(f"the {name} does not cite halt {halt_id}")
+    return content
+
+
+def _check_paper_pass(
+    content: bytes, halt_id: str, triggers: set[str], after: datetime, now: datetime
+) -> None:
+    try:
+        record = json.loads(content.decode("utf-8"))
+        result, cited = record["result"], record["halt_id"]
+        completed = datetime.fromisoformat(record["completed_at"])
+        covered = record["triggers"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise RestartRefused(f"the paper pass is not a pass record: {error!r}") from error
+    if result != "pass" or cited != halt_id:
+        raise RestartRefused(f"the paper pass does not say that halt {halt_id} passed")
+    if completed.tzinfo is None or not after < completed <= now:
+        raise RestartRefused("the paper pass is not dated after the halt, and up to now")
+    missing = triggers - set(map(str, covered)) if isinstance(covered, list) else triggers
+    if not isinstance(covered, list) or missing:
+        raise RestartRefused(f"the paper pass does not cover: {sorted(missing)}")
+
+
+class KillSwitch:
+    def __init__(self, folder: Path) -> None:
+        self.path = folder / STATE_FILE
+
+    def _read(self) -> tuple[dict[str, Any] | None, str]:
+        try:
+            state = json.loads(self.path.read_bytes().decode("utf-8"))
+        except FileNotFoundError:
+            return None, "no kill switch state"
+        except (OSError, ValueError):
+            state = None
+        if not _valid(state):
+            return None, "kill switch state is unreadable"
+        return state, ""
+
+    def _markers(self) -> list[str] | None:
+        """The halt markers held, or None if the folder cannot be listed."""
+        try:
+            names = os.listdir(self.path.parent)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+        return sorted(name for name in names if name.endswith(MARKER))
+
+    def status(self) -> KillStatus:
+        state, fault = self._read()  # before the markers: a trip writes its marker first
+        markers = self._markers()
+        if state is None:
+            return KillStatus(True, fault)
+        if state["halted"]:
+            return KillStatus(True, state["events"][-1]["reason"], state["halt_id"])
+        if markers is None:
+            return KillStatus(True, "kill switch folder cannot be read")
+        if markers:
+            names = sorted({str(_from_marker(m, datetime.now(UTC))["trigger"]) for m in markers})
+            return KillStatus(True, f"halt marker: {', '.join(names)}")
+        return KillStatus(False, "", state["halt_id"])
+
+    def _lock(self) -> FileLock:
+        return FileLock(self.path.with_suffix(".lock"), timeout=LOCK_TIMEOUT)
+
+    def _write(self, state: dict[str, Any]) -> None:
+        partial = self.path.with_name(f"{self.path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with partial.open("w", encoding="utf-8") as handle:
+                json.dump(state, handle, indent=1)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _retry(lambda: os.replace(partial, self.path))
+        except OSError:
+            if partial.exists():
+                os.remove(partial)
+            raise
+
+    def _append(self, events: list[dict[str, Any]]) -> dict[str, Any]:
+        """Add trip events to the halt in force, or start one (lock held)."""
+        old, _ = self._read()
+        if old is None:
+            old = {"events": []}
+            try:
+                if self.path.exists():
+                    self.path.with_suffix(".corrupt").write_bytes(self.path.read_bytes())
+            except OSError:
+                pass  # keeping the bad file is a courtesy; halting is not
+        halt_id = old["halt_id"] if old.get("halted") else uuid.uuid4().hex
+        state = {
+            "version": 1,
+            "halted": True,
+            "halt_id": halt_id,
+            "events": [*old["events"], *events],
+        }
+        self._write(state)
+        return state
+
+    def _record(self, trips: list[tuple[str, str]], now: datetime) -> None:
+        """Markers first, without the lock; then the state file."""
+        what = "; ".join(f"{trigger}: {detail}" for trigger, detail in trips)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise KillSwitchError(
+                f"DO NOT TRADE: the halt ({what}) could not be saved: {error}"
+            ) from error
+        events = []
+        for trigger, detail in trips:
+            name: str | None = _marker_name(trigger, now)
+            try:
+                _create(self.path.parent / str(name))
+            except OSError:
+                name = None
+            events.append(_event(trigger, f"{trigger}: {detail}", now, name))
+        try:
+            with self._lock():
+                self._append(events)
+        except OSError as error:  # filelock.Timeout is one
+            if all(event["marker"] for event in events):
+                raise KillSwitchError(
+                    f"the halt ({what}) could not be saved to the state file: {error}. Its halt "
+                    "marker holds it: the switch is halted"
+                ) from error
+            try:
+                _retry(lambda: self.path.unlink(missing_ok=True))  # no file is halted
+            except OSError as stuck:
+                raise KillSwitchError(
+                    f"DO NOT TRADE: the halt ({what}) could not be saved and the old state "
+                    f"could not be removed: {stuck}"
+                ) from stuck
+            raise KillSwitchError(f"the halt ({what}) could not be saved: {error}") from error
+
+    def trip(self, trigger: str, detail: str, *, now: datetime) -> KillStatus:
+        _check_aware(now)
+        if trigger not in TRIGGERS:
+            raise ValueError(f"unknown trigger {trigger!r}")
+        self._record([(trigger, detail)], now)
+        return self.status()
+
+    def observe(self, seen: Observations, config: RiskConfig, *, now: datetime) -> KillStatus:
+        """Record every trigger that fires and is not yet part of the halt. Never clears one."""
+        _check_aware(now)
+        fired = evaluate(seen, config)
+        state, _ = self._read()
+        recorded = _triggers(_current(state["events"])) if state and state["halted"] else set()
+        if new := [trigger for trigger in fired if trigger not in recorded]:
+            self._record([(trigger, ", ".join(fired)) for trigger in new], now)
+        return self.status()
+
+    def restart(self, human: str, post_mortem: Path, paper_pass: Path, *, now: datetime) -> None:
+        """Clear the halt, given the documents the module docstring describes."""
+        _check_aware(now)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock():
+                self._restart(human, post_mortem, paper_pass, now)
+        except OSError as error:
+            raise KillSwitchError(f"restart failed, still halted: {error}") from error
+
+    def _restart(self, human: str, post_mortem: Path, paper_pass: Path, now: datetime) -> None:
+        markers = self._markers()
+        if markers is None:
+            raise OSError(f"cannot list {self.path.parent}")
+        state, fault = self._read()
+        halted = state is not None and state["halted"]
+        if state is not None and not halted and not markers:
+            raise RestartRefused("the switch is not halted")
+        known = (
+            {e.get("marker") for e in _current(state["events"])}
+            if state is not None and halted
+            else set()
+        )
+        missed = [_from_marker(name, now) for name in markers if name not in known]
+        if state is None:
+            missed.insert(0, _event(None, fault, now, None))
+        if missed:
+            state = self._append(missed)
+        assert state is not None  # read, or just written
+        current = _current(state["events"])
+        halt_id, triggers = state["halt_id"], _triggers(current)
+        if not halted:
+            raise RestartRefused(
+                f"{fault or 'halt marker found'}: recorded as halt {halt_id}, triggers "
+                f"{sorted(triggers)}. Cite them in the post-mortem and the paper pass, then "
+                "restart again"
+            )
+        if not isinstance(human, str) or not human.strip():
+            raise RestartRefused("a restart needs a named human")
+        report = _read_document("post_mortem", post_mortem, halt_id)
+        if missing := sorted(t for t in triggers if t.encode() not in report):
+            raise RestartRefused(f"the post_mortem does not cover: {missing}")
+        result = _read_document("paper_pass", paper_pass, halt_id)
+        latest = max(datetime.fromisoformat(e["at"]) for e in current)
+        _check_paper_pass(result, halt_id, triggers, latest, now)
+        if report == result:
+            raise RestartRefused("the post-mortem and the paper pass are the same file")
+        event = {
+            "kind": "restart",
+            "at": now.isoformat(),
+            "reason": "",
+            "human": human.strip(),
+            "post_mortem_sha256": hashlib.sha256(report).hexdigest(),
+            "paper_pass_sha256": hashlib.sha256(result).hexdigest(),
+        }
+        self._write({**state, "halted": False, "events": [*state["events"], event]})
+        for name in markers:
+            marker = self.path.parent / name
+            _retry(lambda marker=marker: marker.unlink(missing_ok=True))  # type: ignore[misc]
