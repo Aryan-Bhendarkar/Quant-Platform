@@ -525,6 +525,8 @@ class _Decider:
         table = self.data.universe
         assert table is not None  # checked before the run
         known = table.filter(pl.col("as_of") <= day)
+        if known.is_empty():
+            return []  # before the first table: the strategy has no view
         rows = known.filter(pl.col("asof") == known["asof"].max())
         names = []
         for row in rows.iter_rows(named=True):
