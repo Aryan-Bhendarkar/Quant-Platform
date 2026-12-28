@@ -18,20 +18,25 @@ from typer.testing import CliRunner
 from pipelines import notify
 from pipelines.state import State
 from qp import cli
+from qp.data import nse_mcp, nse_web
 from qp.data.bhavcopy import SCHEMA
 from qp.data.calendar import IST
 from qp.data.store import write_year
 from qp.monitor import commands
+from qp.monitor.status import Snapshot
 from qp.risk import killswitch
-from qp.risk.killswitch import KillSwitch, KillSwitchError
+from qp.risk.killswitch import KillStatus, KillSwitch, KillSwitchError
 
 NOW = datetime(2026, 12, 23, 20, 0, tzinfo=IST)
 SESSIONS = [date(2026, 12, day) for day in (17, 18, 21, 22, 23)]
 LATEST = SESSIONS[-1]
+REAL_SIBLING = commands.SIBLING_DATA
 
 
 @pytest.fixture(autouse=True)
-def _no_outside_world(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_outside_world(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # without this a test run from a checkout would halt the real qp-data next to it
+    monkeypatch.setattr(commands, "SIBLING_DATA", tmp_path / "no-sibling")
     monkeypatch.setattr(commands, "load_dotenv", lambda: None)
     monkeypatch.setattr(notify, "telegram", lambda _text: None)
     monkeypatch.setattr(commands, "_now", lambda: NOW)
@@ -372,3 +377,183 @@ def test_backtest_runs_the_validation_harness_once_runs_are_logged(
     code, output = _run(tmp_path, "backtest", "no_such_strategy", monkeypatch=monkeypatch)
     assert code == 1
     assert "unknown strategy" in output  # from `validate` itself
+
+
+# -- the data folder, as the daily run finds it ---------------------------------------------
+
+
+def test_the_sibling_folder_is_the_one_run_daily_uses() -> None:
+    assert Path(__file__).resolve().parents[1].parent / "qp-data" == REAL_SIBLING
+
+
+def test_kill_from_a_fresh_shell_reads_the_env_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("QP_DATA_DIR", raising=False)
+    monkeypatch.setattr(
+        commands, "load_dotenv", lambda: monkeypatch.setenv("QP_DATA_DIR", str(tmp_path))
+    )
+    result = CliRunner().invoke(cli.app, ["kill"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "kill_switch.json").is_file()
+    assert f"Folder halted: {tmp_path}" in result.output
+
+
+@pytest.mark.parametrize("setting", ["stale", None])
+def test_kill_prefers_the_sibling_folder_as_run_daily_does(
+    setting: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sibling, stale = tmp_path / "qp-data", tmp_path / "stale"
+    sibling.mkdir()
+    stale.mkdir()
+    monkeypatch.setattr(commands, "SIBLING_DATA", sibling)
+    if setting:
+        monkeypatch.setenv("QP_DATA_DIR", str(stale))
+    else:
+        monkeypatch.delenv("QP_DATA_DIR", raising=False)
+    result = CliRunner().invoke(cli.app, ["kill"])
+    assert result.exit_code == 0, result.output
+    assert KillSwitch(sibling).status().reason.startswith("manual")
+    assert list(stale.iterdir()) == []
+    assert f"Folder halted: {sibling}" in result.output
+    assert ("ignored" in result.output) == bool(setting)
+
+
+# -- kill: every failure --------------------------------------------------------------------
+
+BY_HAND = "Stop trading by hand"
+
+
+def _raise(error: Exception) -> Any:
+    def fail(*_: object, **__: object) -> None:
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize(
+    "error",
+    [KillSwitchError("could not be saved"), OSError("disk"), RuntimeError("anything else")],
+)
+def test_a_halt_that_is_not_saved_says_so_and_alerts(
+    error: Exception, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alerts: list[str] = []
+    monkeypatch.setattr(notify, "telegram", alerts.append)
+    monkeypatch.setattr(KillSwitch, "trip", _raise(error))
+    code, output = _run(tmp_path, "kill", monkeypatch=monkeypatch)
+    assert code == 1
+    assert str(error) in output and BY_HAND in output
+    assert alerts and "FAILED" in alerts[0]
+
+
+@pytest.mark.parametrize("folder", ["", "typo"])
+def test_kill_without_a_data_folder_says_to_stop_by_hand(
+    folder: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alerts: list[str] = []
+    monkeypatch.setattr(notify, "telegram", alerts.append)
+    monkeypatch.setenv("QP_DATA_DIR", str(tmp_path / folder) if folder else "")
+    result = CliRunner().invoke(cli.app, ["kill"])
+    assert result.exit_code == 1
+    assert BY_HAND in result.output
+    assert alerts
+
+
+def test_kill_fails_if_the_switch_does_not_read_halted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(KillSwitch, "trip", lambda *_, **__: KillStatus(False, ""))
+    code, output = _run(tmp_path, "kill", monkeypatch=monkeypatch)
+    assert code == 1
+    assert "DO NOT TRADE" in output and BY_HAND in output
+    assert "HALTED:" not in output
+
+
+def test_kill_stands_when_the_alert_raises_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(notify, "telegram", _raise(RuntimeError("bot123:secret")))
+    code, output = _run(tmp_path, "kill", monkeypatch=monkeypatch)
+    assert code == 0, output
+    assert "no alert was sent: RuntimeError" in output
+    assert "secret" not in output
+
+
+# -- status: what must be a problem ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("args", BOTH)
+def test_an_old_unreadable_check_report_fails(
+    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    folder = tmp_path / "checks" / "nse_mcp"
+    folder.mkdir(parents=True)
+    (folder / "2026-11-02.json").write_text("{", encoding="utf-8")
+    code, output = _run(tmp_path, *args, monkeypatch=monkeypatch)
+    assert code == 1, output
+    assert "2026-11-02: the check report cannot be read" in output
+
+
+@pytest.mark.parametrize("name", ["NSE", "NSE MCP"])
+@pytest.mark.parametrize("args", BOTH)
+def test_an_nse_block_is_shown_and_fails(
+    args: list[str], name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    module = nse_web if name == "NSE" else nse_mcp
+    monkeypatch.setattr(module, "block_reason", lambda _data_dir: "refused with 403")
+    code, output = _run(tmp_path, *args, monkeypatch=monkeypatch)
+    assert code == 1, output
+    # once as a problem, once in its own section
+    assert output.count(f"{name} requests are blocked: refused with 403") == 2
+    assert "none found" not in output
+
+
+def test_a_processed_session_in_the_future_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prices(tmp_path)
+    _state(tmp_path, through=date(2026, 12, 24))
+    _start_switch(tmp_path)
+    code, output = _run(tmp_path, "status", monkeypatch=monkeypatch)
+    assert code == 1, output
+    assert "2026-12-24 is after the latest completed session" in output
+
+
+def test_a_latest_check_report_that_failed_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    _report(tmp_path, SESSIONS[-2], "failed")
+    code, output = _run(tmp_path, "status", monkeypatch=monkeypatch)
+    assert code == 1, output
+    assert f"the latest NSE check ({SESSIONS[-2]}) failed" in output
+
+
+def test_a_failed_check_step_is_not_hidden_by_a_later_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    with State(tmp_path / "state.duckdb") as state:
+        state.record_step("r1", SESSIONS[-2], "nse_check", "failed", "not passed for 3 sessions")
+        state.start_run("r2", NOW + timedelta(minutes=1))
+        state.finish_run("r2", NOW + timedelta(minutes=2), "nothing_pending", "up to date")
+    code, output = _run(tmp_path, "status", monkeypatch=monkeypatch)
+    assert code == 1, output
+    assert "the latest NSE check step failed" in output
+
+
+def test_a_switch_that_cannot_be_read_is_halted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    monkeypatch.setattr(KillSwitch, "status", _raise(RuntimeError("boom")))
+    code, output = _run(tmp_path, "status", monkeypatch=monkeypatch)
+    assert code == 2, output
+    assert "HALTED (its state cannot be read: boom)" in output
+
+
+def test_a_snapshot_is_halted_until_shown_otherwise() -> None:
+    assert Snapshot().exit_code == 2

@@ -15,11 +15,18 @@ from pipelines import notify
 from pipelines.daily import max_pending_sessions
 from pipelines.steps import allowed_etfs
 from qp import __version__
-from qp.monitor import status as monitor
-from qp.risk.killswitch import KillSwitch, KillSwitchError
+from qp.monitor.status import Snapshot, collect, report_markdown, status_lines
+from qp.risk.killswitch import KillSwitch
 
 # The trial ledger of P1-04. Until it is here a backtest cannot be logged (CLAUDE.md rule 4).
 LEDGER_MODULE = Path(__file__).parents[1] / "validation" / "ledger.py"
+# The data folder next to the repo, which scripts/windows/run_daily.ps1 prefers over QP_DATA_DIR.
+SIBLING_DATA = Path(__file__).resolve().parents[3].parent / "qp-data"
+BY_HAND = "Stop trading by hand: cancel open orders and GTT stops at the broker."
+
+
+class DataDirError(Exception):
+    """There is no data folder to act on."""
 
 
 def _now() -> datetime:
@@ -32,23 +39,38 @@ def _echo(text: str, *, err: bool = False) -> None:
 
 
 def _data_dir() -> Path:
-    """`QP_DATA_DIR`, which must already exist: a mistyped one would look like a new, empty
-    platform, and a halt written there would stop nothing."""
+    """The folder the daily run uses (run_daily.ps1): the sibling `qp-data` if there is one, else
+    `QP_DATA_DIR`, from the shell or `.env`. It must exist: a mistyped one would look like a new,
+    empty platform, and a halt written there would stop nothing."""
+    try:
+        load_dotenv()  # the repo's .env, as `qp run daily` loads it; values are never printed
+    except (OSError, ValueError) as error:
+        _echo(f"WARNING: .env cannot be read: {type(error).__name__}", err=True)
     setting = os.environ.get("QP_DATA_DIR")
+    if SIBLING_DATA.is_dir():
+        if setting and Path(setting).resolve() != SIBLING_DATA.resolve():
+            _echo(
+                f"WARNING: QP_DATA_DIR {setting} ignored, as the daily run does; "
+                f"using {SIBLING_DATA}",
+                err=True,
+            )
+        return SIBLING_DATA
     if not setting:
-        _echo("FAILED: QP_DATA_DIR is not set", err=True)
-        raise typer.Exit(1)
+        raise DataDirError("QP_DATA_DIR is not set")
     if not Path(setting).is_dir():
-        _echo(f"FAILED: QP_DATA_DIR {setting} does not exist", err=True)
-        raise typer.Exit(1)
+        raise DataDirError(f"QP_DATA_DIR {setting} does not exist")
     return Path(setting)
 
 
-def _collect(data_dir: Path, now: datetime) -> monitor.Snapshot:
+def _collect(now: datetime) -> tuple[Path, Snapshot]:
     try:
-        return monitor.collect(
+        data_dir = _data_dir()
+        return data_dir, collect(
             data_dir, now=now, etfs=allowed_etfs(), max_pending=max_pending_sessions()
         )
+    except DataDirError as error:
+        _echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
     except (OSError, KeyError, ValueError) as error:
         _echo(f"FAILED: the state cannot be read, treat as halted: {error}", err=True)
         raise typer.Exit(1) from error
@@ -57,9 +79,9 @@ def _collect(data_dir: Path, now: datetime) -> monitor.Snapshot:
 def status() -> None:
     """Kill switch, last daily run and close verification. Exit 0 no problem found, 1 a problem
     or something unknown, 2 halted."""
-    snapshot = _collect(_data_dir(), _now())
-    _echo(f"qp {__version__}")
-    for line in monitor.status_lines(snapshot):
+    data_dir, snapshot = _collect(_now())
+    _echo(f"qp {__version__}, data folder {data_dir}")
+    for line in status_lines(snapshot):
         _echo(line)
     raise typer.Exit(snapshot.exit_code)
 
@@ -71,8 +93,8 @@ def daily_report(
 ) -> None:
     """The daily report in Markdown. Exit codes as for `qp status`."""
     now = _now()
-    snapshot = _collect(_data_dir(), now)
-    text = monitor.report_markdown(snapshot, now)
+    _, snapshot = _collect(now)
+    text = report_markdown(snapshot, now)
     _echo(text)
     if out is not None:
         try:
@@ -84,6 +106,16 @@ def daily_report(
     raise typer.Exit(snapshot.exit_code)
 
 
+def _alert(message: str) -> None:
+    """Tell the owner. Nothing that goes wrong here changes what `kill` did."""
+    try:
+        notify.telegram(message)
+    except Exception as error:
+        # only our own message is safe to print: another one could carry the bot token
+        why = str(error) if isinstance(error, notify.NotifyError) else type(error).__name__
+        _echo(f"no alert was sent: {why}", err=True)
+
+
 def kill(
     reason: Annotated[str, typer.Option(help="Why; kept with the halt.")] = (
         "manual kill from the command line"
@@ -92,27 +124,27 @@ def kill(
     """Halt trading now (manual trigger of the kill switch). The halt stays until a restart with a
     named human, a post-mortem and a paper pass; no command clears it. It does not cancel or sell
     anything."""
-    switch = KillSwitch(_data_dir())
+    data_dir: Path | None = None
     try:
-        state = switch.trip("manual", reason, now=_now())
-    except (KillSwitchError, OSError) as error:
-        _echo(f"FAILED: {error}", err=True)
-        _echo("Stop trading by hand: cancel orders and GTT stops at the broker.", err=True)
+        data_dir = _data_dir()
+        state = KillSwitch(data_dir).trip("manual", reason, now=_now())
+        if not state.halted:
+            raise RuntimeError("the switch does not read as halted")
+    except Exception as error:  # every failure gets the same advice and an alert
+        where = f" (folder {data_dir})" if data_dir else ""
+        message = f"FAILED{where}: {error}. DO NOT TRADE."
+        _echo(message, err=True)
+        _echo(BY_HAND, err=True)
+        _alert(f"qp kill {message} {BY_HAND}")
         raise typer.Exit(1) from error
-    if not state.halted:
-        _echo("FAILED: the switch does not read as halted. DO NOT TRADE.", err=True)
-        raise typer.Exit(1)
     message = f"HALTED: {state.reason} (halt id {state.halt_id})"
     _echo(message)
+    _echo(f"Folder halted: {data_dir}")
     _echo(
         "Nothing was cancelled or sold: this command only records the halt. Cancel open orders "
         "and GTT stops, and decide on holdings, at the broker."
     )
-    load_dotenv()  # for the Telegram settings; values are never printed
-    try:
-        notify.telegram(f"qp kill. {message}")
-    except notify.NotifyError as error:
-        _echo(f"the halt is saved, but no alert was sent: {error}", err=True)
+    _alert(f"qp kill. {message}")
 
 
 def register(app: typer.Typer, validate: Callable[..., None]) -> None:

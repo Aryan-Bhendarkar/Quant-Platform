@@ -79,6 +79,11 @@ def _last_run(data_dir: Path, out: Snapshot) -> tuple[bool, date | None]:
                 if run
                 else []
             )
+            # from any run: a later one with nothing to do does not clear a failed check
+            checked = con.execute(
+                "select s.session, s.status from run_steps s join runs r using (run_id) "
+                "where s.step = 'nse_check' order by r.started_at desc, s.session desc limit 1"
+            ).fetchone()
     except duckdb.Error as error:
         out.problems.append(f"the run record cannot be read (is a run in progress?): {error}")
         return False, None
@@ -92,6 +97,8 @@ def _last_run(data_dir: Path, out: Snapshot) -> tuple[bool, date | None]:
     out.steps = [f"{session} {step}: {what} {why}".rstrip() for session, step, what, why in steps]
     if status not in _DONE:
         out.problems.append(f"last daily run: {status}" + ("" if ended else " (never finished)"))
+    if checked and checked[1] == "failed":
+        out.problems.append(f"the latest NSE check step failed (session {checked[0]})")
     return True, done[0] if done else None
 
 
@@ -101,6 +108,12 @@ def _pending(
     out.run.append(f"Last session processed: {done or 'none'}; latest completed session: {latest}")
     if done is None:
         out.problems.append("no session has been processed")
+        return
+    if done > latest:
+        out.problems.append(
+            f"the last session processed, {done} is after the latest completed session {latest}: "
+            "check the clock and the run record"
+        )
         return
     try:
         pending = calendar.sessions_between(done, latest)
@@ -173,16 +186,30 @@ def _closes(
             out.problems.append(f"{session}: {check}")
         if session == done and not good:
             out.problems.append(f"no verified close for the last processed session {session}")
-    # a suspect session stays suspect until a later check clears it, however old it is
+    _every_report(folder, sessions, out)
+
+
+def _every_report(folder: Path, shown: Sequence[date], out: Snapshot) -> None:
+    """Problems in any check report, however old: a suspect session stays suspect until a later
+    check clears it, and an unreadable report may hide one. And a latest check that failed."""
+    newest: tuple[date, str | None] | None = None
     for file in sorted(folder.glob("*.json")):
         try:
             session = date.fromisoformat(file.stem)
         except ValueError:
             continue  # accepted.json
-        if nse_mcp.read_status(folder, session) == "suspect":
-            if session not in sessions:
-                out.closes.append(f"{session}: {_check_text(folder, session)}")
+        status = nse_mcp.read_status(folder, session)
+        newest = session, status
+        text = _check_text(folder, session)
+        unreadable = "cannot be read" in text
+        if session not in shown and (unreadable or status == "suspect"):
+            out.closes.append(f"{session}: {text}")
+            if unreadable:
+                out.problems.append(f"{session}: {text}")
+        if status == "suspect":
             out.problems.append(f"{session} is suspect")
+    if newest and newest[1] == "failed":
+        out.problems.append(f"the latest NSE check ({newest[0]}) failed")
 
 
 def collect(data_dir: Path, *, now: datetime, etfs: Sequence[str], max_pending: int) -> Snapshot:
@@ -202,6 +229,7 @@ def collect(data_dir: Path, *, now: datetime, etfs: Sequence[str], max_pending: 
     for name, block in (("NSE", nse_web.block_reason), ("NSE MCP", nse_mcp.block_reason)):
         if reason := block(data_dir):
             out.blocks.append(f"{name} requests are blocked: {reason}")
+            out.problems.append(f"{name} requests are blocked: {reason}")
     return out
 
 
