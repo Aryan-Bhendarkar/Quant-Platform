@@ -31,6 +31,8 @@ Orders flow through one path; for now only to the paper adapter.
       is `degraded` on ordinary evenings. Today nothing calls the accessor. It has no as-of (it
       reads what is known now), so it is for live gating only: never use it in a backtest or to
       replay past decisions
+- [ ] `GateState.open_orders` holds ordinary resting orders only: broker-side GTT disaster stops are
+      excluded (listed as pending sells they would block the exit of their position). Test it
 - [ ] Idempotent client order IDs; retries cannot double-send
 - [ ] Limit orders within the price band; algo tag field carried on every order
 - [ ] Adapters: `PaperAdapter` (next-open fills with slippage + `costs.charges`; disaster stop triggers on the day's low, fills at the stop or at the open on a gap) and `OpenAlgoAdapter` (disabled unless mode is live)

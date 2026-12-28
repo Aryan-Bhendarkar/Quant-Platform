@@ -118,7 +118,9 @@ class GateState:
     trade_date: date  # the session at whose open the orders fill
     last_session: date  # the last completed session, from the NSE calendar
     holdings_session: date | None  # the session the holdings and cash are reconciled to
-    pending_sessions: int | None  # completed sessions not yet processed
+    # completed sessions, up to and including `last_session`, that the daily run has not yet
+    # processed. Buys need 0; exits go through up to the catch-up limit.
+    pending_sessions: int | None
     mode: str  # "paper" or "live"
     graduated: bool  # live capital may rise from the initial to the maximum
     kill: KillStatus | None  # `KillSwitch.status()`
@@ -127,7 +129,9 @@ class GateState:
     cash: Decimal | None  # settled, spendable now
     equity_peak: Decimal | None
     holdings: Mapping[str, Position] | None
-    open_orders: Sequence[Order] | None  # sent, not yet filled
+    # ordinary orders sent and not yet filled. Broker-side GTT disaster stops must NOT be listed:
+    # a resting stop would count as a pending sell and block the exit of its position.
+    open_orders: Sequence[Order] | None
     turnover_used: Decimal | None  # value already filled for `trade_date`
     quotes: Mapping[str, Quote] | None
     instruments: Mapping[str, Instrument] | None
@@ -368,6 +372,8 @@ def _buy_reasons(
         out.append("etf_not_allowed")
     if any(o.symbol == symbol for o in book.open_buys):
         out.append("open_order_exists")
+    if state.pending_sessions != 0:
+        out.append("pending_sessions")
     if state.mode not in ("paper", "live"):
         out.append("unknown_mode")
     if symbol != book.safe:

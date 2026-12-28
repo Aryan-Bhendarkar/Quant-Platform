@@ -200,8 +200,17 @@ def test_a_state_that_cannot_be_trusted_rejects_everything(
     assert all(reason in v.reasons for v in result.rejected), result.rejected
 
 
-def test_five_pending_sessions_are_still_traded() -> None:
-    assert_exit_passes(held(BOOK, pending_sessions=5))
+@pytest.mark.parametrize("pending", [1, 5])
+def test_pending_sessions_block_buys_not_exits(pending: int) -> None:
+    the_state = held(BOOK, pending_sessions=pending)
+    assert_buy_rejected(buy("NEW"), the_state, "pending_sessions")
+    assert_buy_rejected(buy(SAFE), the_state, "pending_sessions")
+    assert_exit_passes(the_state)
+
+
+def test_the_move_to_the_safe_etf_also_waits_for_pending_sessions() -> None:
+    the_state = held(BOOK, pending_sessions=1, kill=KillStatus(halted=True, reason="manual"))
+    assert_buy_rejected(buy(SAFE, origin="kill_switch"), the_state, "pending_sessions")
 
 
 # --- order shape and price ----------------------------------------------------------------------
@@ -747,7 +756,13 @@ HALTED = KillStatus(halted=True, reason="manual")
 
 @pytest.mark.parametrize(
     "changes",
-    [{"kill": HALTED}, {"kill": None}, {"order_errors": 3}, {"order_errors": None}],
+    [
+        {"kill": HALTED},
+        {"kill": None},
+        {"order_errors": 3},
+        {"order_errors": None},
+        {"order_errors": -1},
+    ],
 )
 def test_when_halted_only_exits_and_the_move_to_the_safe_etf(changes: dict[str, Any]) -> None:
     the_state = held(BOOK, **changes)
