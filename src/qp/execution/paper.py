@@ -2,8 +2,9 @@
 
 It is the other side of the reconciliation: the OMS keeps its own ledger from the fills, and this
 keeps what a broker would. Fills follow `qp.validation.backtest`, per session: splits, sells,
-buys (never more than the cash), then stops on shares held before today. One rule is stricter than
-the backtest: a limit order whose limit the open is beyond does not fill.
+buys (never more than the cash), then stops on shares held before today. Orders are limit orders
+filled by `qp.decision.limits`; on a split day the limit is in the new shares and the quantity is
+unchanged.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from qp.decision.limits import limit_fill
 from qp.decision.stops import stop_fill_price
 from qp.execution.fills import cost_rates, price_fill, split_quantity
 from qp.execution.serial import execution_from, execution_to, order_from, order_to
@@ -143,7 +145,6 @@ class _Session:
             for o in broker._state["orders"].values()
             if o["trade_date"] == data.session.isoformat()
         ]
-        self.split: set[str] = set()
 
     def splits(self) -> None:
         for symbol, quantity in list(self.positions.items()):
@@ -152,8 +153,8 @@ class _Session:
                 continue
             self.positions[symbol], paid = split_quantity(quantity, bar.ratio, bar.open)
             self.cash += paid
-        self.split = {s for s, b in self.data.bars.items() if b.ratio != 1}
-        for symbol in self.split & set(self.triggers):
+        split = {s for s, b in self.data.bars.items() if b.ratio != 1}
+        for symbol in split & set(self.triggers):
             self.triggers[symbol] /= float(self.data.bars[symbol].ratio)
             self.stored[symbol] = {
                 **self.stored[symbol],
@@ -171,18 +172,19 @@ class _Session:
         bar = self.data.bars.get(order.symbol)
         if bar is None or bar.open <= 0:
             return "no_price"
-        if order.symbol in self.split:
-            return "corporate_action"  # its quantity and limit are in the old shares
         buying = order.side == "buy"
-        if bar.open > order.limit_price if buying else bar.open < order.limit_price:
+        limit = order.limit_price / bar.ratio
+        level = limit_fill(
+            float(bar.open), float(bar.low), float(bar.high), float(limit), buying=buying
+        )
+        if level is None:
             return "limit_not_reached"
         if not buying:
             quantity = min(order.quantity, self.positions.get(order.symbol, 0))
             if quantity:
-                self._book(order.client_id, "sell", order.symbol, quantity, float(bar.open))
+                self._book(order.client_id, "sell", order.symbol, quantity, level)
             return None if quantity == order.quantity else "not_held"
         _, floor = cost_rates()
-        level = float(bar.open)
         each = price_fill("buy", order.symbol, 1, level, self.data.session, self.broker.costs)
         quantity = min(order.quantity, int(self.cash / (each.price * (1 + floor))))
         while quantity > 0:

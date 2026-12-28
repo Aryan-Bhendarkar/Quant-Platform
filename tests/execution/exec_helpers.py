@@ -153,6 +153,7 @@ class Book:
             algo_tag="qp-test",
             initial_cash=self.cash,
             alert=self.alerts.append,
+            previous_session=lambda day: day - timedelta(days=1),
             clock=self.clock,
             sleep=self.clock.sleep,
         )

@@ -1,5 +1,8 @@
 """The one path an order takes (P1-09). Paper only.
 
+A halt, however it was raised, cancels every resting strategy order before anything else is sent or
+filled; the exits (kill orders) go on being sent, with their own bounded number of errors per run.
+
 Evening: `submit` (recover, verify closes, gate, record, send). After the session: `settle`
 (fills, DP charge, reconciliation, equity and drawdown, disaster stops). `kill` carries out the
 kill switch. Every order passes `qp.risk.gate.check`; kills go through `KillSwitch.trip`. A
@@ -93,10 +96,12 @@ class Oms:
         algo_tag: str,
         initial_cash: Decimal,
         alert: Callable[[str], None],
+        previous_session: Callable[[date], date],
         clock: Callable[[], datetime] = _now,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        """`config` is `qp.risk.config.load().config`."""
+        """`config` is `qp.risk.config.load().config`; `previous_session` is the NSE calendar's
+        (`NseCalendar.load().previous_session`)."""
         if mode != "paper":
             raise ValueError(f"only paper mode is built, not {mode!r}")
         if not algo_tag.strip():
@@ -104,6 +109,10 @@ class Oms:
         self.adapter, self.switch, self.config, self.costs = adapter, switch, config, costs
         self.mode, self.tag, self.alert = mode, algo_tag, alert
         self.clock, self.sleep = clock, sleep
+        self.previous_session = previous_session
+        # both last for one run: the next `Oms` tries the exits again
+        self._no_send = False
+        self._kill_errors = 0
         self.journal = Journal(journal)
         stored = self.journal.get("initial_cash")
         if stored is None:
@@ -150,25 +159,47 @@ class Oms:
 
     # -- the kill switch --------------------------------------------------------------------
 
+    def _cancel_strategy_orders(self) -> None:
+        for order in self.journal.orders():
+            if order.status not in WORKING or order.origin == gate.KILL_ORIGIN:
+                continue
+            at_broker = order.status == "open" or self.adapter.lookup(order.client_id) is not None
+            self.adapter.cancel(order.client_id)
+            if at_broker:  # one in doubt stays in doubt
+                cancelled = replace(order, status="cancelled", reasons=("kill_switch",))
+                self.journal.save_order(cancelled)
+
     def _trip(self, trigger: str, detail: str) -> None:
+        """Halt and, even if the halt cannot be saved, cancel the resting strategy orders."""
         status = self.switch.status()
-        if status.halted and trigger in status.reason:
-            return
         try:
-            self.switch.trip(trigger, detail, now=self.clock())
+            if not (status.halted and trigger in status.reason):
+                self.switch.trip(trigger, detail, now=self.clock())
+                self.alert(f"KILL SWITCH ({trigger}): {detail}")
         except KillSwitchError as error:
             self._stopped = str(error)
             self.alert(f"STOP: {error}")
+            self._cancel_strategy_orders()
             raise
-        self.alert(f"KILL SWITCH ({trigger}): {detail}")
+        self._cancel_strategy_orders()
 
     def _errors(self) -> int:
+        """Strategy order errors in a row. At the limit the switch is halted here if a crash kept
+        it from being halted when the last one was counted."""
         count = int(self.journal.get("order_errors") or 0)
-        limit = self.config.orders.max_order_errors_before_halt
-        if count >= limit and not self.switch.status().halted:  # a person restarted it
-            self.journal.put("order_errors", "0")
+        if count < self.config.orders.max_order_errors_before_halt:
+            return count
+        if not self.journal.get("error_halt"):
+            self._trip("order_errors", f"{count} in a row")
+            self.journal.put("error_halt", "1")
+        elif not self.switch.status().halted:  # a person restarted it
+            self._clear_errors()
             return 0
         return count
+
+    def _clear_errors(self) -> None:
+        self.journal.put("order_errors", "0")
+        self.journal.put("error_halt", "")
 
     def kill(self, trigger: str, detail: str, market: MarketContext) -> list[OrderRecord]:
         """Halt, cancel what is resting, sell to the safe ETF through the gate. The disaster stops
@@ -177,18 +208,17 @@ class Oms:
         self._recover()
         return self._fire(market)
 
+    def _working_strategy_orders(self) -> list[OrderRecord]:
+        return [
+            o for o in self.journal.orders() if o.status in WORKING and o.origin != gate.KILL_ORIGIN
+        ]
+
     def _fire(self, market: MarketContext) -> list[OrderRecord]:
         """Carry out a halt. Run again each evening until the switch is restarted, as an unfilled
         sell expires with its session."""
         self.journal.put("firing", "1")
-        working = [
-            o for o in self.journal.orders() if o.status in WORKING and o.origin != gate.KILL_ORIGIN
-        ]
-        for order in working:
-            self.adapter.cancel(order.client_id)
-            if order.status == "open":  # one in doubt stays in doubt
-                cancelled = replace(order, status="cancelled", reasons=("kill_switch",))
-                self.journal.save_order(cancelled)
+        working = self._working_strategy_orders()
+        self._cancel_strategy_orders()
         book = self.ledger()
         holdings = {s: gate.Position(q, book.average_price(s)) for s, q in book.positions().items()}
         plan = fire_plan(
@@ -274,9 +304,11 @@ class Oms:
     def submit(self, intents: Sequence[Intent], market: MarketContext) -> list[OrderRecord]:
         """Send what the gate approves of `intents`, all judged as one batch. An order already
         sent (same day, symbol, side and origin) is returned as it stands. While the switch is
-        halted no strategy order goes, and a book that holds stocks is sold to the safe ETF."""
+        halted no strategy order goes, resting ones are cancelled, and a book that holds stocks or
+        had orders resting is moved to the safe ETF."""
         if self._stopped:
             raise KillSwitchError(self._stopped)
+        self._errors()
         if problems := self.reconcile():
             self._trip("reconciliation_mismatch", "; ".join(problems))
         pending = market.pending_sessions
@@ -285,9 +317,11 @@ class Oms:
         self._recover()
         if not self.switch.status().halted:
             self.journal.put("firing", "")
-        elif self.journal.get("firing") or set(self.positions()) - {
-            self.config.kill_switch.safe_etf
-        }:
+        elif (
+            self.journal.get("firing")
+            or self._working_strategy_orders()
+            or set(self.positions()) - {self.config.kill_switch.safe_etf}
+        ):
             self._fire(market)
         return self._submit(intents, market)
 
@@ -357,22 +391,25 @@ class Oms:
         result = gate.check(orders, self.gate_state(market))
         verdicts = [*result.approved, *result.trimmed, *result.rejected]
         by_order = {(v.order.symbol, v.order.side, v.order.origin): v for v in verdicts}
-        limit = self.config.orders.max_order_errors_before_halt
         # sells first: should the run stop part way, the exits have gone
         for index, record in sorted(fresh.items(), key=lambda item: item[1].side != "sell"):
             verdict = by_order[record.symbol, record.side, record.origin]
             if not verdict.quantity:
                 records[index] = replace(record, status="refused", reasons=verdict.reasons)
-            elif self._errors() >= limit:
+            elif self._no_send:
                 records[index] = replace(record, status="refused", reasons=("order_errors",))
+            elif record.origin != gate.KILL_ORIGIN and self.switch.status().halted:
+                records[index] = replace(record, status="refused", reasons=("kill_switch_halted",))
             else:
-                records[index] = self._send(
-                    replace(record, quantity=verdict.quantity, reasons=verdict.reasons)
-                )
+                self._send(replace(record, quantity=verdict.quantity, reasons=verdict.reasons))
                 continue
             self.journal.save_order(records[index])
+        for index, record in fresh.items():  # a halt part way cancels what went before it
+            stored = self.journal.order(record.client_id)
+            assert stored is not None  # every branch above saves it
+            records[index] = stored
 
-    def _send(self, record: OrderRecord) -> OrderRecord:
+    def _send(self, record: OrderRecord) -> None:
         while not gate.may_send(self._sent, self.clock(), self.config):
             self.sleep(_WAIT)
         record = replace(record, status="pending")
@@ -390,23 +427,30 @@ class Oms:
         try:
             self.adapter.send(order)
         except AdapterRejected as error:
-            record = replace(record, status="error", reasons=(f"rejected: {error}",))
-            self._failed(record, str(error))
+            self._failed(replace(record, status="error", reasons=(f"rejected: {error}",)), error)
         except AdapterUnknown as error:
-            self._failed(record, f"in doubt: {error}")
+            self._failed(record, error)  # stays pending: in doubt
         else:
-            record = replace(record, status="open")
-            self.journal.put("order_errors", "0")
-        self.journal.save_order(record)
-        return record
+            self.journal.save_order(replace(record, status="open"))
+            if record.origin == gate.KILL_ORIGIN:
+                self._kill_errors = 0
+            else:
+                self._clear_errors()
 
-    def _failed(self, record: OrderRecord, why: str) -> None:
+    def _failed(self, record: OrderRecord, error: Exception) -> None:
+        """Count it. At the limit nothing more is sent in this run."""
         self.journal.save_order(record)
+        self.alert(f"order {record.client_id} failed: {record.status}: {error}")
+        limit = self.config.orders.max_order_errors_before_halt
+        if record.origin == gate.KILL_ORIGIN:  # already halted: retried on a later run
+            self._kill_errors += 1
+            self._no_send = self._no_send or self._kill_errors >= limit
+            return
         count = self._errors() + 1
         self.journal.put("order_errors", str(count))
-        self.alert(f"order {record.client_id} failed: {why}")
-        if count >= self.config.orders.max_order_errors_before_halt:
-            self._trip("order_errors", f"{count} in a row")
+        if count >= limit:
+            self._no_send = True
+            self._errors()  # halts
 
     # -- after the session --------------------------------------------------------------------
 
@@ -415,6 +459,8 @@ class Oms:
         returns the first report. `atr` is in the session's prices."""
         done = self.journal.sessions()
         if data.session not in done:
+            if done and (before := self.previous_session(data.session)) > max(done):
+                raise ValueError(f"settle {before} first: it has not been settled")
             if data.session < max(done, default=date.min):
                 raise ValueError(f"{data.session} is before a settled session")
             if late := [
@@ -423,6 +469,9 @@ class Oms:
                 if o.status in WORKING and o.trade_date < data.session
             ]:
                 raise ValueError(f"settle the earlier session first: {late}")
+            self._errors()
+            if self._stopped or self.switch.status().halted:
+                self._cancel_strategy_orders()  # nothing of a strategy fills under a halt
             execution = self.adapter.execute(data)
             with self.journal.transaction():
                 self._record(data, execution, atr)
@@ -447,7 +496,8 @@ class Oms:
         stops = self.journal.stops()
         for fill in execution.fills:
             self.journal.add_event("fill", fill_to(fill))
-        self._record_orders(day, execution, stops, split)
+        ratios = {s: data.bars[s].ratio for s in split}
+        self._record_orders(day, execution, stops, ratios)
         settlement = day_settlement(execution.fills, day, self.costs)
         if settlement.total:
             self.journal.add_event("dp", {"amount": str(settlement.total)})
@@ -489,15 +539,19 @@ class Oms:
         day: date,
         execution: Execution,
         stops: Mapping[str, tuple[int, float, Decimal]],
-        split: set[str],
+        ratios: Mapping[str, Decimal],
     ) -> None:
         by_order: dict[str, list[Fill]] = {}
         for fill in execution.fills:
             by_order.setdefault(fill.client_id, []).append(fill)
         for order in self.journal.orders():
-            if order.trade_date != day or order.status not in WORKING:
+            if order.trade_date != day or order.status not in WORKING | {"cancelled"}:
                 continue
             fills = by_order.pop(order.client_id, [])
+            if order.status == "cancelled":
+                if not fills:
+                    continue
+                self.alert(f"{order.client_id} filled before it could be cancelled")
             filled = sum(f.quantity for f in fills)
             status = "filled" if filled == order.quantity else "partial" if filled else "expired"
             reason = execution.expired.get(order.client_id)
@@ -505,7 +559,7 @@ class Oms:
                 self._with_fills(
                     replace(order, status=status, reasons=(reason,) if reason else order.reasons),
                     fills,
-                    split,
+                    ratios,
                 )
             )
         for client_id, fills in by_order.items():
@@ -526,18 +580,21 @@ class Oms:
                 self.tag,
                 "filled",
             )
-            self.journal.save_order(self._with_fills(record, fills, split))
+            self.journal.save_order(self._with_fills(record, fills, ratios))
 
-    def _with_fills(self, order: OrderRecord, fills: list[Fill], split: set[str]) -> OrderRecord:
+    def _with_fills(
+        self, order: OrderRecord, fills: list[Fill], ratios: Mapping[str, Decimal]
+    ) -> OrderRecord:
         """The fill price and implementation shortfall: a positive shortfall is a cost."""
         filled = sum(f.quantity for f in fills)
         if not filled:
             return order
         price = sum((f.price * f.quantity for f in fills), Decimal(0)) / filled
         shortfall = None
-        if order.decision_close and order.symbol not in split:  # else it is in the old shares
+        if order.decision_close:
             sign = 1 if order.side == "buy" else -1
-            shortfall = (sign * (price / order.decision_close - 1) * _BPS).quantize(Decimal("0.01"))
+            close = order.decision_close / ratios.get(order.symbol, Decimal(1))  # in new shares
+            shortfall = (sign * (price / close - 1) * _BPS).quantize(Decimal("0.01"))
         return replace(order, filled_quantity=filled, fill_price=price, shortfall_bps=shortfall)
 
     def _record_stops(

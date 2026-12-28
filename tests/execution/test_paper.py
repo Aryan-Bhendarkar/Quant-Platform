@@ -66,7 +66,9 @@ def test_a_limit_price_is_always_inside_the_band(close: Decimal, side: str) -> N
     price = limit_price(close, side, CONFIG)  # type: ignore[arg-type]
     band = close * CONFIG.orders.max_price_deviation_from_last_close
     assert abs(price - close) <= band
-    assert price == price.quantize(D("0.01"))
+    assert price == close * (
+        1 + CONFIG.orders.max_price_deviation_from_last_close * (1 if side == "buy" else -1)
+    )
 
 
 def test_the_broker_takes_a_client_id_once(tmp_path: Path) -> None:
@@ -150,14 +152,6 @@ def test_dp_is_charged_per_isin_sold_not_per_order() -> None:
     assert day_settlement(fills, TRADE, COSTS).total == D("47.20")
 
 
-def test_a_limit_order_the_open_is_beyond_does_not_fill(tmp_path: Path) -> None:
-    paper = PaperAdapter(tmp_path / "b.json", CASH, COSTS)
-    paper.send(order("S00"))
-    result = paper.execute(session(bars={"S00": bar("S00", "102.05")}))
-    assert result.fills == ()
-    assert result.expired == {"id-S00-buy": "limit_not_reached"}
-
-
 def test_a_buy_is_cut_to_the_cash_held(tmp_path: Path) -> None:
     paper = PaperAdapter(tmp_path / "b.json", D("1000"), COSTS)
     paper.send(order("S00", quantity=100))
@@ -165,3 +159,53 @@ def test_a_buy_is_cut_to_the_cash_held(tmp_path: Path) -> None:
     assert [f.quantity for f in result.fills] == [9]
     assert result.expired == {"id-S00-buy": "no_cash"}
     assert paper.cash() >= 0
+
+
+@pytest.mark.parametrize(
+    ("side", "open_", "low", "high", "level"),
+    [
+        ("buy", "101", "100", "103", 101.0),  # the open is inside the limit
+        ("buy", "103", "101", "104", 102.0),  # it gaps over, the range comes back
+        ("buy", "103", "102", "104", 102.0),
+        ("buy", "103", "102.01", "104", None),
+        ("sell", "99", "97", "99", 99.0),
+        ("sell", "97", "96", "99", 98.0),
+        ("sell", "97", "96", "97.99", None),
+    ],
+)
+def test_a_limit_order_fills_as_in_the_backtest(  # noqa: PLR0917 (one case's facts)
+    tmp_path: Path, side: str, open_: str, low: str, high: str, level: float | None
+) -> None:
+    paper = held(tmp_path)
+    day = date(2026, 12, 29)
+    limit = "102" if side == "buy" else "98"
+    paper.send(SentOrder("x", day, "S00", side, 10, D(limit), "t"))
+    today = bar("S00", open_, low, high=D(high))
+    result = paper.execute(session(day, bars={"S00": today}))
+    if level is None:
+        assert result.fills == ()
+        assert result.expired == {"x": "limit_not_reached"}
+    else:
+        (fill,) = result.fills
+        assert fill.price == price_fill(side, "S00", 10, level, day, COSTS).price  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("side", "limit", "open_", "level"),
+    [("buy", "102", "52", 51.0), ("sell", "98", "48", None), ("sell", "98", "49", 49.0)],
+)
+def test_on_a_split_day_the_limit_is_in_the_new_shares(
+    tmp_path: Path, side: str, limit: str, open_: str, level: float | None
+) -> None:
+    paper = held(tmp_path)
+    day = date(2026, 12, 29)
+    paper.send(SentOrder("x", day, "S00", side, 10, D(limit), "t"))
+    today = bar("S00", open_, "50" if side == "buy" else open_, ratio=D(2))
+    fills = paper.execute(session(day, bars={"S00": today})).fills
+    ordered = [f for f in fills if f.client_id == "x"]
+    if level is None:
+        assert ordered == []
+    else:
+        (fill,) = ordered
+        assert fill.quantity == 10
+        assert fill.price == price_fill(side, "S00", 10, level, day, COSTS).price  # type: ignore[arg-type]

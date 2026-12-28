@@ -8,12 +8,13 @@ to `costs.conservative_total_per_side` of the value (spec s.15). Rounding follow
 from __future__ import annotations
 
 from datetime import date
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import NamedTuple
 
 import yaml
 
+from qp.decision.limits import band_limit
 from qp.risk.config import RiskConfig
 from qp.validation.costs import (
     Charges,
@@ -81,12 +82,9 @@ def price_fill(  # noqa: PLR0917 (one fill's facts)
 
 
 def limit_price(close: Decimal, side: Side, config: RiskConfig) -> Decimal:
-    """The edge of the price band, rounded inwards to the paisa. The exchange tick is not
-    applied: the repo holds no verified tick table."""
-    band = close * config.orders.max_price_deviation_from_last_close
-    if side == "buy":
-        return (close + band).quantize(_PAISA, rounding=ROUND_FLOOR)
-    return (close - band).quantize(_PAISA, rounding=ROUND_CEILING)
+    """The edge of the price band, as the backtest has it."""
+    band = config.orders.max_price_deviation_from_last_close
+    return band_limit(close, band, buying=side == "buy")
 
 
 def split_quantity(quantity: int, ratio: Decimal, open_price: Decimal) -> tuple[int, Decimal]:

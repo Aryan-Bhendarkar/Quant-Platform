@@ -402,6 +402,7 @@ def test_only_paper_mode_is_accepted(tmp_path: Path) -> None:
             algo_tag="x",
             initial_cash=CASH,
             alert=print,
+            previous_session=lambda day: day,
         )
 
 
@@ -443,9 +444,11 @@ def test_too_many_pending_sessions_trips_stale_data(tmp_path: Path) -> None:
     assert "stale_data" in book.kill.status().reason
 
 
-def test_an_order_on_a_split_symbol_expires(tmp_path: Path) -> None:
+def test_an_order_on_a_split_day_keeps_its_shares_and_rescales_its_limit(tmp_path: Path) -> None:
     book = Book(tmp_path)
     book.oms.submit(buys(STOCKS[:16]), market())
     report = book.oms.settle(session(bars={"S00": bar("S00", "50", ratio=D(2))}), atr=ATR)
-    assert report.expired["qp-20261228-B-S-S00"] == "corporate_action"
-    assert "S00" not in book.oms.positions()
+    assert report.expired == {}
+    assert book.oms.positions()["S00"] == 100
+    order = next(o for o in book.oms.orders() if o.symbol == "S00")
+    assert order.shortfall_bps == D(15)  # against the close in the new shares
