@@ -1,4 +1,4 @@
-"""Command-line entry point (`qp`). More commands are added by ticket P1-10."""
+"""Command-line entry point (`qp`)."""
 
 import http.client
 import json
@@ -18,7 +18,6 @@ from pipelines import notify
 from pipelines.daily import LOCK_NAME, RunContext, max_pending_sessions, run_daily
 from pipelines.news import news_job
 from pipelines.steps import allowed_etfs, default_steps, smartapi_broker
-from qp import __version__
 from qp.data import (
     corporate_actions,
     liquidity_universe,
@@ -41,6 +40,7 @@ from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import NseMcp
 from qp.data.store import ConflictError, import_file, scan_prices
 from qp.data.update import MissingDataError, update_day
+from qp.monitor import commands as monitor_commands
 from qp.validation.holdout import HoldoutError, holdout_start, research_prices
 
 app = typer.Typer(help="Quant platform command-line tool.", no_args_is_help=True)
@@ -725,12 +725,6 @@ def main() -> None:
     """Quant platform command-line tool."""
 
 
-@app.command()
-def status() -> None:
-    """Print the installed version (placeholder until P1-10)."""
-    typer.echo(f"qp {__version__}")
-
-
 @run_app.command()
 def daily(
     catch_up_all: bool = typer.Option(
@@ -1025,6 +1019,8 @@ def nse_mcp_clear() -> None:
     else:
         typer.echo("NSE MCP was not blocked; nothing to clear")
 
+
+monitor_commands.register(app, validate_strategy)
 
 if __name__ == "__main__":
     app()
