@@ -46,6 +46,7 @@ import polars as pl
 
 from qp.coverage import Coverage
 from qp.data.universe_membership import UniverseError, universe
+from qp.validation.guard import research_end
 from qp.validation.holdout import HoldoutError, holdout_start, research_prices
 
 WINDOW_MONTHS = 6
@@ -117,7 +118,7 @@ def _data_dir(data_dir: Path | None) -> Path:
 
 def _refuse_holdout(asof: date) -> None:
     try:
-        locked = holdout_start()
+        locked = research_end()
     except HoldoutError as error:
         raise LiquidityError(f"cannot read the holdout start: {error}") from error
     if asof >= locked:

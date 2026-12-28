@@ -31,6 +31,7 @@ from qp.data.smartapi import (
 )
 from qp.data.store import scan_prices
 from qp.data.update import MissingDataError
+from qp.validation import guard
 
 DAILY_TOP_N = 250  # about 7.5 minutes at the documented 2,000 candle requests per hour
 MIN_COVERAGE = 0.9  # share of requested symbols that must have a candle for a session
@@ -58,6 +59,7 @@ def daily_symbols(
 ) -> list[str]:
     """Allowed ETFs plus the `top_n` EQ stocks by traded value on the latest bhavcopy day on or
     before `on_or_before` (never a later day)."""
+    guard.require_years(data_dir / "prices_daily", "daily_symbols")
     eq = scan_prices(data_dir).filter((pl.col("series") == "EQ") & (pl.col("date") <= on_or_before))
     prices = eq.filter(pl.col("date") == pl.col("date").max()).collect()
     if prices.is_empty():

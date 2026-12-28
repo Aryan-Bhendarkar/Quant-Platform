@@ -51,11 +51,14 @@ UNCAPPED = (
     # and they show no price and no return.
     "src/qp/monitor/status.py",
     "src/qp/validation/holdout.py",
+    # The lock itself (P1-05): holds the config-folder setting moved out of holdout.py.
+    "src/qp/validation/guard.py",
 )
 # The only names checked code may import from the data layer or the holdout module.
 ALLOWED = {
     "qp.cli": set[str](),  # imports the uncapped loader, so nothing may be taken from it
     "qp.validation.holdout": {"research_prices", "holdout_start", "HoldoutError"},
+    "qp.validation.guard": {"research_end"},
     "qp.data.universe_membership": {"universe", "UniverseError"},
     # P1-10: these import the data layer, so only names that hand out no prices may be taken
     "qp.monitor.status": {"Snapshot", "collect", "report_markdown", "status_lines"},
@@ -211,6 +214,10 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "os.environ['PYTEST_CURRENT_TEST'] = 'x'",
         "universe(day, allow_holdout=True)",
         "from qp.cli import scan_prices",
+        "from qp.validation import guard",
+        "from qp.validation.guard import _LOOK",
+        "from qp.validation.guard import OPERATIONAL",
+        "from qp.validation.holdout import open_once",
         "from qp import cli",
         "import qp.cli as cli",
         "from qp.monitor import status",

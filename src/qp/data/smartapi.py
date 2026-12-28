@@ -32,6 +32,7 @@ import polars as pl
 from qp.data.bhavcopy import SCHEMA as BHAVCOPY_SCHEMA
 from qp.data.calendar import CLOSE_KNOWN_AT, IST
 from qp.data.store import scan_prices
+from qp.validation import guard
 
 # The two documented API hosts. v2 first: v1 refused candle requests with 403 on 2026-12-09.
 HOSTS = ("apiconnect-v2.angelone.in", "apiconnect.angelone.in")
@@ -365,6 +366,8 @@ def _year_file(data_dir: Path, year: int) -> Path:
 
 
 def read_broker_prices(data_dir: Path) -> pl.DataFrame:
+    """Uncapped, for the daily run and data checks (`guard.OPERATIONAL`)."""
+    guard.require_years(data_dir / "prices_broker", "read_broker_prices")
     files = sorted((data_dir / "prices_broker").glob("year=*/prices.parquet"))
     if not files:
         return pl.DataFrame(schema=BROKER_SCHEMA)
@@ -441,6 +444,7 @@ def _refuse_restated(new: pl.DataFrame, stored: pl.DataFrame) -> None:
 
 def cross_check(data_dir: Path, broker: pl.DataFrame | None = None) -> pl.DataFrame:
     """Broker rows (stored, or the given frame) beside the bhavcopy row for the same day."""
+    guard.require_years(data_dir / "prices_daily", "cross_check")
     if broker is None:
         broker = read_broker_prices(data_dir)
     days = broker["date"].unique().to_list()
