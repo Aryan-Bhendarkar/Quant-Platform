@@ -158,6 +158,39 @@ class FeatureView:
             raise StaleFeaturesError(reason)
         return cls(frame)
 
+    def newest_date(self) -> date | None:
+        """The newest `date` in the whole table. For leakage checks, not for decisions."""
+        newest = self._frame.select(pl.col("date").max()).collect().item()
+        return newest if isinstance(newest, date) else None
+
+    def subset(self, symbols: Collection[str], feature_names: Collection[str]) -> FeatureView:
+        """The rows of `symbols` and `feature_names`, loaded into memory for repeated reading.
+        One empty row per session of the whole table is kept, so `latest` still knows which
+        session is the newest."""
+        wanted = self._frame.filter(
+            pl.col("symbol").is_in(list(symbols)),
+            pl.col("feature_name").is_in(list(feature_names)),
+        )
+        markers = (
+            self._frame.select("date", "as_of")
+            .unique()
+            .with_columns(
+                pl.lit("").alias("symbol"),
+                pl.lit("").alias("feature_name"),
+                pl.lit(None, dtype=pl.Float64).alias("value"),
+                pl.lit(FEATURE_VERSION).alias("version"),
+            )
+        )
+        columns = ["symbol", "date", "feature_name", "value", "version", "as_of"]
+        both = pl.concat([wanted.select(columns), markers.select(columns)])
+        return FeatureView(both.collect(engine="streaming"))
+
+    def replacing(self, rows: pl.DataFrame, feature_names: Collection[str]) -> FeatureView:
+        """This view with every row of `feature_names` replaced by `rows` (perturbation only).
+        Stays lazy: the stored table does not fit in memory."""
+        kept = self._frame.filter(~pl.col("feature_name").is_in(list(feature_names)))
+        return FeatureView(pl.concat([kept, rows.lazy().select(kept.collect_schema().names())]))
+
     def _known(
         self,
         asof: date | datetime,

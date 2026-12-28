@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -872,6 +873,132 @@ def features_build() -> None:
         f"{report.rows} rows, {report.symbols} symbols, {report.first_date}..{report.last_date}, "
         f"{time.perf_counter() - started:.1f}s"
     )
+
+
+def _market_data(data_dir: Path, name: str) -> Any:
+    """What a backtest of `name` may see: prices and features before the holdout, adjusted as of
+    the last research day, the point-in-time universe and the delisted list."""
+    from qp.data.corporate_actions import adjusted_prices, read_actions  # noqa: PLC0415
+    from qp.features.store import FeatureView  # noqa: PLC0415
+    from qp.validation import backtest as bt  # noqa: PLC0415
+
+    reference = data_dir / "reference"
+    history = pl.read_parquet(reference / "security_master" / "symbol_history.parquet")
+    etfs = sorted(allowed_etfs())
+    research = research_prices(data_dir).filter(pl.col("series").is_in(["EQ", "BE", "BZ"]))
+    sessions = research.select("date").unique().collect()["date"].to_list()
+    universe = None
+    if name == "nifty200_momentum":
+        universe = pl.read_parquet(reference / liquidity_universe.TABLE_NAME).filter(
+            pl.col("asof") < holdout_start()
+        )
+    else:
+        research = research.filter(pl.col("symbol").is_in(etfs))
+    raw = research.select(
+        "date", "symbol", "series", "open", "high", "low", "close", "volume", "turnover"
+    ).collect()
+    if raw.is_empty():
+        raise bt.BacktestError(f"no price rows before the holdout in {data_dir}")
+    adjusted = adjusted_prices(
+        raw,
+        read_actions(data_dir).filter(pl.col("ex_date") < holdout_start()),
+        max(sessions),
+        history if history.height else None,
+        keep_key=True,
+    )
+    if universe is not None:  # whole companies, so a renamed one keeps its history
+        ids = universe["security_id"].drop_nulls().unique()
+        names = universe["symbol"].unique()
+        adjusted = adjusted.filter(
+            pl.col("security_key").is_in(ids.implode())
+            | pl.col("symbol").is_in(names.implode())
+            | pl.col("symbol").is_in(etfs)
+        )
+    return bt.market_data(
+        adjusted,
+        FeatureView.open(data_dir),
+        sessions,
+        universe=universe,
+        delisted=_delisted(data_dir),
+    )
+
+
+def _delisted(data_dir: Path) -> Any:
+    """`day` to the securities known on that day to be delisted or merged."""
+    folder = data_dir / "reference" / "security_master"
+    if not (folder / "securities.parquet").is_file():
+        return None
+    master = security_master.Master(
+        securities=pl.read_parquet(folder / "securities.parquet"),
+        symbol_history=pl.read_parquet(folder / "symbol_history.parquet"),
+        name_history=pl.read_parquet(folder / "name_history.parquet"),
+        links=pl.DataFrame(),
+        unresolved=pl.DataFrame(),
+        stats={},
+        component={},
+    )
+
+    def on(day: date) -> frozenset[str]:
+        known = security_master.securities_as_of(master, day)
+        gone = known.filter(pl.col("status").is_in(["delisted", "merged"]))
+        return frozenset(gone["security_id"].to_list())
+
+    return on
+
+
+@app.command("validate")
+def validate_strategy(
+    strategy: Annotated[str, typer.Argument(help="Strategy name in config/strategies.yaml.")],
+    capital: Annotated[
+        int, typer.Option(help="Starting rupees (default: capital.max_live_capital_inr).")
+    ] = 0,
+    out: Annotated[str, typer.Option(help="Folder for tearsheet.json and tearsheet.html.")] = "",
+) -> None:
+    """The backtest gate (P1-03): walk-forward with costs and tax against Nifty 50 TRI. Exit code
+    0 only if every gate passes, 2 if passes rest mostly on assumed rates, else 1."""
+    from qp.coverage import SurvivorOnlyError, require_full  # noqa: PLC0415
+    from qp.validation import backtest as bt  # noqa: PLC0415
+    from qp.validation import tearsheet  # noqa: PLC0415
+    from qp.validation.benchmark import BenchmarkError, load_tri  # noqa: PLC0415
+    from qp.validation.validate import validate  # noqa: PLC0415
+
+    data_dir = _data_dir()
+    experiment = f"validate {strategy}"
+    if strategy not in bt.STRATEGIES:
+        typer.echo(f"FAILED: unknown strategy; known: {sorted(bt.STRATEGIES)}", err=True)
+        raise typer.Exit(1)
+    try:
+        coverage = liquidity_universe.store_coverage(data_dir)
+        require_full(coverage, experiment)
+        data = _market_data(data_dir, strategy)
+        benchmark, note = None, ""
+        try:
+            benchmark = load_tri(data_dir)
+        except BenchmarkError as error:
+            note = str(error)
+        report = validate(
+            strategy,
+            data,
+            coverage=coverage,
+            benchmark=benchmark,
+            benchmark_note=note,
+            capital=Decimal(capital) if capital else None,
+        )
+    except (SurvivorOnlyError, bt.BacktestError, bt.HoldoutLeakError) as error:
+        typer.echo(f"REFUSED: {error}", err=True)
+        raise typer.Exit(1) from error
+    except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    stamp = datetime.now(IST).strftime("%Y%m%d-%H%M%S")
+    folder = Path(out) if out else data_dir / "reports" / "validation" / f"{strategy}-{stamp}"
+    _, html_file = tearsheet.write(report, folder)
+    for gate in report.gates:
+        typer.echo(f"{gate.status}  {gate.name}: {gate.detail}")
+        if gate.stressed:
+            typer.echo(f"      at 0.50% brokerage before 2019-10-01: {gate.stressed}")
+    typer.echo(f"tear sheet: {html_file}")
+    raise typer.Exit(report.exit_code)
 
 
 @data_app.command("nse-clear")

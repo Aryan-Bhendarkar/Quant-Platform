@@ -62,7 +62,7 @@ time maps onto this.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 
 import polars as pl
@@ -111,9 +111,18 @@ def _is_jump(ratio: pl.Expr) -> pl.Expr:
     return (((ratio - 1).abs() > MOVE_THRESHOLD) & clean) | extreme
 
 
-def compute_wide(adjusted: pl.DataFrame, sessions: Iterable[date] | None = None) -> pl.DataFrame:
+def compute_wide(
+    adjusted: pl.DataFrame,
+    sessions: Iterable[date] | None = None,
+    windows: Mapping[str, int] | None = None,
+) -> pl.DataFrame:
     """One row per security and (EQ) date, one column per feature (null in warm-up, and where the
-    window spans too many missing `sessions` or an unexplained jump)."""
+    window spans too many missing `sessions` or an unexplained jump).
+
+    `windows` is for the parameter perturbation of the validation harness only: it overrides the
+    length, in sessions, of `ret_<m>`, `ret_<m>_skip1`, `ma200_dist` or (key `skip`) the skipped
+    month, while the column keeps its name. A stored table is never built with it."""
+    windows = windows or {}
     keyed = adjusted.with_columns(
         (pl.col("security_key") if "security_key" in adjusted.columns else pl.col("symbol"))
         .cast(pl.String)
@@ -166,18 +175,22 @@ def compute_wide(adjusted: pl.DataFrame, sessions: Iterable[date] | None = None)
     ann = math.sqrt(TRADING_DAYS_A_YEAR)
     exprs: list[pl.Expr] = []
     for label, n in _RET.items():
-        ret = close / close.shift(n).over("_key") - 1
-        exprs.append(pl.when(usable(n, n)).then(ret).alias(f"ret_{label}"))
+        m = windows.get(f"ret_{label}", n)
+        ret = close / close.shift(m).over("_key") - 1
+        exprs.append(pl.when(usable(m, m)).then(ret).alias(f"ret_{label}"))
         if label != "1m":
-            skip = close.shift(MONTH).over("_key") / close.shift(n).over("_key") - 1
-            exprs.append(pl.when(usable(n, n, MONTH)).then(skip).alias(f"ret_{label}_skip1"))
+            m = windows.get(f"ret_{label}_skip1", n)
+            gap = windows.get("skip", MONTH)
+            skip = close.shift(gap).over("_key") / close.shift(m).over("_key") - 1
+            exprs.append(pl.when(usable(m, m, gap)).then(skip).alias(f"ret_{label}_skip1"))
     for n in (20, 60):  # n returns: n + 1 closes
         vol = log_ret.rolling_std(n, min_samples=n).over("_key") * ann
         exprs.append(pl.when(usable(n, n)).then(vol).alias(f"vol_{n}d"))
-    ma_dist = close / close.rolling_mean(200, min_samples=200).over("_key") - 1
+    ma = windows.get("ma200_dist", 200)
+    ma_dist = close / close.rolling_mean(ma, min_samples=ma).over("_key") - 1
     adv = pl.col("turnover").rolling_mean(20, min_samples=20).over("_key")
     exprs += [
-        pl.when(usable(200, 199)).then(ma_dist).alias("ma200_dist"),
+        pl.when(usable(ma, ma - 1)).then(ma_dist).alias("ma200_dist"),
         pl.when(usable(20, 19, price=False)).then(adv).alias("adv_20d"),
     ]
     return frame.with_columns(exprs).filter("_eq").select("symbol", "date", *FEATURE_NAMES)
@@ -200,7 +213,9 @@ def to_long(wide: pl.DataFrame) -> pl.DataFrame:
 
 
 def compute_features(
-    adjusted: pl.DataFrame, sessions: Iterable[date] | None = None
+    adjusted: pl.DataFrame,
+    sessions: Iterable[date] | None = None,
+    windows: Mapping[str, int] | None = None,
 ) -> pl.DataFrame:
-    """The long feature table for an adjusted price frame."""
-    return to_long(compute_wide(adjusted, sessions))
+    """The long feature table for an adjusted price frame (`windows`: see `compute_wide`)."""
+    return to_long(compute_wide(adjusted, sessions, windows))

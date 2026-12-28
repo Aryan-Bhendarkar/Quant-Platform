@@ -1,0 +1,724 @@
+"""PROTECTED. The point-in-time backtest every strategy goes through (P1-03).
+
+It drives the live code: `Strategy.evaluate`, `qp.decision.portfolio.construct` (basket sleeve) or
+`qp.decision.sleeve.switch_target` (one-ETF sleeve), and `qp.decision.stops`. Per session, in order:
+
+1. splits and bonuses rescale the held quantity, entry price and stop;
+2. orders decided at the previous close fill at this open: sells, then tax due, then buys (never
+   more than the cash held). A name with no price today loses its order, like an expired AMO;
+3. disaster stops are checked on lots bought before today;
+4. the book is marked at the close;
+5. on a rebalance session the strategy is asked; while the turnover limit still binds, the same
+   signals are worked every following session.
+
+Every fill pays `qp.validation.costs.charges()` and slippage, topped up to
+`costs.conservative_total_per_side` of its value (spec section 15), plus the DP charge per ISIN
+sold a day. Capital-gains tax is computed per financial year on the closed lots (first in, first
+out) and paid at the start of the next one. The last session sells the book at its close.
+
+Not modelled: dividends (none are credited), tax on non-equity funds (reported, see
+`untaxed_gain`), the 2% limit-price band on live orders, and interest on cash.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+from bisect import bisect_right
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import yaml
+
+from qp.coverage import Coverage, require_full
+from qp.decision.portfolio import RISK_LIMITS_FILE, Holding, PortfolioConfig, construct
+from qp.decision.sleeve import reached, switch_target
+from qp.decision.stops import average_true_range, disaster_stop_price, stop_fill_price
+from qp.features.compute import known_after
+from qp.features.store import FeatureView
+from qp.strategies.base import SIGNAL_SCHEMA
+from qp.strategies.index_trend_filter import IndexTrendFilter
+from qp.strategies.nifty200_momentum import Nifty200Momentum
+from qp.validation import costs
+from qp.validation.holdout import holdout_start
+
+SEGMENT = "NSE_EQ_DELIVERY"
+VALIDATION_FILE = Path(__file__).resolve().parents[3] / "config" / "validation.yaml"
+# The cost table has no STT before this date (ADR 0019): nothing is priced earlier.
+COSTS_FROM = date(2005, 9, 20)
+STRESS_PERCENT = 0.5  # brokerage a side before STRESS_UNTIL (ticket P1-03, ADR 0019)
+STRESS_UNTIL = date(2019, 10, 1)
+GRANDFATHER_CLOSE = date(2018, 1, 31)
+_GRANDFATHER_BOUGHT_BEFORE = date(2018, 2, 1)
+_GRANDFATHER_SOLD_FROM = date(2018, 4, 1)
+MAX_STALE = timedelta(days=10)
+_WINDOW = 300  # sessions of prices handed to construct (its covariance uses 252)
+_PAISA = Decimal("0.01")
+_ZERO = Decimal("0")
+_APRIL = 4  # the financial year starts on 1 April
+_DUST = 1e-9  # weights below this are floating-point noise
+_TWO = 2  # the fewest points that make a curve
+
+STRATEGIES: dict[str, Callable[[], Any]] = {
+    "index_trend_filter": IndexTrendFilter,
+    "nifty200_momentum": Nifty200Momentum,
+}
+_BASKETS = ("nifty200_momentum",)
+
+
+class HoldoutLeakError(Exception):
+    """A row or date on or after `holdout.start` reached the backtest."""
+
+
+class BacktestError(Exception):
+    """The backtest cannot be run on what it was given."""
+
+
+@dataclass(frozen=True)
+class Bar:
+    symbol: str
+    open: float
+    high: float
+    low: float
+    close: float
+    adj_close: float
+    adj_factor: float
+
+
+@dataclass(frozen=True)
+class MarketData:
+    """Everything a run may see. Build it with `market_data`, which checks the holdout."""
+
+    prices: pl.DataFrame
+    features: FeatureView
+    sessions: list[date]
+    universe: pl.DataFrame | None
+    delisted: Callable[[date], frozenset[str]]
+    bars: dict[str, dict[date, Bar]]
+    days: dict[str, list[date]]
+    keys: dict[tuple[str, date], str]
+
+
+def _refuse(last: object, what: str) -> None:
+    if isinstance(last, date) and last >= holdout_start():
+        raise HoldoutLeakError(
+            f"{what} reach {last}, on or after holdout.start {holdout_start()} (CLAUDE.md rule 5)"
+        )
+
+
+def market_data(
+    prices: pl.DataFrame,
+    features: FeatureView,
+    sessions: list[date],
+    *,
+    universe: pl.DataFrame | None = None,
+    delisted: Callable[[date], frozenset[str]] | None = None,
+) -> MarketData:
+    """`prices`: date, symbol, series, open, high, low, close, adj_close, adj_factor, turnover and
+    optionally security_key (the company) and price_break. `sessions`: every day the market traded.
+    `universe`: asof, as_of, symbol, coverage and optionally security_id. `delisted(day)`: the
+    keys known on `day` to be delisted or merged. Raises `HoldoutLeakError` rather than filter."""
+    _refuse(prices["date"].max(), "prices")
+    _refuse(max(sessions, default=None), "sessions")
+    _refuse(features.newest_date(), "features")
+    if universe is not None:
+        _refuse(universe["asof"].max(), "universe rows")
+    funds = list(costs.CostsConfig.load().etf_instruments)
+    company = pl.col("security_key") if "security_key" in prices.columns else pl.col("symbol")
+    frame = (
+        prices.with_columns(
+            pl.when(pl.col("symbol").is_in(funds))
+            .then(pl.col("symbol"))
+            .otherwise(company)
+            .alias("key"),
+            (pl.col("series") == "EQ").alias("_eq"),
+        )
+        .sort("key", "date", "_eq", "turnover", descending=[False, False, True, True])
+        .unique(["key", "date"], keep="first", maintain_order=True)
+        .drop("_eq")
+    )
+    bars: dict[str, dict[date, Bar]] = {}
+    keys: dict[tuple[str, date], str] = {}
+    columns = ("key", "date", "symbol", "open", "high", "low", "close", "adj_close", "adj_factor")
+    for key, day, symbol, *values in frame.select(columns).iter_rows():
+        bars.setdefault(key, {})[day] = Bar(symbol, *values)
+        keys[symbol, day] = key
+    return MarketData(
+        prices=frame,
+        features=features,
+        sessions=sorted(set(sessions)),
+        universe=universe,
+        delisted=delisted or (lambda _day: frozenset()),
+        bars=bars,
+        days={key: sorted(by_day) for key, by_day in bars.items()},
+        keys=keys,
+    )
+
+
+@dataclass(frozen=True)
+class Fill:
+    date: date
+    symbol: str
+    side: str
+    qty: int
+    price: Decimal  # slippage included
+    charges: costs.Charges
+    slippage: Decimal
+    top_up: Decimal  # up to conservative_total_per_side
+    reason: str
+
+    @property
+    def turnover(self) -> Decimal:
+        return self.price * self.qty
+
+
+@dataclass
+class BacktestRun:
+    strategy: str
+    coverage: Coverage
+    experiment: str
+    capital: Decimal
+    equity: list[tuple[date, float]] = field(default_factory=list)
+    fills: list[Fill] = field(default_factory=list)
+    settlements: list[tuple[date, costs.SettlementCharges]] = field(default_factory=list)
+    trades: list[costs.Trade] = field(default_factory=list)
+    taxes: dict[str, costs.TaxResult] = field(default_factory=dict)
+    tax_paid: Decimal = _ZERO
+    untaxed_gain: Decimal = _ZERO  # realised in funds whose tax is not modelled
+    written_off: Decimal = _ZERO  # held names with no price left, counted as worth nothing
+    min_cash: Decimal = _ZERO
+    notes: Counter[str] = field(default_factory=Counter)
+
+
+@dataclass
+class _Lot:
+    qty: int
+    price: Decimal
+    day: date
+
+
+@dataclass
+class _Position:
+    symbol: str
+    lots: list[_Lot]
+    factor: float  # adj_factor of the price basis the lots are in
+    close: float
+    seen: date
+    stop: float | None = None
+
+    @property
+    def qty(self) -> int:
+        return sum(lot.qty for lot in self.lots)
+
+    @property
+    def value(self) -> Decimal:
+        return _money(self.close) * self.qty
+
+
+def _money(value: float) -> Decimal:
+    return Decimal(str(round(value, 4)))
+
+
+def _paisa(value: Decimal) -> Decimal:
+    return value.quantize(_PAISA, rounding=ROUND_HALF_UP)
+
+
+def _fy(day: date) -> str:
+    first = day.year if day.month >= _APRIL else day.year - 1
+    return f"{first}-{str(first + 1)[-2:]}"
+
+
+def stressed_costs(config: costs.CostsConfig) -> costs.CostsConfig:
+    """`config` with 0.50% brokerage a side before 2019-10-01 (ADR 0019's rejected high case)."""
+    stress = {
+        "effective_from": date(2005, 1, 1),
+        "model": "percent_capped",
+        "percent_of_turnover": STRESS_PERCENT,
+        "cap_per_order_inr": 10**12,
+        "min_per_order_inr": 5,
+        "verification": "assumed",
+    }
+    segments = {}
+    for name, tables in config.segments.items():
+        later = [
+            b
+            for b in tables["brokerage"]
+            if date.fromisoformat(str(b["effective_from"])) >= STRESS_UNTIL
+        ]
+        segments[name] = {**tables, "brokerage": [stress, *later]}
+    return dataclasses.replace(config, segments=segments)
+
+
+def cost_rates() -> tuple[Decimal, Decimal]:
+    """(slippage, minimum total) per side, from `config/validation.yaml`."""
+    raw = yaml.safe_load(VALIDATION_FILE.read_text(encoding="utf-8"))["costs"]
+    return Decimal(str(raw["slippage_per_side"])), Decimal(str(raw["conservative_total_per_side"]))
+
+
+class _Book:
+    """Cash, lots and the ledger of one run."""
+
+    def __init__(self, run: BacktestRun, data: MarketData, config: costs.CostsConfig) -> None:
+        self.run, self.data, self.config = run, data, config
+        self.cash = run.capital
+        self.held: dict[str, _Position] = {}
+        self.liability = _ZERO
+        self.slip, self.floor = cost_rates()
+        self._sold_today: set[str] = set()
+        self._day: date | None = None
+        stop = yaml.safe_load(RISK_LIMITS_FILE.read_text(encoding="utf-8"))["disaster_stop"]
+        self.stops_on = bool(stop["enabled"])
+        self.atr_days = int(stop["atr_days"])
+        self.stop_rule = {
+            "atr_multiple": float(stop["atr_multiple"]),
+            "min_distance": float(stop["min_distance"]),
+            "max_distance": float(stop["max_distance"]),
+        }
+
+    def start_day(self, day: date) -> None:
+        self._day, self._sold_today = day, set()
+        for key, position in self.held.items():
+            bar = self.data.bars[key].get(day)
+            if bar is None:
+                continue
+            position.symbol = bar.symbol
+            ratio = bar.adj_factor / position.factor
+            if not math.isclose(ratio, 1.0, rel_tol=1e-9):
+                self._split(position, ratio, bar)
+
+    def _split(self, position: _Position, ratio: float, bar: Bar) -> None:
+        exact = Decimal(str(round(ratio, 10)))
+        for lot in position.lots:
+            shares = lot.qty * exact
+            lot.qty = int(shares)
+            self.cash += _paisa((shares - lot.qty) * _money(bar.open))  # fraction, paid in cash
+            lot.price /= exact
+        position.lots = [lot for lot in position.lots if lot.qty > 0]
+        position.factor = bar.adj_factor
+        position.close = position.close / ratio
+        if position.stop is not None:
+            position.stop /= ratio
+
+    def _cost(  # noqa: PLR0917 (one order's facts)
+        self, side: costs.Side, symbol: str, qty: int, price: Decimal, raw: Decimal, day: date
+    ) -> tuple[costs.Charges, Decimal, Decimal]:
+        kind: costs.Instrument = (
+            costs.etf_instrument(symbol, self.config)
+            if symbol in self.config.etf_instruments
+            else "share"
+        )
+        charged = costs.charges(
+            side, qty, price, SEGMENT, day, self.config, instrument=kind, symbol=symbol
+        )
+        if charged.total <= 0:
+            raise BacktestError(f"{symbol} on {day}: a fill without charges")
+        slippage = _paisa(abs(price - raw) * qty)
+        top_up = max(_ZERO, _paisa(self.floor * price * qty - charged.total - slippage))
+        return charged, slippage, top_up
+
+    def buy(self, key: str, qty: int, day: date, reason: str) -> None:
+        bar = self.data.bars[key].get(day)
+        if bar is None or bar.open <= 0:
+            self.run.notes["order_expired_no_price"] += 1
+            return
+        raw = _money(bar.open)
+        price = _money(bar.open * (1 + float(self.slip)))
+        qty = min(qty, int(self.cash / (price * (1 + self.floor))))
+        while qty > 0:
+            charged, slippage, top_up = self._cost("buy", bar.symbol, qty, price, raw, day)
+            total = price * qty + charged.total + top_up
+            if total <= self.cash:
+                break
+            qty -= 1
+        if qty <= 0:
+            return
+        self.cash -= total
+        self.run.fills.append(
+            Fill(day, bar.symbol, "buy", qty, price, charged, slippage, top_up, reason)
+        )
+        position = self.held.get(key)
+        if position is None:
+            position = self.held[key] = _Position(bar.symbol, [], bar.adj_factor, bar.close, day)
+        position.lots.append(_Lot(qty, price, day))
+
+    def sell(self, key: str, qty: int, day: date, level: float, reason: str) -> None:
+        """Sell up to `qty` of the lots bought before `day`, at `level` less slippage."""
+        position = self.held[key]
+        bar = self.data.bars[key][day]
+        qty = min(qty, sum(lot.qty for lot in position.lots if lot.day < day))
+        if qty <= 0:
+            return
+        raw = _money(level)
+        price = _money(level * (1 - float(self.slip)))
+        charged, slippage, top_up = self._cost("sell", bar.symbol, qty, price, raw, day)
+        self.cash += price * qty - charged.total - top_up
+        self.run.fills.append(
+            Fill(day, bar.symbol, "sell", qty, price, charged, slippage, top_up, reason)
+        )
+        if key not in self._sold_today:
+            self._sold_today.add(key)
+            settled = costs.settlement_charges(1, day, config=self.config)
+            self.run.settlements.append((day, settled))
+            self.cash -= settled.total
+        left = qty
+        while left:
+            lot = position.lots[0]
+            used = min(lot.qty, left)
+            self._close(key, bar, lot, used, price, day)
+            lot.qty -= used
+            left -= used
+            if lot.qty == 0:
+                position.lots.pop(0)
+        if not position.lots:
+            del self.held[key]
+
+    def _close(  # noqa: PLR0917 (one sale's facts)
+        self, key: str, bar: Bar, lot: _Lot, qty: int, price: Decimal, day: date
+    ) -> None:
+        instrument: costs.Instrument = "share"
+        if bar.symbol in self.config.etf_instruments:
+            instrument = costs.etf_instrument(bar.symbol, self.config)
+        if instrument == "other_fund_unit":
+            self.run.untaxed_gain += (price - lot.price) * qty
+            return
+        close_2018 = None
+        if lot.day < _GRANDFATHER_BOUGHT_BEFORE and day >= _GRANDFATHER_SOLD_FROM:
+            days = self.data.days[key]
+            found = bisect_right(days, GRANDFATHER_CLOSE)
+            if found:
+                then = self.data.bars[key][days[found - 1]]
+                close_2018 = _money(then.adj_close / bar.adj_factor)
+        self.run.trades.append(
+            costs.Trade(bar.symbol, lot.day, day, qty, lot.price, price, instrument, close_2018)
+        )
+
+    def assess_tax(self, fy: str) -> None:
+        """Add the tax on the sales of financial year `fy` to what is owed."""
+        sales = [t for t in self.run.trades if _fy(t.sell_date) == fy]
+        for name, result in costs.tax(sales, self.config).items():
+            self.run.taxes[name] = result
+            self.liability += result.total_tax_with_cess
+
+    def pay_tax(self, day: date) -> set[str]:
+        """Pay what is owed, selling a slice of everything if the cash does not cover it.
+        Returns the keys sold."""
+        sold: set[str] = set()
+        if self.liability <= 0:
+            return sold
+        short = self.liability - self.cash
+        if short > 0:
+            open_value = {
+                key: _money(bar.open) * position.qty
+                for key, position in self.held.items()
+                if (bar := self.data.bars[key].get(day)) is not None
+            }
+            total = sum(open_value.values(), _ZERO)
+            if total > 0:
+                share = min(Decimal(1), short * Decimal("1.02") / total)
+                for key in sorted(open_value):
+                    qty = math.ceil(self.held[key].qty * share)
+                    self.sell(key, qty, day, self.data.bars[key][day].open, "tax")
+                    sold.add(key)
+        paid = min(self.liability, max(self.cash, _ZERO))
+        self.cash -= paid
+        self.liability -= paid
+        self.run.tax_paid += paid
+        return sold
+
+    def check_stops(self, day: date) -> bool:
+        fired = False
+        for key in sorted(self.held):
+            position, bar = self.held[key], self.data.bars[key].get(day)
+            if bar is None or position.stop is None:
+                continue
+            try:
+                level = stop_fill_price(bar.open, bar.low, position.stop)
+            except ValueError:
+                self.run.notes["bad_bar_stop_unchecked"] += 1
+                continue
+            if level is not None:
+                self.sell(key, position.qty, day, level, "stop")
+                fired = True
+        return fired
+
+    def mark(self, day: date) -> None:
+        for key, position in list(self.held.items()):
+            bar = self.data.bars[key].get(day)
+            if bar is not None:
+                position.close, position.seen = bar.close, day
+                if self.stops_on and any(lot.day == day for lot in position.lots):
+                    self._set_stop(key, position, bar, day)
+            elif day - position.seen > MAX_STALE and key in self.data.delisted(day):
+                self.write_off(key)
+
+    def _set_stop(self, key: str, position: _Position, bar: Bar, day: date) -> None:
+        days = self.data.days[key]
+        end = bisect_right(days, day)
+        window = [self.data.bars[key][d] for d in days[max(0, end - self.atr_days - 1) : end]]
+        frame = pl.DataFrame(
+            {
+                "date": days[max(0, end - self.atr_days - 1) : end],
+                "high": [b.high * b.adj_factor for b in window],
+                "low": [b.low * b.adj_factor for b in window],
+                "close": [b.close * b.adj_factor for b in window],
+            }
+        )
+        try:
+            atr = average_true_range(frame, self.atr_days)
+        except ValueError:
+            atr = None
+        if atr is None:
+            self.run.notes["no_stop_no_atr"] += 1
+            position.stop = None
+            return
+        entry = float(sum(lot.price * lot.qty for lot in position.lots) / position.qty)
+        position.stop = disaster_stop_price(entry, atr / bar.adj_factor, **self.stop_rule)
+
+    def write_off(self, key: str) -> None:
+        self.run.written_off += self.held.pop(key).value
+        self.run.notes["written_off_no_price"] += 1
+
+    def equity(self) -> Decimal:
+        held = sum((p.value for p in self.held.values()), _ZERO)
+        return self.cash + held - self.liability
+
+    def liquidate(self, day: date) -> None:
+        for key in sorted(self.held):
+            position = self.held[key]
+            if day in self.data.bars[key]:
+                self.sell(key, position.qty, day, self.data.bars[key][day].close, "final")
+            elif day - position.seen > MAX_STALE:
+                self.write_off(key)
+        self.assess_tax(_fy(day))
+        paid = min(self.liability, max(self.cash, _ZERO))
+        self.cash -= paid
+        self.liability -= paid
+        self.run.tax_paid += paid
+
+
+class _Decider:
+    """Asks the strategy and turns its answer into orders for the next open."""
+
+    def __init__(self, strategy: Any, data: MarketData, book: _Book) -> None:
+        self.strategy, self.data, self.book = strategy, data, book
+        self.basket = strategy.name in _BASKETS
+        self.config = PortfolioConfig.load()
+        self.signals: pl.DataFrame | None = None  # still being worked
+        self.has_viewed = False
+
+    def due(self, day: date, following: date) -> bool:
+        if self.strategy.rebalance == "weekly":
+            return day.isocalendar()[:2] != following.isocalendar()[:2]
+        if self.strategy.rebalance == "monthly":
+            return (day.year, day.month) != (following.year, following.month)
+        raise BacktestError(f"unknown rebalance {self.strategy.rebalance!r}")
+
+    def _universe(self, day: date) -> list[str]:
+        if not self.basket:
+            return list(self.strategy.symbols)
+        table = self.data.universe
+        assert table is not None  # checked before the run
+        known = table.filter(pl.col("as_of") <= day)
+        if known.is_empty():
+            return []  # before the first table: the strategy has no view
+        rows = known.filter(pl.col("asof") == known["asof"].max())
+        names = []
+        for row in rows.iter_rows(named=True):
+            bar = self.data.bars.get(row.get("security_id") or row["symbol"], {}).get(day)
+            names.append(bar.symbol if bar else str(row["symbol"]))
+        return names
+
+    def orders(self, day: date, following: date) -> list[tuple[str, int]]:
+        """(key, signed quantity), decided on the close of `day` for the open of `following`."""
+        if self.due(day, following):
+            result = self.strategy.evaluate(
+                known_after(day), self._universe(day), self.data.features
+            )
+            if result.no_view is not None:
+                self.book.run.notes[f"no_view:{result.no_view.reason}"] += 1
+            else:
+                self.has_viewed = True
+            self.signals = result.signals
+        if self.signals is None:
+            return []
+        equity = float(self.book.equity())
+        if equity <= 0:
+            return []
+        current = {k: float(p.value) / equity for k, p in self.book.held.items()}
+        target, more = self._target(day, following, current)
+        if not more:
+            self.signals = None
+        orders = []
+        for key in sorted(set(target) | set(current)):
+            bar = self.data.bars[key].get(day)
+            wanted, now = target.get(key, 0.0), current.get(key, 0.0)
+            if bar is None or abs(wanted - now) <= _DUST:
+                continue
+            if wanted <= _DUST:
+                orders.append((key, -self.book.held[key].qty))
+                continue
+            qty = int((wanted - now) * equity / bar.close)
+            if qty:
+                orders.append((key, qty))
+        return orders
+
+    def _target(
+        self, day: date, following: date, current: Mapping[str, float]
+    ) -> tuple[Mapping[str, float], bool]:
+        """Target weights by key, and whether the same signals must be worked again."""
+        assert self.signals is not None
+        if not self.basket:
+            chosen = self.signals.filter(pl.col("score") == 1.0)["symbol"].to_list()
+            if not chosen:  # no view: keep what is held
+                return dict(current), False
+            target = switch_target(
+                current,
+                chosen[0],
+                max_turnover=self.config.max_turnover,
+                min_resize=self.config.min_resize_weight,
+            )
+            return target, not reached(target, chosen[0], min_resize=self.config.min_resize_weight)
+        return self._basket_target(day, following, current)
+
+    def _basket_target(
+        self, day: date, following: date, current: Mapping[str, float]
+    ) -> tuple[Mapping[str, float], bool]:
+        assert self.signals is not None
+        rows = [
+            {**row, "symbol": self.data.keys.get((row["symbol"], day), row["symbol"])}
+            for row in self.signals.iter_rows(named=True)
+        ]
+        signals = pl.DataFrame(rows, schema=SIGNAL_SCHEMA)
+        names = sorted(set(signals["symbol"].to_list()) | set(current))
+        sessions = self.data.sessions
+        first = sessions[max(0, bisect_right(sessions, day) - _WINDOW)]
+        prices = self.data.prices.filter(
+            pl.col("key").is_in(names), pl.col("date").is_between(first, day)
+        ).select(pl.col("key").alias("symbol"), "date", "adj_close")
+        holdings = {}
+        for key, share in current.items():
+            position = self.book.held[key]
+            cost = sum(lot.price * lot.qty for lot in position.lots) / position.qty
+            gain = position.close / float(cost) - 1
+            holdings[key] = Holding(share, position.lots[0].day, gain)
+        portfolio = construct(
+            known_after(day),
+            following,
+            signals,
+            prices,
+            {},  # no sector data is held: construct caps the whole basket (30%)
+            holdings,
+            last_session=day,
+            delisted=self.data.delisted(day),
+            config=self.config,
+        )
+        for warning in portfolio.warnings:
+            self.book.run.notes[f"construct:{warning.split(':')[0]}"] += 1
+        return portfolio.weights, "turnover_limited" in portfolio.warnings
+
+
+def _check_coverage(data: MarketData, name: str, experiment: str) -> None:
+    if name not in _BASKETS:
+        return
+    if data.universe is None or data.universe.is_empty():
+        raise BacktestError(f"{name} needs a point-in-time universe table")
+    for stamp in data.universe["coverage"].unique().to_list():
+        require_full(stamp, f"{experiment} (universe table)")
+
+
+def backtest(
+    name: str,
+    data: MarketData,
+    *,
+    coverage: Coverage | str,
+    experiment: str,
+    strategy: Any = None,
+    config: costs.CostsConfig | None = None,
+    capital: Decimal | None = None,
+) -> BacktestRun:
+    """Run strategy `name` over `data`. `coverage` has no default: anything but `full` raises
+    `SurvivorOnlyError` before a return is computed."""
+    require_full(coverage, experiment)
+    _check_coverage(data, name, experiment)
+    if name not in STRATEGIES:
+        raise BacktestError(f"unknown strategy {name!r}; known: {sorted(STRATEGIES)}")
+    if capital is None:
+        limits = yaml.safe_load(RISK_LIMITS_FILE.read_text(encoding="utf-8"))
+        capital = Decimal(str(limits["capital"]["max_live_capital_inr"]))
+    run = BacktestRun(name, Coverage(coverage), experiment, capital)
+    _simulate(run, data, strategy or STRATEGIES[name](), config or costs.CostsConfig.load())
+    return run
+
+
+def _simulate(run: BacktestRun, data: MarketData, strategy: Any, config: costs.CostsConfig) -> None:
+    sessions = [d for d in data.sessions if d >= COSTS_FROM]
+    if len(sessions) < _TWO:
+        raise BacktestError("fewer than two sessions from the start of the cost table")
+    book = _Book(run, data, config)
+    decider = _Decider(strategy, loaded(data, strategy), book)
+    orders: list[tuple[str, int]] = []
+    previous: date | None = None
+    for index, day in enumerate(sessions):
+        book.start_day(day)
+        if previous is not None and _fy(previous) != _fy(day):
+            book.assess_tax(_fy(previous))
+        _fill(book, orders, day)
+        if book.check_stops(day):
+            decider.signals = None  # not bought back before the next rebalance
+        orders = []
+        last = index == len(sessions) - 1
+        if last:
+            book.liquidate(day)
+        else:
+            book.mark(day)
+            orders = decider.orders(day, sessions[index + 1])
+        run.min_cash = min(run.min_cash, book.cash)
+        if decider.has_viewed:
+            run.equity.append((day, float(book.equity())))
+        previous = day
+    if len(run.equity) < _TWO:
+        raise BacktestError(f"{run.strategy} never had a view: {dict(run.notes)}")
+
+
+def _fill(book: _Book, orders: list[tuple[str, int]], day: date) -> None:
+    """Yesterday's orders at today's open: sells, then tax due, then buys."""
+    for key, qty in orders:
+        if qty < 0 and key in book.held:
+            bar = book.data.bars[key].get(day)
+            if bar is None or bar.open <= 0:
+                book.run.notes["order_expired_no_price"] += 1
+            else:
+                book.sell(key, -qty, day, bar.open, "rebalance")
+    taxed = book.pay_tax(day)
+    for key, qty in orders:
+        if qty > 0 and key not in taxed:
+            book.buy(key, qty, day, "rebalance")
+
+
+def loaded(data: MarketData, strategy: Any) -> MarketData:
+    """`data` with only the features this strategy reads, held in memory."""
+    if strategy.name in _BASKETS:
+        assert data.universe is not None
+        symbols = set(data.universe["symbol"].to_list()) | set(data.prices["symbol"].to_list())
+        symbols |= set(costs.CostsConfig.load().etf_instruments)
+    else:
+        symbols = set(strategy.symbols)
+    names = [
+        "ret_1m",
+        "ret_3m",
+        "ret_6m",
+        "ret_12m",
+        "ret_3m_skip1",
+        "ret_6m_skip1",
+        "ret_12m_skip1",
+        "vol_60d",
+        "ma200_dist",
+        "adv_20d",
+    ]
+    return dataclasses.replace(data, features=data.features.subset(symbols, names))
