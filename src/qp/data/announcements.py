@@ -21,6 +21,7 @@ from typing import Any, Final, Self
 import duckdb
 
 from qp.data.calendar import IST
+from qp.validation import guard
 
 log = logging.getLogger("qp.daily")
 
@@ -216,6 +217,7 @@ class NewsStore:
         with a filing still unread after a call for it (the call failed or skipped it) goes to the
         back with all its filings, the longest-waiting attempt first, so companies that always fail
         cannot hold up the queue, even when they file again."""
+        guard.require_operational("unread filings")
         cursor = self._con.execute(
             """
             with waiting as (
@@ -288,6 +290,8 @@ class NewsStore:
         """Research notes a decision at `moment` could have used: those already computed, whatever
         session they describe. Oldest session first. For live and paper use; research may not load
         holdout news."""
+        if moment.astimezone(IST).date() >= guard.holdout_start():
+            guard.require_operational("research_as_of")
         rows = self._con.execute(
             """
             select session, computed_at, body from research_notes
@@ -301,6 +305,8 @@ class NewsStore:
     def features_as_of(self, moment: datetime, prompt_version: str) -> list[dict[str, Any]]:
         """Features a decision at `moment` could have used: the filing was out and we had already
         read it. For live and paper use; research may not load holdout news."""
+        if moment.astimezone(IST).date() >= guard.holdout_start():
+            guard.require_operational("features_as_of")
         at = _utc(moment)
         rows = self._con.execute(
             """

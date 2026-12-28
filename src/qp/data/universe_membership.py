@@ -48,6 +48,7 @@ from qp.data.third_party import (
     _write_manifest,
     latest_download,
 )
+from qp.validation import guard
 
 SOURCE = "marketcalls"
 REPOSITORY = "github.com/marketcalls/india-index-pit-universe"
@@ -418,7 +419,10 @@ def universe(
     Days on or after `holdout.start` are refused unless `allow_holdout=True` (CLAUDE.md rule 5).
     Only live, paper and the daily run pass it; research code must not. The check comes first, so
     a refused day does not even read the table."""
-    if not allow_holdout:
+    if allow_holdout:
+        if day >= holdout_start(validation_config):
+            guard.require_operational(f"universe({day}, allow_holdout=True)")
+    elif not guard.opened():
         locked = holdout_start(validation_config)
         if day >= locked:
             raise UniverseError(

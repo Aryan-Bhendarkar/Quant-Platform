@@ -51,6 +51,7 @@ from qp.strategies.base import SIGNAL_SCHEMA
 from qp.strategies.index_trend_filter import IndexTrendFilter
 from qp.strategies.nifty200_momentum import Nifty200Momentum
 from qp.validation import costs
+from qp.validation.guard import research_end
 from qp.validation.holdout import holdout_start
 
 SEGMENT = "NSE_EQ_DELIVERY"
@@ -113,7 +114,7 @@ class MarketData:
 
 
 def _refuse(last: object, what: str) -> None:
-    if isinstance(last, date) and last >= holdout_start():
+    if isinstance(last, date) and last >= research_end():
         raise HoldoutLeakError(
             f"{what} reach {last}, on or after holdout.start {holdout_start()} (CLAUDE.md rule 5)"
         )
