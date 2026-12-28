@@ -47,6 +47,9 @@ UNCAPPED = (
     "src/qp/data/regulator_feeds.py",
     "pipelines/news.py",
     "src/qp/cli.py",
+    # P1-10: `qp status` and `qp report daily` check the latest closes (ADR 0024); operational,
+    # and they show no price and no return.
+    "src/qp/monitor/status.py",
     "src/qp/validation/holdout.py",
 )
 # The only names checked code may import from the data layer or the holdout module.
