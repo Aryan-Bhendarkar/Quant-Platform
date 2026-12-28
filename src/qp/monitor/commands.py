@@ -71,8 +71,9 @@ def _collect(now: datetime) -> tuple[Path, Snapshot]:
     except DataDirError as error:
         _echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
-    except (OSError, KeyError, ValueError) as error:
-        _echo(f"FAILED: the state cannot be read, treat as halted: {error}", err=True)
+    except Exception as error:  # its message could hold figures: the type only
+        why = type(error).__name__
+        _echo(f"FAILED: the state cannot be read, treat as halted: {why}", err=True)
         raise typer.Exit(1) from error
 
 

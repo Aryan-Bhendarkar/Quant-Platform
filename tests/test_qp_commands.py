@@ -345,7 +345,9 @@ def test_report_can_be_written_to_a_file(tmp_path: Path, monkeypatch: pytest.Mon
     assert code == 0, output
     text = out.read_text(encoding="utf-8")
     assert text.startswith("# qp daily report")
-    assert "detail of the run" in text
+    # text written by others is never repeated; the report says where to read it
+    assert "detail of the run" not in text
+    assert "logs/daily-2026-12-23.log" in text
 
 
 def test_an_unknown_calendar_year_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -506,7 +508,9 @@ def test_an_nse_block_is_shown_and_fails(
     code, output = _run(tmp_path, *args, monkeypatch=monkeypatch)
     assert code == 1, output
     # once as a problem, once in its own section
-    assert output.count(f"{name} requests are blocked: refused with 403") == 2
+    # once as a problem, once in its own section; the refusal's own words are not repeated
+    assert output.count(f"{name} requests are blocked") == 2
+    assert "refused with 403" not in output
     assert "none found" not in output
 
 
@@ -551,7 +555,89 @@ def test_a_switch_that_cannot_be_read_is_halted(
     monkeypatch.setattr(KillSwitch, "status", _raise(RuntimeError("boom")))
     code, output = _run(tmp_path, "status", monkeypatch=monkeypatch)
     assert code == 2, output
-    assert "HALTED (its state cannot be read: boom)" in output
+    assert "HALTED (its state cannot be read: RuntimeError)" in output
+    assert "boom" not in output
+
+
+# -- no text written elsewhere is repeated (it can hold prices) ------------------------------
+
+LEAKS = [
+    'BhavcopyError: unreadable value (conversion failed ["4,321"])',
+    "RuntimeError: differ (stored, NSE): {'ABC': {'close': (4321, 4400)}, 'DEF': 4,321}",
+    "ComputeError 4321",
+]
+
+
+@pytest.mark.parametrize("said", LEAKS)
+@pytest.mark.parametrize("args", BOTH)
+def test_run_and_step_details_are_not_repeated(
+    args: list[str], said: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    with State(tmp_path / "state.duckdb") as state:
+        state.start_run("r2", NOW + timedelta(minutes=1))
+        state.record_step("r2", LATEST, "market_data", "failed", said)
+        state.finish_run("r2", NOW + timedelta(minutes=2), "failed", f"{LATEST}: {said}")
+    code, output = _run(tmp_path, *args, monkeypatch=monkeypatch)
+    assert code == 1, output
+    assert "4321" not in output and "4,321" not in output and "4400" not in output
+    error = said.split(":", maxsplit=1)[0]
+    shown = f" ({error})" if error.endswith("Error") else ""
+    assert f"{LATEST} market_data: failed{shown}" in output
+    assert "logs/daily-2026-12-23.log" in output
+
+
+@pytest.mark.parametrize("args", BOTH)
+def test_the_reason_of_a_halt_is_not_repeated(
+    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    KillSwitch(tmp_path).trip("manual", "NIFTYBEES fell to 4,321", now=NOW)
+    code, output = _run(tmp_path, *args, monkeypatch=monkeypatch)
+    assert code == 2, output
+    assert "HALTED (manual" in output and "kill_switch.json" in output
+    assert "4,321" not in output
+
+
+@pytest.mark.parametrize(
+    ("name", "module", "clear"),
+    [("NSE", nse_web, "qp data nse-clear"), ("NSE MCP", nse_mcp, "qp data nse-mcp-clear")],
+)
+def test_a_block_says_when_and_how_to_see_it(
+    name: str, module: Any, clear: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    reason = "refused: price 4,321 at 2026-12-22T18:00:00+00:00; more"
+    monkeypatch.setattr(module, "block_reason", lambda _data_dir: reason)
+    code, output = _run(tmp_path, "status", monkeypatch=monkeypatch)
+    assert code == 1
+    assert f"{name} requests are blocked since 2026-12-22T18:00:00+00:00" in output
+    assert module.REFUSAL_STATE.as_posix() in output and clear in output
+    assert "4,321" not in output
+
+
+@pytest.mark.parametrize("args", BOTH)
+def test_an_error_reading_closes_shows_its_type_only(
+    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    monkeypatch.setattr(nse_mcp, "close_verification", _raise(ValueError('["4,321"]')))
+    code, output = _run(tmp_path, *args, monkeypatch=monkeypatch)
+    assert code == 1
+    assert "closes cannot be checked (ValueError)" in output
+    assert "4,321" not in output
+
+
+def test_an_unexpected_error_shows_its_type_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _healthy(tmp_path)
+    monkeypatch.setattr(nse_mcp, "read_status", _raise(TypeError("4,321")))
+    (tmp_path / "checks" / "nse_mcp").mkdir(parents=True)
+    (tmp_path / "checks" / "nse_mcp" / f"{LATEST}.json").write_text("{}", encoding="utf-8")
+    code, output = _run(tmp_path, "status", monkeypatch=monkeypatch)
+    assert code == 1
+    assert "TypeError" in output and "4,321" not in output
 
 
 def test_a_snapshot_is_halted_until_shown_otherwise() -> None:

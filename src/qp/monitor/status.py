@@ -1,8 +1,12 @@
 """What `qp status` and `qp report daily` say (ticket P1-10). Reads only, writes nothing.
 
 Fails closed: whatever is missing or unreadable is a problem, never a clean result. It is
-operational, not research, so it reads the latest sessions (close verification, ADR 0024). It
-shows no price and no return."""
+operational, not research, so it reads the latest sessions (close verification, ADR 0024).
+
+It shows no price and no return: what it shows of them is counts, verification reasons and symbol
+names. Text written elsewhere (run and step details, error messages, halt and refusal reasons) can
+hold figures, so none of it is repeated: only names, statuses, error types and times, with where
+to read the rest."""
 
 import re
 from collections.abc import Sequence
@@ -15,6 +19,7 @@ import duckdb
 from qp.data import nse_mcp, nse_web
 from qp.data.broker_jobs import daily_symbols
 from qp.data.calendar import CalendarError, NseCalendar
+from qp.risk.config import TRIGGERS
 from qp.risk.killswitch import KillSwitch
 
 SESSIONS_SHOWN = 5
@@ -44,24 +49,43 @@ class Snapshot:
         return 1 if self.problems else 0
 
 
-def _no_figures(text: str) -> str:
-    """Text written elsewhere (the run record, an error) with its figures taken out: a failed NSE
-    check records the closes that differed, and no price or return is shown here."""
-    return re.sub(r"\d+\.\d+", "#", re.sub(r"\{[^}]*\}?", "{not shown}", text))
+_ERROR_TYPE = re.compile(r"([A-Za-z_]\w*(?:Error|Exception)):")  # how a failed step is recorded
+_STAMP = re.compile(r"\bat (\d{4}-\d{2}-\d{2}T[\d:.]+(?:\+\d{2}:\d{2})?)")
+# the kill switch's own reasons, which hold nothing written by a caller
+_OWN_REASONS = (
+    "no kill switch state",
+    "kill switch state is unreadable",
+    "kill switch folder cannot be read",
+)
+
+
+def _error_type(detail: str) -> str:
+    found = _ERROR_TYPE.match(detail)
+    return f" ({found[1]})" if found else ""
+
+
+def _halt_reason(reason: str) -> str:
+    """The trigger, not what was said about it."""
+    trigger = reason.partition(":")[0]
+    if trigger in TRIGGERS:
+        return f"{trigger}; reason in kill_switch.json"
+    if reason in _OWN_REASONS:
+        return reason
+    return "see kill_switch.json and the halt markers"
 
 
 def _kill_switch(data_dir: Path, out: Snapshot) -> None:
     try:
         status = KillSwitch(data_dir).status()
     except Exception as error:  # whatever goes wrong, the answer is not "running"
-        out.kill = f"Kill switch: HALTED (its state cannot be read: {error})"
+        out.kill = f"Kill switch: HALTED (its state cannot be read: {type(error).__name__})"
         return
     out.halted = status.halted
     if not status.halted:
         out.kill = "Kill switch: not halted"
         return
     halt = f", halt id {status.halt_id}" if status.halt_id else ""
-    out.kill = f"Kill switch: HALTED ({status.reason}{halt}). Do not trade."
+    out.kill = f"Kill switch: HALTED ({_halt_reason(status.reason)}{halt}). Do not trade."
 
 
 def _last_run(data_dir: Path, out: Snapshot) -> tuple[bool, date | None]:
@@ -73,7 +97,7 @@ def _last_run(data_dir: Path, out: Snapshot) -> tuple[bool, date | None]:
     try:
         with duckdb.connect(str(path), read_only=True) as con:
             run = con.execute(
-                "select run_id, status, started_at, ended_at, detail from runs "
+                "select run_id, status, started_at, ended_at from runs "
                 "order by started_at desc limit 1"
             ).fetchone()
             done = con.execute("select max(session) from completed_sessions").fetchone()
@@ -92,19 +116,17 @@ def _last_run(data_dir: Path, out: Snapshot) -> tuple[bool, date | None]:
                 "where s.step = 'nse_check' order by r.started_at desc, s.session desc limit 1"
             ).fetchone()
     except duckdb.Error as error:
-        why = _no_figures(str(error))
+        why = type(error).__name__
         out.problems.append(f"the run record cannot be read (is a run in progress?): {why}")
         return False, None
     if run is None:
         out.problems.append("no daily run is recorded")
         return False, None
-    _, status, started, ended, detail = run
+    _, status, started, ended = run
     out.run.append(f"Last daily run: {status}, started {started}, ended {ended or 'never'}")
-    if detail:
-        out.run.append(f"  {_no_figures(detail)}")
+    out.run.append(f"  Detail: logs/daily-{started[:10]}.log or state.duckdb, in the data folder")
     out.steps = [
-        f"{session} {step}: {what} {_no_figures(why)}".rstrip()
-        for session, step, what, why in steps
+        f"{session} {step}: {what}{_error_type(why)}" for session, step, what, why in steps
     ]
     if status not in _DONE:
         out.problems.append(f"last daily run: {status}" + ("" if ended else " (never finished)"))
@@ -190,7 +212,7 @@ def _closes(
         try:
             verified, good = _verified_text(data_dir, session, etfs)
         except Exception as error:  # no prices, a broken file: unknown, never verified
-            verified, good = f"closes cannot be checked: {_no_figures(str(error))}", 0
+            verified, good = f"closes cannot be checked ({type(error).__name__})", 0
             out.problems.append(f"{session}: closes cannot be checked")
         out.closes.append(f"{session}: {check}; {verified}")
         if "cannot be read" in check:
@@ -237,11 +259,24 @@ def collect(data_dir: Path, *, now: datetime, etfs: Sequence[str], max_pending: 
         if read:
             _pending(calendar, latest, done, max_pending, out)
         _closes(data_dir, calendar, latest, done=done, etfs=etfs, out=out)
-    for name, block in (("NSE", nse_web.block_reason), ("NSE MCP", nse_mcp.block_reason)):
-        if reason := block(data_dir):
-            out.blocks.append(f"{name} requests are blocked: {reason}")
-            out.problems.append(f"{name} requests are blocked: {reason}")
+    _blocks(data_dir, out)
     return out
+
+
+def _blocks(data_dir: Path, out: Snapshot) -> None:
+    for name, source, clear in (
+        ("NSE", nse_web, "qp data nse-clear"),
+        ("NSE MCP", nse_mcp, "qp data nse-mcp-clear"),
+    ):
+        if reason := source.block_reason(data_dir):
+            when = _STAMP.search(reason)
+            line = (
+                f"{name} requests are blocked since {when[1] if when else 'an unknown time'} "
+                f"(see {source.REFUSAL_STATE.as_posix()} or {source.BLOCK_FLAG} in the data "
+                f"folder; the owner clears it with `{clear}`)"
+            )
+            out.blocks.append(line)
+            out.problems.append(line)
 
 
 def _verdict(snapshot: Snapshot) -> list[str]:
@@ -254,6 +289,7 @@ def status_lines(snapshot: Snapshot) -> list[str]:
     return [
         snapshot.kill,
         *snapshot.run,
+        *(f"  {line}" for line in snapshot.steps),
         "Closes (daily symbols):",
         *(f"  {line}" for line in snapshot.closes or ["unknown"]),
         *snapshot.blocks,

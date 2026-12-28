@@ -657,6 +657,7 @@ def test_what_status_hands_a_notebook_holds_no_holdout_figure(tmp_path: Path) ->
     assert isinstance(out, status.Snapshot)
     text = "\n".join([*status.status_lines(out), *out.steps, *out.problems])
     assert "0 of 1 closes verified" in text  # it did read that session
-    assert "stored closes differ from NSE" in text
+    assert "nse_check: failed" in text  # it did read the run record
+    assert "differ from NSE" not in text  # whose words are never repeated
     for figure in ("4321", "4400", "987654", "8765432"):
         assert figure not in text
