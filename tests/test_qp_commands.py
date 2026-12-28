@@ -9,7 +9,6 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import click
 import polars as pl
 import pytest
 import typer
@@ -111,7 +110,7 @@ def _files(data_dir: Path) -> dict[str, bytes]:
 # -- help and errors ------------------------------------------------------------------------
 
 
-def _commands(command: click.Command, path: list[str]) -> list[list[str]]:
+def _commands(command: Any, path: list[str]) -> list[list[str]]:
     found = [path]
     for name, child in getattr(command, "commands", {}).items():
         found += _commands(child, [*path, name])
