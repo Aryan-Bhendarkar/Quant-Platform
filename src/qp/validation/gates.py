@@ -8,9 +8,10 @@ for the strategy and the benchmark alike: no risk-free series is held.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 
 import numpy as np
 
@@ -18,6 +19,7 @@ PASS = "PASS"  # noqa: S105
 PASS_ASSUMED = "PASS (mostly assumed rates)"  # noqa: S105
 FAIL = "FAIL"
 MOSTLY = 0.5
+QUALIFIED = 3  # exit code of a pass that rests mostly on assumed rates
 _TWO = 2  # the fewest points that make a curve
 
 
@@ -69,8 +71,23 @@ def check(name: str, ok: bool, detail: str, *, rate_dependent: bool = False) -> 
     return Gate(name, PASS if ok else FAIL, detail, rate_dependent)
 
 
+def tax_complete(untaxed_by_year: Mapping[str, Decimal], *, include_tax: bool) -> Gate:
+    """Judged a financial year at a time: a later loss does not undo tax an earlier gain owed."""
+    gains = {year: gain for year, gain in sorted(untaxed_by_year.items()) if gain > 0}
+    detail = (
+        "untaxed gains in funds whose tax is not modelled: "
+        + ", ".join(f"Rs {gain:.2f} in {year}" for year, gain in gains.items())
+        if gains
+        else "no year has a gain in a fund whose tax is not modelled"
+    )
+    if not include_tax:
+        detail = "costs.include_tax is off"
+    return check("tax_complete", include_tax and not gains, detail)
+
+
 def exit_code(gates: Sequence[Gate]) -> int:
-    """0 only if every gate is a plain pass; 2 if the only reservation is assumed rates."""
+    """0 only if every gate is a plain pass; 3 if the only reservation is assumed rates (2 is the
+    command line's usage error)."""
     if not gates or any(g.status == FAIL for g in gates):
         return 1
-    return 2 if any(g.status != PASS for g in gates) else 0
+    return QUALIFIED if any(g.status != PASS for g in gates) else 0

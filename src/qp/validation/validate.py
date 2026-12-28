@@ -3,16 +3,18 @@
 Walk-forward: the strategies have no fitted parameters, so this is one continuous point-in-time run,
 each decision using only what was known at its close, reported as calendar-year folds.
 
-P1-04 adds the trial-ledger row and the MLflow run, with `Report.data["coverage"]`, at the marked
-place in `validate`. Until then the deflated Sharpe gate fails.
+Every run that is not refused is recorded through `qp.validation.trials`: the trials are declared
+before they are made, and the deflated Sharpe ratio is judged against the count they leave.
 """
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
+import numpy as np
 import polars as pl
 import yaml
 
@@ -20,7 +22,7 @@ from qp.coverage import Coverage, require_full
 from qp.features.compute import MONTH, compute_features
 from qp.strategies.base import load_strategy_config
 from qp.validation import backtest as bt
-from qp.validation import costs, gates, tearsheet
+from qp.validation import costs, cpcv, dsr, gates, tearsheet, trials
 from qp.validation.holdout import holdout_start
 
 Variant = tuple[str, dict[str, int], int | None]  # label, feature windows, top_n
@@ -107,19 +109,24 @@ def _benchmark_curve(
 class _Judged:
     """One run with its perturbations, judged against every rule."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0917 (one run's inputs)
         self,
         name: str,
         data: bt.MarketData,
         rules: dict[str, Any],
         benchmark: pl.DataFrame | None,
         benchmark_note: str,
+        trial: trials.Trial,
+        base: bool,
         **run_args: Any,
     ) -> None:
         gate = rules["backtest_gate"]
         self.run = bt.backtest(name, data, **run_args)
         self.metrics = gates.metrics(self.run.equity)
         start = self.metrics.start
+        trial.sharpes.append(self.metrics.sharpe)
+        if base:
+            trial.sharpe_wf, trial.max_dd = self.metrics.sharpe, self.metrics.max_drawdown
         self.bench: gates.Metrics | None = None
         self.bench_curve: list[tuple[date, float]] | None = None
         self.bench_note = benchmark_note
@@ -131,10 +138,13 @@ class _Judged:
             self.bench = gates.metrics(self.bench_curve)
         changed, self.unknown = variants(name, float(gate["param_perturbation"]))
         self.perturbation: list[dict[str, Any]] = []
+        self.curves = [self.run.equity]  # the base, then each perturbation
         for variant in changed:
             moved, strategy = _perturbed(name, data, variant)
             run = bt.backtest(name, moved, strategy=strategy, **run_args)
             found = gates.metrics([p for p in run.equity if p[0] >= start])
+            trial.sharpes.append(found.sharpe)
+            self.curves.append(run.equity)
             self.perturbation.append(
                 {
                     "label": variant[0],
@@ -175,12 +185,8 @@ class _Judged:
                 f"{own.sharpe:.2f}, at least {gate['walk_forward_sharpe_min']}",
                 rate_dependent=True,
             ),
-            gates.check(
-                "deflated_sharpe",
-                False,
-                f"not computed: needs the trial ledger of P1-04 (at least "
-                f"{gate['deflated_sharpe_min']})",
-            ),
+            # replaced by `deflate`, once every trial of this run has been counted
+            gates.check("deflated_sharpe", False, "not computed", rate_dependent=True),
             gates.check(
                 "perturbed_sharpe",
                 not self.unknown and worst is not None and worst >= floor,
@@ -196,13 +202,46 @@ class _Judged:
                 rate_dependent=True,
             ),
             self._benchmark_gate(),
-            gates.check(
-                "tax_complete",
-                bool(rules["costs"]["include_tax"]) and run.untaxed_gain <= 0,
-                f"Rs {run.untaxed_gain:.2f} gain realised in funds whose tax is not modelled",
+            gates.tax_complete(
+                run.untaxed_by_year, include_tax=bool(rules["costs"]["include_tax"])
             ),
         ]
         return out
+
+    def deflate(self, floor: float, count: int, sharpes: list[float]) -> dsr.Deflated | None:
+        """Set the deflated Sharpe gate from the whole trial count."""
+        values = np.array([v for _, v in self.run.equity])
+        found: dsr.Deflated | None = None
+        try:
+            found = dsr.deflated_sharpe(
+                values[1:] / values[:-1] - 1, trials=count, trial_sharpes=sharpes
+            )
+        except ValueError as error:
+            detail = f"not computed: {error}"
+        else:
+            detail = (
+                f"DSR {found.dsr:.3f}, at least {floor}; {count} trials, the best of no skill "
+                f"expected at Sharpe {found.benchmark_sharpe * dsr.PERIODS**0.5:.2f}"
+            )
+        ok = found is not None and found.dsr >= floor
+        for i, gate in enumerate(self.gates):
+            if gate.name == "deflated_sharpe":
+                self.gates[i] = gates.check(gate.name, ok, detail, rate_dependent=True)
+        return found
+
+    def overfitting(self) -> dict[str, Any]:
+        """PBO over the base and its perturbations, on the days they all hold."""
+        by_day = [dict(curve) for curve in self.curves]
+        days = sorted(set.intersection(*(set(curve) for curve in by_day)))
+        values = np.array([[curve[d] for curve in by_day] for d in days])
+        try:
+            found = cpcv.pbo(values[1:] / values[:-1] - 1)
+        except ValueError as error:
+            return {"probability": None, "note": str(error)}
+        return {
+            **asdict(found),
+            "note": "over the base and perturbation runs; no parameter is fitted or searched",
+        }
 
     def _benchmark_gate(self) -> gates.Gate:
         if self.bench is None:
@@ -247,29 +286,117 @@ def validate(
     *,
     coverage: Coverage | str,
     benchmark: pl.DataFrame | None,
+    log: trials.TrialLog,
     benchmark_note: str = "Nifty 50 TRI is not held",
     experiment: str | None = None,
     capital: Decimal | None = None,
 ) -> tearsheet.Report:
-    """Judge strategy `name`. `coverage` has no default: anything but `full` raises before a
-    return is computed. `benchmark` is date, value of the Nifty 50 total return index, or None."""
+    """Judge strategy `name` and record the attempt in `log`. `coverage` has no default: anything
+    but `full` raises before a return is computed, and nothing is recorded. `benchmark` is date,
+    value of the Nifty 50 total return index, or None."""
     experiment = experiment or f"validate {name}"
     require_full(coverage, experiment)
     if benchmark is not None and benchmark["date"].max() >= holdout_start():  # type: ignore[operator]
         raise bt.HoldoutLeakError("the benchmark holds rows from the holdout")
+    if name not in bt.STRATEGIES:
+        raise bt.BacktestError(f"unknown strategy {name!r}; known: {sorted(bt.STRATEGIES)}")
+    bt._check_coverage(data, name, experiment)
     rules = yaml.safe_load(bt.VALIDATION_FILE.read_text(encoding="utf-8"))
+    changed, _ = variants(name, float(rules["backtest_gate"]["param_perturbation"]))
+    params = {
+        **load_strategy_config(name).params,
+        "capital": "default" if capital is None else str(capital),
+        "data_from": str(data.sessions[0]) if data.sessions else "",
+        "data_to": str(data.sessions[-1]) if data.sessions else "",
+    }
+    trial = log.start(name, params, Coverage(coverage).value, trials=1 + len(changed))
+    try:
+        report = _judge_run(
+            name,
+            data,
+            trial,
+            rules,
+            (benchmark, benchmark_note),
+            coverage=coverage,
+            experiment=experiment,
+            capital=capital,
+        )
+    except BaseException as error:
+        trial.finish("crashed", notes=f"{type(error).__name__}: {error}"[:500])
+        raise
+    found = report.data["deflated_sharpe"]
+    pbo = report.data["pbo"]["probability"]
+    metrics = report.data["metrics"]
+    trial.finish(
+        "completed",
+        dsr=found.get("dsr"),
+        passed=report.exit_code == 0,
+        notes="; ".join(f"{g.name}={g.status}" for g in report.gates if g.status != gates.PASS),
+        metrics={
+            "cagr": metrics.cagr,
+            "total_return": metrics.total_return,
+            "trials_total": float(found["trials"]),
+            **({} if pbo is None else {"pbo": pbo}),
+        },
+        sheet=tearsheet.payload(report),
+    )
+    return report
+
+
+def _deflated_data(found: dsr.Deflated | None, trial: trials.Trial) -> dict[str, Any]:
+    if found is None:
+        return {"trials": trial.log.trial_count()}
+    expected = found.benchmark_sharpe * dsr.PERIODS**0.5
+    return {
+        **asdict(found),
+        "annualised_sharpe_expected_of_no_skill": expected,
+        "variance_rule": "house rule, not in the paper (ADR 0025): the variance is the larger of "
+        "the cross-trial variance and the floor (one Sharpe estimate's); the gate uses it",
+    }
+
+
+def _judge_run(
+    name: str,
+    data: bt.MarketData,
+    trial: trials.Trial,
+    rules: dict[str, Any],
+    bench: tuple[pl.DataFrame | None, str],
+    **args: Any,
+) -> tearsheet.Report:
     config = costs.CostsConfig.load()
-    if name in bt.STRATEGIES:  # read the stored features once, not once per run
-        data = bt.loaded(data, bt.STRATEGIES[name]())
-    args = {"coverage": coverage, "experiment": experiment, "capital": capital}
-    base = _Judged(name, data, rules, benchmark, benchmark_note, config=config, **args)
+    floor = float(rules["backtest_gate"]["deflated_sharpe_min"])
+    data = bt.loaded(data, bt.STRATEGIES[name]())  # read the stored features once, not per run
+    benchmark, note = bench
+    base = _Judged(
+        name, data, rules, benchmark, note, config=config, trial=trial, base=True, **args
+    )
+
+    def deflate(judged: _Judged) -> dsr.Deflated | None:
+        return judged.deflate(
+            floor, trial.log.trial_count(), trial.log.trial_sharpes() + trial.sharpes
+        )
+
+    deflate(base)
     share = tearsheet.assumed_share(base.run)
-    stress: dict[str, Any] | None = None
+    high: _Judged | None = None
     early = base.metrics.start < bt.STRESS_UNTIL
     if early and any(g.rate_dependent and g.status == gates.PASS for g in base.gates):
+        trial.declare(1 + len(base.perturbation))
         high = _Judged(
-            name, data, rules, benchmark, benchmark_note, config=bt.stressed_costs(config), **args
+            name,
+            data,
+            rules,
+            benchmark,
+            note,
+            config=bt.stressed_costs(config),
+            trial=trial,
+            base=False,
+            **args,
         )
+    found = deflate(base)  # again: the rerun's trials count against the base run too
+    stress: dict[str, Any] | None = None
+    if high is not None:
+        deflate(high)
         again = {g.name: g for g in high.gates}
         for gate in base.gates:
             if gate.rate_dependent:
@@ -293,5 +420,12 @@ def validate(
         stress=stress,
         generated=datetime.now(UTC),
     )
-    # P1-04: the trial-ledger row and the MLflow run go here, with report.data["coverage"].
+    report.data["run_id"] = trial.run_id
+    report.data["deflated_sharpe"] = _deflated_data(found, trial)
+    report.data["pbo"] = base.overfitting()
+    fitted = bool(getattr(bt.STRATEGIES[name](), "fitted_parameters", False))
+    if fitted:  # fail closed: the harness does not yet run a fit through `cpcv.cross_validate`
+        report.gates.append(
+            gates.check("cpcv", False, "fitted parameters, and the harness cannot run CPCV yet")
+        )
     return report

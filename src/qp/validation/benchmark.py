@@ -13,7 +13,7 @@ from pathlib import Path
 
 import polars as pl
 
-from qp.validation.holdout import holdout_start
+from qp.validation.guard import research_end
 
 VALUE_COLUMN = "Total Returns Index"
 _PERIOD = re.compile(r"(\d{8})to\d{8}\.csv$")
@@ -31,7 +31,7 @@ def load_tri(data_dir: Path, index: str = "NIFTY_50") -> pl.DataFrame:
     """`date`, `value`, oldest first, strictly before the holdout."""
     folder = data_dir / "raw" / "index_history" / index / "TR"
     files = sorted(folder.glob("*.csv"))
-    locked = holdout_start()
+    locked = research_end()
     values: dict[date, float] = {}
     for file in files:
         period = _PERIOD.search(file.name)

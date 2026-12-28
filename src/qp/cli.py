@@ -955,10 +955,10 @@ def validate_strategy(
     out: Annotated[str, typer.Option(help="Folder for tearsheet.json and tearsheet.html.")] = "",
 ) -> None:
     """The backtest gate (P1-03): walk-forward with costs and tax against Nifty 50 TRI. Exit code
-    0 only if every gate passes, 2 if passes rest mostly on assumed rates, else 1."""
+    0 only if every gate passes, 3 if passes rest mostly on assumed rates, else 1."""
     from qp.coverage import SurvivorOnlyError, require_full  # noqa: PLC0415
     from qp.validation import backtest as bt  # noqa: PLC0415
-    from qp.validation import tearsheet  # noqa: PLC0415
+    from qp.validation import ledger, tearsheet, trials  # noqa: PLC0415
     from qp.validation.benchmark import BenchmarkError, load_tri  # noqa: PLC0415
     from qp.validation.validate import validate  # noqa: PLC0415
 
@@ -982,12 +982,13 @@ def validate_strategy(
             coverage=coverage,
             benchmark=benchmark,
             benchmark_note=note,
+            log=trials.TrialLog(ledger.default_path(), data_dir / "mlruns"),
             capital=Decimal(capital) if capital else None,
         )
     except (SurvivorOnlyError, bt.BacktestError, bt.HoldoutLeakError) as error:
         typer.echo(f"REFUSED: {error}", err=True)
         raise typer.Exit(1) from error
-    except (OSError, ValueError, pl.exceptions.PolarsError) as error:
+    except (OSError, ValueError, ledger.LedgerError, pl.exceptions.PolarsError) as error:
         typer.echo(f"FAILED: {error}", err=True)
         raise typer.Exit(1) from error
     stamp = datetime.now(IST).strftime("%Y%m%d-%H%M%S")

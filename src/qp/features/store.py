@@ -30,7 +30,8 @@ from pathlib import Path
 import polars as pl
 
 from qp.features.compute import CLOSE_KNOWN, FEATURE_VERSION, IST_OFFSET
-from qp.validation.holdout import holdout_start
+from qp.validation.guard import research_end
+from qp.validation.holdout import HoldoutError, holdout_start
 
 FOLDER = "features"
 STAMP = "built_from_actions.sha256"
@@ -146,6 +147,12 @@ class FeatureView:
         if not files:
             raise FileNotFoundError(
                 f"no feature files in {data_dir / FOLDER}: run `qp features build`"
+            )
+        years = [int(file.stem.removeprefix("features_")) for file in files]
+        if max(years) >= research_end().year:  # by file name, so nothing is read
+            raise HoldoutError(
+                f"{data_dir / FOLDER} holds features from the locked holdout (holdout.start "
+                f"{holdout_start()}, CLAUDE.md rule 5): rebuild with `qp features build`"
             )
         frame = pl.scan_parquet(files)
         found = frame.select(pl.col("version").unique()).collect()["version"].to_list()

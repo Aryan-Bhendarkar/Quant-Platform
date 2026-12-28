@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from qp.data import nse_mcp, nse_web
+from qp.validation import guard, holdout
 
 # These read the owner's real store through QP_DATA_DIR. Every other test starts without it.
 REAL_DATA_MODULES = frozenset({"test_security_master", "test_universe"})
@@ -41,3 +42,27 @@ def _no_refusal_leaks_between_tests(
     yield
     nse_web.forget_refusal_in_memory()
     nse_mcp.forget_refusal_in_memory()
+
+
+@pytest.fixture(autouse=True)
+def _no_test_counts_a_real_trial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The default ledger is a file that does not exist: a test that runs `qp validate` makes its
+    own. `qp.validation.ledger` also refuses to write the real one while pytest runs."""
+    monkeypatch.setenv("QP_LEDGER_FILE", str(tmp_path_factory.getbasetemp() / "no-ledger.csv"))
+
+
+@pytest.fixture(autouse=True)
+def _tests_may_call_uncapped_loaders(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """The requesting test file counts as ingestion, so data tests can read their own synthetic
+    stores. The refusal tests call the loaders from code compiled as a notebook instead. No test
+    reaches the real ledger through `open_once`."""
+    own = guard._normal(str(request.path))
+    monkeypatch.setattr(guard, "OPERATIONAL", guard.OPERATIONAL | {own})
+    missing = tmp_path_factory.getbasetemp() / "no-holdout-ledger.csv"
+    monkeypatch.setattr(holdout, "_ledger_file", lambda: missing)
