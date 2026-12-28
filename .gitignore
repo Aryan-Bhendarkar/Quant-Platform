@@ -32,3 +32,7 @@ ui/.next/
 
 # Claude Code agent worktrees (temporary, created per subagent)
 .claude/worktrees/
+
+# Trial ledger lock and half-written copies
+docs/research/trial_ledger.csv.lock
+docs/research/*.tmp

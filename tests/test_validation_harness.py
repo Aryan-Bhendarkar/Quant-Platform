@@ -18,7 +18,7 @@ from qp.decision.sleeve import switch_target
 from qp.features.compute import compute_features
 from qp.features.store import FeatureView
 from qp.validation import backtest as bt
-from qp.validation import gates, tearsheet
+from qp.validation import gates, ledger, tearsheet, trials
 from qp.validation.benchmark import BenchmarkError, load_tri
 from qp.validation.costs import CostsConfig, charges, tax
 from qp.validation.validate import validate
@@ -62,6 +62,11 @@ def _bars(symbol: str, days: list[date], close: np.ndarray) -> pl.DataFrame:
     )
 
 
+def trial_log(folder: Path) -> trials.TrialLog:
+    ledger.create(folder / "trial_ledger.csv")
+    return trials.TrialLog(folder / "trial_ledger.csv", folder / "mlruns", author="test")
+
+
 def make_data(first: date = date(2006, 1, 2), count: int = 900, seed: int = 1) -> bt.MarketData:
     days = _sessions(first, count)
     prices = pl.concat(
@@ -94,7 +99,7 @@ def run(data: bt.MarketData) -> bt.BacktestRun:
 
 @pytest.mark.parametrize("stamp", [Coverage.SURVIVOR_ONLY, "survivor_only", "", "partial", None])
 def test_a_survivor_only_or_unknown_stamp_is_refused_before_anything_runs(
-    stamp: object, monkeypatch: pytest.MonkeyPatch, data: bt.MarketData
+    stamp: object, monkeypatch: pytest.MonkeyPatch, data: bt.MarketData, tmp_path: Path
 ) -> None:
     def explode(*args: object, **kwargs: object) -> None:
         raise AssertionError("a return was computed")
@@ -108,7 +113,13 @@ def test_a_survivor_only_or_unknown_stamp_is_refused_before_anything_runs(
             experiment="validate index_trend_filter",
         )
     with pytest.raises(SurvivorOnlyError, match="validate index_trend_filter"):
-        validate("index_trend_filter", data, coverage=stamp, benchmark=None)  # type: ignore[arg-type]
+        validate(
+            "index_trend_filter",
+            data,
+            coverage=stamp,  # type: ignore[arg-type]
+            benchmark=None,
+            log=trial_log(tmp_path),
+        )
 
 
 def test_the_stamp_has_no_default(data: bt.MarketData) -> None:
@@ -385,8 +396,11 @@ def test_the_benchmark_loader_reads_total_return_only_and_never_the_holdout(tmp_
 
 
 @pytest.fixture(scope="module")
-def report(data: bt.MarketData) -> tearsheet.Report:
-    return validate("index_trend_filter", data, coverage=Coverage.FULL, benchmark=tri(data))
+def report(data: bt.MarketData, tmp_path_factory: pytest.TempPathFactory) -> tearsheet.Report:
+    log = trial_log(tmp_path_factory.mktemp("trials"))
+    return validate(
+        "index_trend_filter", data, coverage=Coverage.FULL, benchmark=tri(data), log=log
+    )
 
 
 RULES = {
@@ -406,8 +420,7 @@ def test_every_gate_rule_is_shown_pass_or_fail(report: tearsheet.Report) -> None
     assert {g.name for g in report.gates} == RULES
     assert all(g.status in (gates.PASS, gates.PASS_ASSUMED, gates.FAIL) for g in report.gates)
     by_name = {g.name: g for g in report.gates}
-    assert by_name["deflated_sharpe"].status == gates.FAIL
-    assert "P1-04" in by_name["deflated_sharpe"].detail
+    assert "10 trials" in by_name["deflated_sharpe"].detail
     assert by_name["min_history_years"].status == gates.FAIL
     assert report.exit_code == 1
 
@@ -424,8 +437,14 @@ def test_the_perturbation_runs_each_parameter_down_and_up(report: tearsheet.Repo
     assert len(set(sharpes)) > 1
 
 
-def test_a_missing_benchmark_fails_the_gate(data: bt.MarketData) -> None:
-    result = validate("index_trend_filter", data, coverage=Coverage.FULL, benchmark=None)
+def test_a_missing_benchmark_fails_the_gate(data: bt.MarketData, tmp_path: Path) -> None:
+    result = validate(
+        "index_trend_filter",
+        data,
+        coverage=Coverage.FULL,
+        benchmark=None,
+        log=trial_log(tmp_path),
+    )
     gate = next(g for g in result.gates if g.name == "benchmark")
     assert gate.status == gates.FAIL and "not held" in gate.detail
 
@@ -447,7 +466,7 @@ def test_a_pass_priced_mostly_from_assumed_rates_is_not_plain() -> None:
     ("statuses", "code"),
     [
         ([gates.PASS, gates.PASS], 0),
-        ([gates.PASS, gates.PASS_ASSUMED], 2),
+        ([gates.PASS, gates.PASS_ASSUMED], 3),
         ([gates.PASS_ASSUMED, gates.FAIL], 1),
         ([], 1),
     ],

@@ -16,6 +16,7 @@ from qp.data import corporate_actions, liquidity_universe
 from qp.data.bhavcopy import SCHEMA
 from qp.data.store import write_year
 from qp.features.build import build_features
+from qp.validation import ledger
 
 
 def _store(data_dir: Path) -> None:
@@ -64,6 +65,9 @@ def _store(data_dir: Path) -> None:
 
 def _invoke(data_dir: Path, out: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[int, str]:
     monkeypatch.setenv("QP_DATA_DIR", str(data_dir))
+    book = data_dir.parent / "trial_ledger.csv"
+    ledger.create(book)
+    monkeypatch.setenv(ledger.FILE_ENV, str(book))
     result = CliRunner().invoke(cli.app, ["validate", "index_trend_filter", "--out", str(out)])
     return result.exit_code, result.output
 
@@ -75,6 +79,8 @@ def test_a_survivor_only_store_is_refused(tmp_path: Path, monkeypatch: pytest.Mo
     assert code == 1
     assert "validate index_trend_filter: coverage is survivor_only" in output
     assert not (tmp_path / "out").exists()
+    assert ledger.read(tmp_path / "trial_ledger.csv") == []
+    assert not (tmp_path / "data" / "mlruns").exists()
 
 
 def test_a_full_store_writes_a_tear_sheet_and_fails_the_gate(
@@ -85,7 +91,10 @@ def test_a_full_store_writes_a_tear_sheet_and_fails_the_gate(
     monkeypatch.setattr(liquidity_universe, "store_coverage", lambda _d: Coverage.FULL)
     code, output = _invoke(tmp_path / "data", tmp_path / "out", monkeypatch)
     assert code == 1, output
-    assert "FAIL  deflated_sharpe" in output
+    assert "deflated_sharpe: DSR" in output
+    rows = ledger.read(tmp_path / "trial_ledger.csv")
+    assert [rows[0]["status"], rows[-1]["status"]] == ["started", "completed"]
+    assert (tmp_path / "data" / "mlruns").is_dir()
     assert "FAIL  benchmark" in output and "not held" in output
     assert (tmp_path / "out" / "tearsheet.json").is_file()
     assert (tmp_path / "out" / "tearsheet.html").is_file()
@@ -105,3 +114,18 @@ def _no_actions(monkeypatch: pytest.MonkeyPatch) -> None:
         }
     )
     monkeypatch.setattr(corporate_actions, "read_actions", lambda _d: empty)
+
+
+def test_an_empty_mlflow_meta_file_is_a_plain_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store(tmp_path / "data")
+    _no_actions(monkeypatch)
+    monkeypatch.setattr(liquidity_universe, "store_coverage", lambda _d: Coverage.FULL)
+    experiment = tmp_path / "data" / "mlruns" / "123"
+    experiment.mkdir(parents=True)
+    (experiment / "meta.yaml").write_bytes(b"")
+    code, output = _invoke(tmp_path / "data", tmp_path / "out", monkeypatch)
+    assert code == 1
+    assert "FAILED:" in output and "meta.yaml" in output
+    assert ledger.read(tmp_path / "trial_ledger.csv") == []

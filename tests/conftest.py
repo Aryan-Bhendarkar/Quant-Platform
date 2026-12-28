@@ -41,3 +41,12 @@ def _no_refusal_leaks_between_tests(
     yield
     nse_web.forget_refusal_in_memory()
     nse_mcp.forget_refusal_in_memory()
+
+
+@pytest.fixture(autouse=True)
+def _no_test_counts_a_real_trial(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """The default ledger is a file that does not exist: a test that runs `qp validate` makes its
+    own. `qp.validation.ledger` also refuses to write the real one while pytest runs."""
+    monkeypatch.setenv("QP_LEDGER_FILE", str(tmp_path_factory.getbasetemp() / "no-ledger.csv"))

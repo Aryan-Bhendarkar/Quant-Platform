@@ -6,7 +6,7 @@ It drives the live code: `Strategy.evaluate`, `qp.decision.portfolio.construct` 
 1. splits and bonuses rescale the held quantity, entry price and stop;
 2. orders decided at the previous close fill at this open: sells, then tax due, then buys (never
    more than the cash held). A name with no price today loses its order, like an expired AMO;
-3. disaster stops are checked on lots bought before today;
+3. disaster stops are checked on lots bought before today (market orders once triggered);
 4. the book is marked at the close;
 5. on a rebalance session the strategy is asked; while the turnover limit still binds, the same
    signals are worked every following session.
@@ -16,15 +16,20 @@ Every fill pays `qp.validation.costs.charges()` and slippage, topped up to
 sold a day. Capital-gains tax is computed per financial year on the closed lots (first in, first
 out) and paid at the start of the next one. The last session sells the book at its close.
 
-Not modelled: dividends (none are credited), tax on non-equity funds (reported, see
-`untaxed_gain`), the 2% limit-price band on live orders, and interest on cash.
+Orders (the tax sales too) are limit orders within `orders.max_price_deviation_from_last_close` of
+the previous close: filled at the open if it is inside the limit, else at the limit if the day's
+range reaches it, else expired. Slippage is charged on top.
+
+Not modelled: dividends (none are credited), tax on non-equity funds (reported by year, see
+`untaxed_by_year`), interest on cash, the drawdown ladder, the ETF sleeve's volatility target and
+no averaging down.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import math
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -70,6 +75,8 @@ STRATEGIES: dict[str, Callable[[], Any]] = {
     "nifty200_momentum": Nifty200Momentum,
 }
 _BASKETS = ("nifty200_momentum",)
+# A triggered stop goes to market, and the last session's book is marked out at its close.
+_UNLIMITED = ("stop", "final")
 
 
 class HoldoutLeakError(Exception):
@@ -191,6 +198,7 @@ class BacktestRun:
     taxes: dict[str, costs.TaxResult] = field(default_factory=dict)
     tax_paid: Decimal = _ZERO
     untaxed_gain: Decimal = _ZERO  # realised in funds whose tax is not modelled
+    untaxed_by_year: dict[str, Decimal] = field(default_factory=dict)  # the same, by financial year
     written_off: Decimal = _ZERO  # held names with no price left, counted as worth nothing
     min_cash: Decimal = _ZERO
     notes: Counter[str] = field(default_factory=Counter)
@@ -272,7 +280,9 @@ class _Book:
         self.slip, self.floor = cost_rates()
         self._sold_today: set[str] = set()
         self._day: date | None = None
-        stop = yaml.safe_load(RISK_LIMITS_FILE.read_text(encoding="utf-8"))["disaster_stop"]
+        limits = yaml.safe_load(RISK_LIMITS_FILE.read_text(encoding="utf-8"))
+        self.band = float(limits["orders"]["max_price_deviation_from_last_close"])
+        stop = limits["disaster_stop"]
         self.stops_on = bool(stop["enabled"])
         self.atr_days = int(stop["atr_days"])
         self.stop_rule = {
@@ -322,13 +332,33 @@ class _Book:
         top_up = max(_ZERO, _paisa(self.floor * price * qty - charged.total - slippage))
         return charged, slippage, top_up
 
+    def _limit_fill(self, key: str, day: date, level: float, *, buying: bool) -> float | None:
+        """Where a limit order placed on the previous close fills on `day`, or None if it
+        expires. `level` is the price the order would get unlimited (the open)."""
+        days = self.data.days[key]
+        found = bisect_left(days, day)
+        if not found:
+            return None  # no last close to set a limit from
+        last, bar = self.data.bars[key][days[found - 1]], self.data.bars[key][day]
+        close = last.close * last.adj_factor / bar.adj_factor  # in today's price basis
+        limit = close * (1 + self.band if buying else 1 - self.band)
+        if (level <= limit) if buying else (level >= limit):
+            return level
+        if (bar.low <= limit) if buying else (bar.high >= limit):
+            return limit
+        self.run.notes["order_expired_limit"] += 1
+        return None
+
     def buy(self, key: str, qty: int, day: date, reason: str) -> None:
         bar = self.data.bars[key].get(day)
         if bar is None or bar.open <= 0:
             self.run.notes["order_expired_no_price"] += 1
             return
-        raw = _money(bar.open)
-        price = _money(bar.open * (1 + float(self.slip)))
+        level = self._limit_fill(key, day, bar.open, buying=True)
+        if level is None:
+            return
+        raw = _money(level)
+        price = _money(level * (1 + float(self.slip)))
         qty = min(qty, int(self.cash / (price * (1 + self.floor))))
         while qty > 0:
             charged, slippage, top_up = self._cost("buy", bar.symbol, qty, price, raw, day)
@@ -354,6 +384,11 @@ class _Book:
         qty = min(qty, sum(lot.qty for lot in position.lots if lot.day < day))
         if qty <= 0:
             return
+        if reason not in _UNLIMITED:
+            limited = self._limit_fill(key, day, level, buying=False)
+            if limited is None:
+                return
+            level = limited
         raw = _money(level)
         price = _money(level * (1 - float(self.slip)))
         charged, slippage, top_up = self._cost("sell", bar.symbol, qty, price, raw, day)
@@ -385,7 +420,10 @@ class _Book:
         if bar.symbol in self.config.etf_instruments:
             instrument = costs.etf_instrument(bar.symbol, self.config)
         if instrument == "other_fund_unit":
-            self.run.untaxed_gain += (price - lot.price) * qty
+            gain = (price - lot.price) * qty
+            self.run.untaxed_gain += gain
+            year = _fy(day)
+            self.run.untaxed_by_year[year] = self.run.untaxed_by_year.get(year, _ZERO) + gain
             return
         close_2018 = None
         if lot.day < _GRANDFATHER_BOUGHT_BEFORE and day >= _GRANDFATHER_SOLD_FROM:
