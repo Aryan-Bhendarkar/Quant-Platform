@@ -4,7 +4,11 @@
 - From: senior review of PR #18 (`ticket/P0-16-apply-rates`)
 - Touches: `src/qp/validation/costs.py`, `src/qp/validation/holdout.py` and `config/costs.yaml`
   (all protected), so the owner applies it in owner mode (`$env:QP_OWNER_MODE=1; claude`)
-- Status: open
+- Status: applied (PR #18 and commit 741ac85), verified 2026-12-28. Items 1, 3, 4, 5 and 7 are in
+  code, docs and tests; item 2 is in P1-03's acceptance criteria and ADR 0019 (the tear sheet itself
+  is P1-03 work); item 9 is closed (P0-18 to P0-20). Item 6: `QP_CONFIG_DIR` is honoured only while
+  pytest runs, deliberately narrower than proposed, so no process can move the holdout start.
+  Items 8 and 10 were records, no change asked (the 24-hour rule is still not enforced).
 
 PR #18 has green CI and merges cleanly, but each item below is a change inside the protected zone
 that Claude may not make. None needs a new dependency.
