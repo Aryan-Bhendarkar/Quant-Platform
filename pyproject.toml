@@ -21,7 +21,10 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.5", "mypy>=1.10", "pre-commit>=3", "types-PyYAML"]
+dev = ["pytest>=8", "hypothesis>=6", "ruff>=0.5", "mypy>=1.10", "pre-commit>=3", "types-PyYAML",
+    # `qp validate` logs every trial (ADR 0025). Here as well as in `platform` because CI syncs
+    # only this group.
+    "mlflow-skinny>=3.18,<4"]
 research = ["vectorbt>=0.26", "numba>=0.59", "scikit-learn>=1.4", "lightgbm>=4.3", "xgboost>=2.1", "jupyterlab>=4", "matplotlib>=3.8"]
 platform = ["mlflow>=2.12", "fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
 

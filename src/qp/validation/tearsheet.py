@@ -167,6 +167,8 @@ def render(report: Report) -> str:
         _pairs("Costs, rupees", data["costs"]),
         _table("Assumed rates used (ADR 0019)", data["assumed_lines"]),
         _table("Parameter perturbation", data["perturbation"]),
+        _pairs("Deflated Sharpe ratio (per-day figures)", data.get("deflated_sharpe")),
+        _pairs("Probability of backtest overfitting", data.get("pbo")),
         _table("Walk-forward folds (calendar years)", data["folds"]),
         _table("Capital-gains tax by financial year", data["taxes"]),
         _pairs("At 0.50% brokerage before 2019-10-01", data["brokerage_stress"]),
@@ -176,15 +178,18 @@ def render(report: Report) -> str:
     return "\n".join(parts)
 
 
+def payload(report: Report) -> dict[str, Any]:
+    """The tear sheet as JSON-ready values."""
+    out: dict[str, Any] = _plain(report.data)
+    out["gates"] = [asdict(g) for g in report.gates]
+    out["exit_code"] = report.exit_code
+    return out
+
+
 def write(report: Report, folder: Path) -> tuple[Path, Path]:
     """`tearsheet.json` and `tearsheet.html` in `folder`."""
     folder.mkdir(parents=True, exist_ok=True)
     json_file, html_file = folder / "tearsheet.json", folder / "tearsheet.html"
-    payload = {
-        **_plain(report.data),
-        "gates": [asdict(g) for g in report.gates],
-        "exit_code": report.exit_code,
-    }
-    json_file.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    json_file.write_text(json.dumps(payload(report), indent=1), encoding="utf-8")
     html_file.write_text(render(report), encoding="utf-8")
     return json_file, html_file
