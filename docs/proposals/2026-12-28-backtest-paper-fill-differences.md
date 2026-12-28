@@ -1,7 +1,7 @@
 # Proposal: make the backtest fill the way paper fills (from P1-09)
 
 `qp.validation` is protected, so nothing here is changed. Compared with `qp.validation.backtest`
-on branch `ticket/P1-03` (commit b263a46). Cost per fill is the same: all 544 fills of a 2024
+as merged in PR 56 (commit b263a46). Cost per fill is the same: all 544 fills of a 2024
 replay, recomputed with the backtest's own `_Book._cost`, matched to the paisa. What differs is
 which orders fill and for how many shares.
 
