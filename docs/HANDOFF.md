@@ -362,3 +362,57 @@ change it.
 
 **Decided and built (ADR 0024):** the nightly cross-check change asked for above. A partly verified
 night is degraded, never a pass. Check `lag_only` in the first evening report after the merge.
+
+## Update 2026-12-28 (protected tickets, one-day owner-mode lift)
+
+Aryan lifted owner mode for this day. The GitHub code-owner rule was switched off only for each
+protected merge and restored at once; after every restore the branch protection matched the record
+taken before (`A:\Quant Space\owner-lift-2026-12-28\`). The local hook was not active in that
+session and no guard file was changed. Every merge had green CI and an Opus sign-off.
+
+**Merged:** P0-20 (#54), P1-08 (#55), P1-03 with the survivor-only gate (#56), P1-04 (#59),
+P1-05 (#60), P1-10 (#58), P1-09 (#57). The P0-16 rate proposal and the holdout-loader proposal were already applied
+(checked row by row, status lines updated). P1-10 and P1-09 also edit protected files (`guard.py`, the
+holdout guard list; `backtest.py`) under the same lift. Tickets stay at `review`; unticked boxes are
+listed in each ticket.
+
+**Result so far: nothing passes the gate.** The index trend filter, 2006-2024: Sharpe 0.36
+(Nifty 50 TRI 0.69), CAGR 4.9% (13.0%), max drawdown 52.4%, deflated Sharpe 0.27 at 34 trials
+(needs 0.95; the ledger now holds 54). Momentum has not been run on real data. The holdout has
+never been opened.
+
+**Rules to know now**
+- Do not run `qp validate` in the `Quant Platform` checkout: it appends to the trial ledger there
+  and can block the next pull. Use a research worktree and commit its rows.
+- `qp kill` from any checkout beside `qp-data` halts the real folder, whatever `QP_DATA_DIR` says.
+  Restarting needs the full restart documents.
+- Merge `config/` changes only through a PR merge: a fast-forwarded old commit skips the 24-hour delay.
+
+**Needs a decision from Aryan**
+1. Read the trend-filter tear sheet (P1-03 and P1-04 real-data boxes).
+2. Deflated Sharpe variance floor: keep the house rule, or the paper's variance (about 0.86, still a fail).
+3. Sharpe uses a risk-free rate of 0; a series is needed for excess returns.
+4. Holdout: "one look per strategy name"; how to declare a new version; whether a qualified pass may
+   be opened; what result counts as a pass; minimum holdout length.
+5. A sector data source: without it the risk gate rejects every share buy and momentum stays at 30%
+   invested.
+6. Risk engine: "halve exposure" means 50% of equity; which REG_IND flags block; NIFTYBEES against
+   the 10% cap; exits frozen on a reconciliation-mismatch or stale-data kill; 25% turnover with 15
+   names can stop a small account from ever starting; equity peak after a restart.
+7. Paper orders: a holding with no EQ row cannot be sold, blocks all buys and leaves the drawdown
+   trigger unevaluated; an unverified close blocks exits, kill-switch sells included.
+
+**Needs data from Aryan:** a contract note (P0-20); official files for six stop-day ETF prints;
+holdout-period corporate actions checked against exchange notices before any first look.
+
+**Fix before any holdout look:** unfiled splits in single stocks pass silently; a gap in the middle
+of the action files is not detected.
+
+**Fix before orders are wired into the daily run:** a buy on a consolidation day can be up to 10
+times the approved value and a 2:1 split day sells half (paper and backtest); `qp run daily` typed
+by hand and `qp kill` can use different data folders; `qp.decision` reads the risk limits without
+the 24-hour delay; the backtest should share `qp.decision.limits`.
+
+**Also worth doing:** add `src/qp/decision/limits.py` and `stops.py` to CODEOWNERS and the hook (they
+decide backtest fills). A new data folder reads HALTED until the kill switch is restarted once.
+The nightly task does not yet call the risk engine or the order code.

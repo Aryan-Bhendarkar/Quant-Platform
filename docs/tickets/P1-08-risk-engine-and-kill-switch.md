@@ -20,7 +20,7 @@ Nothing reaches a broker without passing here.
 
 ## Real-data check
 
-- [ ] The `risk-auditor` agent returns SAFE.
+- [x] The `risk-auditor` agent returns SAFE. (Opus review, 2026-12-28, head a615d9e; covers `qp.risk`, not the order wiring.)
 
 ## Result (2026-12-28)
 
