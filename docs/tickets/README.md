@@ -33,7 +33,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-08](P0-08-reproduce-the-nifty-200-momentum-30-index.md) | Reproduce the Nifty 200 Momentum 30 index | P0-03, P0-05, P0-06, P0-15 | – | todo |
 | [P1-01](P1-01-feature-store-with-as-of-and-leakage-tests.md) | Feature store with as_of and leakage tests | P0-05, P0-06 | – | todo |
 | [P1-02](P1-02-strategy-interface-and-index-trend-filter.md) | Strategy interface and index trend filter | P1-01 | – | review |
-| [P1-03](P1-03-validation-harness-walk-forward-and-tear-sheet.md) | Validation harness: walk-forward and tear sheet | P0-03, P0-16, P1-02 | yes | todo |
+| [P1-03](P1-03-validation-harness-walk-forward-and-tear-sheet.md) | Validation harness: walk-forward and tear sheet | P0-03, P0-16, P1-02 | yes | review |
 | [P1-04](P1-04-trial-ledger-mlflow-deflated-sharpe-cpcv.md) | Trial ledger, MLflow, deflated Sharpe, CPCV | P1-03 | yes | todo |
 | [P1-05](P1-05-locked-holdout.md) | Locked holdout | P1-04 | yes | todo |
 | [P1-06](P1-06-nifty-200-momentum-volatility-scaled.md) | Nifty 200 momentum, volatility-scaled | P1-03, P0-08 | – | todo |
