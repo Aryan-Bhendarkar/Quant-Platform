@@ -347,7 +347,12 @@ def _deflated_data(found: dsr.Deflated | None, trial: trials.Trial) -> dict[str,
     if found is None:
         return {"trials": trial.log.trial_count()}
     expected = found.benchmark_sharpe * dsr.PERIODS**0.5
-    return {**asdict(found), "annualised_sharpe_expected_of_no_skill": expected}
+    return {
+        **asdict(found),
+        "annualised_sharpe_expected_of_no_skill": expected,
+        "variance_rule": "house rule, not in the paper (ADR 0025): the variance is the larger of "
+        "the cross-trial variance and the floor (one Sharpe estimate's); the gate uses it",
+    }
 
 
 def _judge_run(

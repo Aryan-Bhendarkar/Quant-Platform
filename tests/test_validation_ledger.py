@@ -339,3 +339,52 @@ def test_a_run_outside_the_log_adds_trials_once_and_never_takes_any(tmp_path: Pa
         with pytest.raises(ledger.LedgerError):
             log.record_unlogged(label, "x", "full", trials=count, why="again")
     assert log.trial_count() == 1
+
+
+def test_the_tear_sheet_shows_both_dsrs_and_calls_the_floor_a_house_rule(
+    tmp_path: Path, data: bt.MarketData
+) -> None:
+    report = validate(
+        "index_trend_filter", data, coverage=Coverage.FULL, benchmark=None, log=_log(tmp_path)
+    )
+    page = tearsheet.render(report)
+    for words in ("cross_trial_variance", "floor_variance", "dsr_cross_trial_only", "house rule"):
+        assert words in page
+
+
+@pytest.mark.parametrize(("listed", "in_mlflow", "counted"), [(5, 10, 10), (10, 5, 10)])
+def test_a_partly_listed_run_counts_the_larger_of_the_two(
+    tmp_path: Path, listed: int, in_mlflow: int, counted: int
+) -> None:
+    log = _log(tmp_path)
+    trial = log.start("x", {}, "full", trials=in_mlflow)
+    log.ledger.unlink()
+    ledger.create(log.ledger)
+    for part in (listed - 2, 2):  # two rows for the one run
+        ledger.append(log.ledger, _row(run_id=trial.run_id, trials=part))
+    assert log.trial_count() == counted
+
+
+@pytest.mark.parametrize(
+    ("target", "damage"),
+    [("run", "empty"), ("run", "gone"), ("experiment", "empty"), ("experiment", "gone")],
+)
+def test_a_damaged_mlflow_store_is_refused_not_undercounted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: bt.MarketData, target: str, damage: str
+) -> None:
+    log = _log(tmp_path)
+    trial = log.start("x", {}, "full", trials=7)
+    experiment = next(p for p in log.tracking.iterdir() if (p / trial.run_id).is_dir())
+    meta = experiment / (trial.run_id if target == "run" else "") / "meta.yaml"
+    meta.unlink() if damage == "gone" else meta.write_bytes(b"")
+    with pytest.raises(ledger.LedgerError, match=r"meta\.yaml"):
+        log.trial_count()
+    before = log.ledger.read_bytes()
+
+    def explode(*_: object) -> None:
+        raise AssertionError("a return was computed")
+
+    monkeypatch.setattr(bt, "_simulate", explode)
+    with pytest.raises(ledger.LedgerError):
+        validate("index_trend_filter", data, coverage=Coverage.FULL, benchmark=None, log=log)
+    assert log.ledger.read_bytes() == before

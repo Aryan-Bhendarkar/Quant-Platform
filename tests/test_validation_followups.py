@@ -108,6 +108,14 @@ def test_the_band_is_measured_in_the_new_price_basis_after_a_split() -> None:
     assert float(book.run.fills[0].price) == pytest.approx(101 * 1.0015, abs=1e-3)
 
 
+def test_the_band_after_a_split_is_not_set_from_the_raw_previous_close() -> None:
+    """10:1: the previous close of 1000 is 100 today, so a buy opening at 103 is above the limit
+    of 102. Against the raw 1000 it would fill at the open."""
+    book = _book((103.0, 104.0, 101.0, 102.0), before=1000.0, factor=0.1)
+    book.buy(ON, 10, DAYS[1], "rebalance")
+    assert float(book.run.fills[0].price) == pytest.approx(102 * 1.0015, abs=1e-3)
+
+
 def test_a_disaster_stop_is_not_a_limit_order() -> None:
     book = _book((70.0, 71.0, 60.0, 65.0))
     _bought(book).stop = 85.0

@@ -84,3 +84,25 @@ def test_near_identical_trials_cannot_make_the_variance_vanish() -> None:
     wide = dsr.deflated_sharpe(_series(), trials=50, trial_sharpes=[-3.0, 0.0, 3.0])
     assert wide.variance == pytest.approx(9.0 / 252)  # annualised in, per period inside
     assert wide.dsr < result.dsr
+
+
+def test_both_variances_and_both_dsrs_are_reported() -> None:
+    """The floor is a house rule: the reader also gets the paper's number."""
+    result = dsr.deflated_sharpe(_series(), trials=50, trial_sharpes=[0.4, 0.5, 0.6])
+    assert result.cross_trial_variance == pytest.approx(0.01 / 252)
+    assert result.floor_variance > result.cross_trial_variance
+    assert result.variance == result.floor_variance
+    paper = dsr.probabilistic_sharpe(
+        result.sharpe,
+        dsr.expected_max_sharpe(0.01 / 252, 50),
+        result.observations,
+        result.skew,
+        result.kurtosis,
+    )
+    assert result.dsr_cross_trial_only == pytest.approx(paper)
+    assert result.dsr_cross_trial_only > result.dsr
+
+
+def test_one_trial_sharpe_has_no_cross_trial_figure() -> None:
+    result = dsr.deflated_sharpe(_series(), trials=1, trial_sharpes=[0.5])
+    assert result.cross_trial_variance is None and result.dsr_cross_trial_only is None

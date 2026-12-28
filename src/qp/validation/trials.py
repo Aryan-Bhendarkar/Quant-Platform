@@ -17,16 +17,20 @@ import getpass
 import hashlib
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from qp.validation import ledger
 
 EXPERIMENT = "qp-validate"
 AUTHOR_ENV = "QP_AUTHOR"
+_RUN_ID = re.compile(r"[0-9a-f]{32}$")
 _SOURCE = Path(__file__).resolve().parents[1]  # src/qp
 _CONFIG = Path(__file__).resolve().parents[3] / "config"
 
@@ -54,6 +58,20 @@ def _client(tracking: Path) -> Any:
     return MlflowClient(tracking_uri=tracking.resolve().as_uri())
 
 
+def _check_store(tracking: Path) -> None:
+    """Every experiment and run folder has a readable `meta.yaml`."""
+    experiments = [p for p in tracking.iterdir() if p.is_dir() and p.name.isdigit()]
+    runs = [p for e in experiments for p in e.iterdir() if p.is_dir() and _RUN_ID.match(p.name)]
+    for folder in (*experiments, *runs):
+        meta = folder / "meta.yaml"
+        try:
+            readable = isinstance(yaml.safe_load(meta.read_text(encoding="utf-8")), dict)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            readable = False
+        if not readable:
+            raise ledger.LedgerError(f"{meta}: missing or unreadable; restore it before any trial")
+
+
 def _experiment(client: Any) -> str:
     found = client.get_experiment_by_name(EXPERIMENT)
     return str(found.experiment_id if found else client.create_experiment(EXPERIMENT))
@@ -68,8 +86,19 @@ class TrialLog:
     author: str = field(default_factory=lambda: os.environ.get(AUTHOR_ENV) or getpass.getuser())
 
     def mlflow_runs(self) -> list[Any]:
+        """Every run of the experiment. A store that does not read cleanly raises `LedgerError`:
+        MLflow skips what it cannot read, which would lower the count."""
         if not self.tracking.exists():
             return []
+        _check_store(self.tracking)
+        try:
+            return self._search()
+        except Exception as error:  # MLflow raises many kinds on a damaged store
+            raise ledger.LedgerError(
+                f"{self.tracking}: MLflow cannot read it ({error!r})"
+            ) from error
+
+    def _search(self) -> list[Any]:
         client = _client(self.tracking)
         found = client.get_experiment_by_name(EXPERIMENT)
         if found is None:
@@ -83,14 +112,24 @@ class TrialLog:
             if not token:
                 return runs
 
+    def _counts(self, rows: list[dict[str, str]]) -> dict[str, int]:
+        """Trials by run: the larger of what the ledger rows and MLflow say."""
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row["run_id"]] = counts.get(row["run_id"], 0) + int(row["trials"])
+        for run in self.mlflow_runs():
+            run_id = run.info.run_id
+            tag = run.data.tags.get("trials")
+            found = int(tag) if tag is not None else int(run_id not in counts)
+            counts[run_id] = max(counts.get(run_id, 0), found)
+        return counts
+
     def _unlisted(self, rows: list[dict[str, str]]) -> list[Any]:
         listed = {row["run_id"] for row in rows}
         return [run for run in self.mlflow_runs() if run.info.run_id not in listed]
 
     def trial_count(self) -> int:
-        rows = ledger.read(self.ledger)
-        extra = sum(int(run.data.tags.get("trials", 1)) for run in self._unlisted(rows))
-        return ledger.trials_in(rows) + extra
+        return sum(self._counts(ledger.read(self.ledger)).values())
 
     def trial_sharpes(self) -> list[float]:
         rows = ledger.read(self.ledger)
@@ -103,7 +142,7 @@ class TrialLog:
         self, strategy: str, params: Mapping[str, Any], coverage: str, *, trials: int
     ) -> Trial:
         """Refuses (`LedgerError`) before anything is computed if either record cannot be made."""
-        ledger.read(self.ledger)
+        self.trial_count()  # both records read cleanly, or nothing is run
         client = _client(self.tracking)
         version = code_version()
         run = client.create_run(
