@@ -24,7 +24,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P0-17](P0-17-automated-news-and-market-research.md) | Automated news collection and Claude research | P0-09 | – | review |
 | [P0-18](P0-18-prove-the-circular-index-windows-were-complete.md) | Prove the circular index windows were complete | P0-16 | – | review |
 | [P0-19](P0-19-keep-an-nse-refusal-across-scheduled-runs.md) | Keep an NSE refusal across scheduled runs | P0-17 | – | todo |
-| [P0-20](P0-20-reconcile-the-cost-model-by-hand-and-against-a-contract-note.md) | Reconcile the cost model by hand and against a contract note | P0-16 | yes | todo |
+| [P0-20](P0-20-reconcile-the-cost-model-by-hand-and-against-a-contract-note.md) | Reconcile the cost model by hand and against a contract note | P0-16 | yes | review |
 | [P0-21](P0-21-capital-gains-tax-history-before-2008-and-2018.md) | Capital-gains tax history before 2008 and 2018 | P0-16 | yes | done |
 | [P0-22](P0-22-daily-run-fetches-the-official-bhavcopy.md) | The daily run fetches the official bhavcopy itself | P0-04, P0-14 | – | review |
 | [P0-23](P0-23-tax-2024-rates-exemption-and-cess-checks.md) | Tax: check the 2024 rates and the exemption, add the 4% cess | P0-21 | yes | review |

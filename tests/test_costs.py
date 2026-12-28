@@ -1090,3 +1090,66 @@ def test_charges_can_be_called_with_explicit_config() -> None:
     config = CostsConfig.load()
     result = share_charges("buy", 100, Decimal("1500"), SEGMENT, date(2026, 11, 10), config=config)
     assert isinstance(result, Charges)
+
+
+# ---------------------------- P0-20: hand reconciliation --------------------
+
+# Worked by hand, with the circular behind each line, in
+# docs/research/p0-20-cost-reconciliation-2026-12-28.md. One round trip of 150 shares (buy at
+# 1,234.00, sell at 1,180.50) in each `must_include_periods` window of config/validation.yaml.
+# Columns follow LINES.
+RECONCILED = [
+    (
+        date(2008, 10, 20),
+        date(2008, 10, 24),
+        ("20.00", "231.38", "19.00", "6.48", "18.51", "0.00", "8.10", "303.47"),
+        ("20.00", "221.34", "18.00", "6.20", "17.71", "0.00", "7.90", "291.15"),
+        ("brokerage", "sebi_fee", "gst"),
+        ("dp_charge", "gst"),
+        "618.22",
+    ),
+    (
+        date(2020, 3, 23),
+        date(2020, 3, 27),
+        ("20.00", "185.10", "5.70", "6.02", "0.19", "0.00", "4.72", "221.73"),
+        ("20.00", "177.08", "5.40", "5.75", "0.18", "0.00", "4.67", "213.08"),
+        (),
+        (),
+        "458.41",
+    ),
+    (
+        date(2022, 3, 15),
+        date(2022, 3, 21),
+        ("20.00", "185.10", "27.77", "6.39", "0.19", "0.00", "4.78", "244.23"),
+        ("20.00", "177.08", "0.00", "6.11", "0.18", "0.00", "4.73", "208.10"),
+        (),
+        (),
+        "475.93",
+    ),
+]
+
+
+@pytest.mark.golden
+@pytest.mark.parametrize(
+    ("bought", "sold", "buy", "sell", "assumed", "dp_assumed", "round_trip"),
+    RECONCILED,
+    ids=["gate-2008-09", "gate-2020", "gate-2022"],
+)
+def test_gate_window_round_trip_matches_the_hand_arithmetic(  # noqa: PLR0917
+    bought: date,
+    sold: date,
+    buy: tuple[str, ...],
+    sell: tuple[str, ...],
+    assumed: tuple[str, ...],
+    dp_assumed: tuple[str, ...],
+    round_trip: str,
+) -> None:
+    bought_leg = share_charges("buy", 150, Decimal("1234.00"), SEGMENT, bought)
+    sold_leg = share_charges("sell", 150, Decimal("1180.50"), SEGMENT, sold)
+    for leg, expected in ((bought_leg, buy), (sold_leg, sell)):
+        assert [getattr(leg, line) for line in LINES] == [Decimal(value) for value in expected]
+        assert leg.assumed == assumed
+    settled = settlement_charges(1, sold)
+    assert settled.assumed == dp_assumed
+    assert (settled.dp_charge, settled.gst) == (Decimal("20.00"), Decimal("3.60"))
+    assert bought_leg.total + sold_leg.total + settled.total == Decimal(round_trip)
