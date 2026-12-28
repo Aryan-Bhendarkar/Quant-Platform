@@ -18,7 +18,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +28,7 @@ import yaml
 
 from qp.validation import ledger
 
+Check = Callable[[list[dict[str, str]]], None]  # refuses a row by raising, under the ledger lock
 EXPERIMENT = "qp-validate"
 AUTHOR_ENV = "QP_AUTHOR"
 _RUN_ID = re.compile(r"[0-9a-f]{32}$")
@@ -139,7 +140,14 @@ class TrialLog:
         return out
 
     def start(
-        self, strategy: str, params: Mapping[str, Any], coverage: str, *, trials: int
+        self,
+        strategy: str,
+        params: Mapping[str, Any],
+        coverage: str,
+        *,
+        trials: int,
+        status: str = "started",
+        check: Check | None = None,
     ) -> Trial:
         """Refuses (`LedgerError`) before anything is computed if either record cannot be made."""
         self.trial_count()  # both records read cleanly, or nothing is run
@@ -153,7 +161,7 @@ class TrialLog:
         for name, value in params.items():
             client.log_param(run.info.run_id, name, value)
         trial = Trial(self, client, run.info.run_id, strategy, version, dict(params), coverage)
-        trial.declare(trials)
+        trial.declare(trials, status, check)
         return trial
 
     def record_prior(self, tearsheet_file: Path, label: str = "") -> None:
@@ -265,11 +273,12 @@ class Trial:
             **over,
         }
 
-    def declare(self, trials: int) -> None:
+    def declare(self, trials: int, status: str = "started", check: Check | None = None) -> None:
         """Count `trials` more backtests, before they are made."""
         self.declared += trials
         self.client.set_tag(self.run_id, "trials", str(self.declared))
-        ledger.append(self.log.ledger, self._row("started", trials, "declared before running"))
+        row = self._row(status, trials, "declared before running")
+        ledger.append(self.log.ledger, row, check)
 
     def finish(
         self,
@@ -305,4 +314,6 @@ class Trial:
                 self.client.log_metric(self.run_id, name, value)
         if sheet is not None:
             self.client.log_dict(self.run_id, dict(sheet), "tearsheet.json")
-        self.client.set_terminated(self.run_id, "FINISHED" if status == "completed" else "FAILED")
+        self.client.set_terminated(
+            self.run_id, "FINISHED" if status.endswith("completed") else "FAILED"
+        )

@@ -9,6 +9,7 @@ from pathlib import Path
 import polars as pl
 
 from qp.data.bhavcopy import SCHEMA, SOURCE, parse
+from qp.validation import guard
 
 KEY = ["date", "symbol", "series"]
 PRICE_TOLERANCE = 0.01  # rupees: two copies of the same bhavcopy row agree to the paisa
@@ -36,7 +37,12 @@ def scan_prices(data_dir: Path) -> pl.LazyFrame:
 
     For ingestion and data checks only. The store holds sessions on and after the locked
     holdout's start; research loads prices through `qp.validation.holdout.research_prices`,
-    never through this function."""
+    never through this function, which refuses them (`guard.OPERATIONAL`)."""
+    guard.require_years(data_dir / "prices_daily", "scan_prices")
+    return _scan_all(data_dir)
+
+
+def _scan_all(data_dir: Path) -> pl.LazyFrame:
     files = sorted((data_dir / "prices_daily").glob("year=*/prices.parquet"))
     if not files:
         return pl.LazyFrame(schema=SCHEMA)
@@ -44,10 +50,13 @@ def scan_prices(data_dir: Path) -> pl.LazyFrame:
 
 
 def read_prices(data_dir: Path) -> pl.DataFrame:
-    return scan_prices(data_dir).collect()
+    guard.require_years(data_dir / "prices_daily", "read_prices")
+    return _scan_all(data_dir).collect()
 
 
 def read_year(data_dir: Path, year: int) -> pl.DataFrame:
+    if year >= guard.holdout_start().year:
+        guard.require_operational(f"read_year({year})")
     target = _year_file(data_dir, year)
     return _scan_year(target).collect() if target.exists() else pl.DataFrame(schema=SCHEMA)
 

@@ -64,7 +64,8 @@ from typing import Any
 
 import polars as pl
 
-from qp.validation.holdout import HoldoutError, holdout_start
+from qp.validation.guard import research_end
+from qp.validation.holdout import HoldoutError
 
 ACTION_SCHEMA: dict[str, Any] = {
     "symbol": pl.String,
@@ -750,7 +751,7 @@ def read_actions(data_dir: Path) -> pl.DataFrame:
             "run `qp data actions` first, then `qp features build`"
         )
     try:
-        cutoff = holdout_start()
+        cutoff = research_end()
     except HoldoutError as error:
         raise ActionsError(f"cannot read the holdout start: {error}") from error
     return pl.read_parquet(file).filter(pl.col("ex_date") < cutoff)

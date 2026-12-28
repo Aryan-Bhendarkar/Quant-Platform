@@ -37,6 +37,7 @@ from qp.data.bhavcopy import SOURCE as OFFICIAL_SOURCE
 from qp.data.calendar import IST
 from qp.data.smartapi import read_broker_prices
 from qp.data.store import scan_prices
+from qp.validation import guard
 
 URL = "https://mcp.nseindia.in/bhavcopy/cm/mcp"
 TOOLS = frozenset(
@@ -870,6 +871,7 @@ def close_verification(
     nightly check confirmed that very close against NSE. Nothing is verified on a session that is
     suspect or whose report cannot be read. A passing status alone verifies nothing: a `sampled`
     check compares only some of the symbols."""
+    guard.require_years(data_dir / "prices_daily", "close_verification")
     rows = scan_prices(data_dir).filter(pl.col("date") == session).collect()
     held = dict(
         stored_closes(rows, read_broker_prices(data_dir), session)

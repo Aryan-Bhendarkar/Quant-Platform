@@ -18,7 +18,7 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from filelock import FileLock
@@ -117,8 +117,13 @@ def create(path: Path) -> None:
         raise LedgerError(f"{path}: {error}") from error
 
 
-def append(path: Path, row: Mapping[str, object]) -> None:
-    """Add one row. Every column must be given."""
+def append(
+    path: Path,
+    row: Mapping[str, object],
+    check: Callable[[list[dict[str, str]]], None] | None = None,
+) -> None:
+    """Add one row. Every column must be given. `check` sees the earlier rows under the same lock
+    and raises to refuse the row."""
     _refuse_real_in_tests(path)
     if set(row) != set(COLUMNS):
         raise LedgerError(f"a row needs exactly the columns {','.join(COLUMNS)}")
@@ -127,7 +132,9 @@ def append(path: Path, row: Mapping[str, object]) -> None:
         raise LedgerError(f"{path}: no ledger; it is never started afresh")
     with _lock(path):
         old = _content(path)
-        _parse(path, old)
+        rows = _parse(path, old)
+        if check:
+            check(rows)
         new = old + _line(values)
         _parse(path, new)
         _replace(path, new)
