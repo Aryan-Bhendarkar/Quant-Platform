@@ -328,3 +328,14 @@ def test_an_earlier_tear_sheet_is_counted_once(tmp_path: Path) -> None:
     with pytest.raises(ledger.LedgerError, match="already"):
         log.record_prior(sheet)
     assert log.trial_count() == 6
+
+
+def test_a_run_outside_the_log_adds_trials_once_and_never_takes_any(tmp_path: Path) -> None:
+    log = _log(tmp_path)
+    log.record_unlogged("probe", "x", "full", trials=1, why="a probe")
+    row = ledger.read(log.ledger)[0]
+    assert row["sharpe_wf"] == "" and row["status"] == "backfill"
+    for label, count in (("probe", 1), ("other", 0), ("other", -1)):
+        with pytest.raises(ledger.LedgerError):
+            log.record_unlogged(label, "x", "full", trials=count, why="again")
+    assert log.trial_count() == 1

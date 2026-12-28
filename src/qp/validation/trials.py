@@ -17,7 +17,7 @@ import getpass
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -117,47 +117,77 @@ class TrialLog:
         trial.declare(trials)
         return trial
 
-    def record_prior(self, tearsheet_file: Path) -> None:
+    def record_prior(self, tearsheet_file: Path, label: str = "") -> None:
         """Count a run made before the ledger existed, from its tear sheet. Trials: the base and
         each perturbation, twice if the brokerage rerun was made."""
         sheet = json.loads(tearsheet_file.read_text(encoding="utf-8"))
-        label = f"prior-{tearsheet_file.parent.name}"
-        if any(row["notes"].startswith(f"{label}:") for row in ledger.read(self.ledger)):
-            raise ledger.LedgerError(f"{label} is already in the ledger")
         sharpes = [sheet["metrics"]["sharpe"], *(v["sharpe"] for v in sheet["perturbation"])]
         stress = sheet.get("brokerage_stress")
         count = len(sharpes) * (2 if stress else 1)
         if stress:
             sharpes.append(stress["metrics"]["sharpe"])
+        self.record_unlogged(
+            label or f"prior-{tearsheet_file.parent.name}",
+            sheet["strategy"],
+            sheet["coverage"],
+            trials=count,
+            why="run before the ledger existed, entered from its tear sheet",
+            sharpes=sharpes,
+            max_dd=sheet["metrics"]["max_drawdown"],
+            when=sheet["generated"],
+            sheet=sheet,
+        )
+
+    def record_unlogged(
+        self,
+        label: str,
+        strategy: str,
+        coverage: str,
+        *,
+        trials: int,
+        why: str,
+        sharpes: Sequence[float] = (),
+        max_dd: float | None = None,
+        when: str = "",
+        sheet: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Count backtests that were made outside this log, once per `label`. The first of
+        `sharpes` is the base run's; none are given if none were kept."""
+        if trials < 1:
+            raise ledger.LedgerError(f"{label}: a record adds trials, never takes them away")
+        if any(row["notes"].startswith(f"{label}:") for row in ledger.read(self.ledger)):
+            raise ledger.LedgerError(f"{label} is already in the ledger")
+        seen = json.dumps(list(sharpes))
         client = _client(self.tracking)
         run = client.create_run(
             _experiment(client),
             run_name=label,
             tags={
-                "coverage": sheet["coverage"],
-                "strategy": sheet["strategy"],
-                "trials": str(count),
-                "trial_sharpes": json.dumps(sharpes),
+                "coverage": coverage,
+                "strategy": strategy,
+                "trials": str(trials),
+                "trial_sharpes": seen,
             },
         )
-        client.log_dict(run.info.run_id, sheet, "tearsheet.json")
+        if sheet is not None:
+            client.log_dict(run.info.run_id, dict(sheet), "tearsheet.json")
         client.set_terminated(run.info.run_id)
         row = {
             "run_id": run.info.run_id,
-            "timestamp_utc": sheet["generated"],
-            "strategy": sheet["strategy"],
+            "timestamp_utc": when or datetime.now(UTC).isoformat(timespec="seconds"),
+            "strategy": strategy,
             "strategy_version": "unrecorded",
             "params_json": "{}",
             "author": self.author,
-            "sharpe_wf": f"{sheet['metrics']['sharpe']:.6f}",
+            "sharpe_wf": f"{sharpes[0]:.6f}" if sharpes else "",
             "dsr": "",
-            "max_dd": f"{sheet['metrics']['max_drawdown']:.6f}",
+            "max_dd": "" if max_dd is None else f"{max_dd:.6f}",
             "passed": "false",
-            "notes": f"{label}: run before the ledger existed, entered from its tear sheet",
-            "coverage": sheet["coverage"],
+            "notes": f"{label}: {why}",
+            "coverage": coverage,
             "status": "backfill",
-            "trials": count,
-            "trial_sharpes_json": json.dumps(sharpes),
+            "trials": trials,
+            "trial_sharpes_json": seen,
         }
         ledger.append(self.ledger, row)
 

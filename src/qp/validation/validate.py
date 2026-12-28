@@ -202,10 +202,8 @@ class _Judged:
                 rate_dependent=True,
             ),
             self._benchmark_gate(),
-            gates.check(
-                "tax_complete",
-                bool(rules["costs"]["include_tax"]) and run.untaxed_gain <= 0,
-                f"Rs {run.untaxed_gain:.2f} gain realised in funds whose tax is not modelled",
+            gates.tax_complete(
+                run.untaxed_by_year, include_tax=bool(rules["costs"]["include_tax"])
             ),
         ]
         return out

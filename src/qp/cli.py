@@ -955,7 +955,7 @@ def validate_strategy(
     out: Annotated[str, typer.Option(help="Folder for tearsheet.json and tearsheet.html.")] = "",
 ) -> None:
     """The backtest gate (P1-03): walk-forward with costs and tax against Nifty 50 TRI. Exit code
-    0 only if every gate passes, 2 if passes rest mostly on assumed rates, else 1."""
+    0 only if every gate passes, 3 if passes rest mostly on assumed rates, else 1."""
     from qp.coverage import SurvivorOnlyError, require_full  # noqa: PLC0415
     from qp.validation import backtest as bt  # noqa: PLC0415
     from qp.validation import ledger, tearsheet, trials  # noqa: PLC0415

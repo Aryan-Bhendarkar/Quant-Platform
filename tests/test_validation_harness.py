@@ -466,7 +466,7 @@ def test_a_pass_priced_mostly_from_assumed_rates_is_not_plain() -> None:
     ("statuses", "code"),
     [
         ([gates.PASS, gates.PASS], 0),
-        ([gates.PASS, gates.PASS_ASSUMED], 2),
+        ([gates.PASS, gates.PASS_ASSUMED], 3),
         ([gates.PASS_ASSUMED, gates.FAIL], 1),
         ([], 1),
     ],

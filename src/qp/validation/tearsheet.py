@@ -17,7 +17,10 @@ from qp.validation.backtest import BacktestRun
 _LIMITS = (
     "No dividends are credited (the benchmark is total return).",
     "Sharpe ratios use a zero risk-free rate; cash earns nothing.",
-    "The 2% limit-price band on live orders is not modelled: every order fills at the next open.",
+    "The live drawdown ladder (halve exposure at 15% from the peak, kill switch at 20%) is not "
+    "applied.",
+    "The ETF sleeve skips the 15% annual volatility target.",
+    "No averaging down is not enforced.",
     "Tax: no surcharge, no loss carried forward, charges not deducted from gains.",
 )
 
@@ -104,6 +107,7 @@ def build(
         "tax_assumed": sorted({name for r in run.taxes.values() for name in r.assumed}),
         "taxes": taxes,
         "untaxed_fund_gain": run.untaxed_gain,
+        "untaxed_fund_gain_by_year": run.untaxed_by_year,
         "written_off": run.written_off,
         "fills": len(run.fills),
         "stop_fills": sum(f.reason == "stop" for f in run.fills),
@@ -149,7 +153,9 @@ def _pairs(title: str, values: Mapping[str, Any] | None) -> str:
 
 def render(report: Report) -> str:
     data = _plain(report.data)
-    verdict = {0: "PASSED", 1: "FAILED", 2: "NOT A PLAIN PASS (assumed rates)"}[report.exit_code]
+    verdict = {0: "PASSED", 1: "FAILED", gates.QUALIFIED: "NOT A PLAIN PASS (assumed rates)"}[
+        report.exit_code
+    ]
     single = {
         k: v
         for k, v in data.items()
