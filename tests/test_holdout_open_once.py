@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +18,7 @@ import numpy as np
 import polars as pl
 import pytest
 
+from pipelines.state import State
 from qp import coverage as cov
 from qp.data import (
     announcements,
@@ -32,6 +33,7 @@ from qp.data import universe_membership as um
 from qp.data.bhavcopy import SCHEMA
 from qp.data.calendar import IST
 from qp.features.store import FeatureView
+from qp.monitor import status
 from qp.strategies import base
 from qp.validation import backtest as bt
 from qp.validation import guard, holdout, ledger, trials
@@ -613,3 +615,48 @@ def test_a_notebook_cannot_read_recent_rows_through_the_helpers(tmp_path: Path, 
     _unreadable(tmp_path, "prices_daily/year=2026")
     with pytest.raises(holdout.HoldoutError, match="holdout"):
         _notebook(call, um=um, nse_mcp=nse_mcp, broker_jobs=broker_jobs, date=date, d=tmp_path)
+
+
+# -- P1-10: `qp.monitor.status` is operational, and hands research no holdout data -----------
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "status.daily_symbols(d, ['NIFTYBEES'], on_or_before=date(2026, 1, 5))",
+        "status.nse_mcp.close_verification(d, date(2026, 1, 5))",
+    ],
+)
+def test_a_notebook_cannot_reach_the_loaders_through_qp_monitor(tmp_path: Path, call: str) -> None:
+    _unreadable(tmp_path, "prices_daily/year=2026")
+    with pytest.raises(holdout.HoldoutError, match="holdout"):
+        _notebook(call, status=status, date=date, d=tmp_path)
+
+
+def test_what_status_hands_a_notebook_holds_no_holdout_figure(tmp_path: Path) -> None:
+    day = date(2026, 1, 5)
+    values: dict[str, object] = {name: None for name in SCHEMA}
+    values |= {"date": day, "symbol": "ABC", "series": "EQ", "source": "tejhq"}
+    values |= {"close": 4321.75, "volume": 987654, "turnover": 8765432.25}
+    store.write_year(tmp_path, 2026, pl.DataFrame([values], schema=SCHEMA))
+    # the text `nse_check` leaves in the run record when a close differs
+    said = "stored closes differ from NSE (stored, NSE): {'ABC': (4321.75, 4400)}; was 4321.75"
+    with State(tmp_path / "state.duckdb") as state:
+        state.start_run("r1", datetime(2026, 1, 5, 20, tzinfo=UTC))
+        state.record_step("r1", day, "nse_check", "failed", said)
+        state.finish_run("r1", datetime(2026, 1, 5, 21, tzinfo=UTC), "failed", said)
+    got: dict[str, object] = {}
+    _notebook(
+        "got['out'] = status.collect(d, now=now, etfs=['ABC'], max_pending=5)",
+        status=status,
+        got=got,
+        d=tmp_path,
+        now=datetime(2026, 1, 5, 20, tzinfo=UTC),
+    )
+    out = got["out"]
+    assert isinstance(out, status.Snapshot)
+    text = "\n".join([*status.status_lines(out), *out.steps, *out.problems])
+    assert "0 of 1 closes verified" in text  # it did read that session
+    assert "stored closes differ from NSE" in text
+    for figure in ("4321", "4400", "987654", "8765432"):
+        assert figure not in text

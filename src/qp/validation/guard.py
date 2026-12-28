@@ -53,6 +53,9 @@ OPERATIONAL = frozenset(
         "src/qp/data/third_party.py",
         "src/qp/data/update.py",
         "src/qp/data/verify.py",
+        # P1-10: `qp status` and `qp report daily` verify the latest closes (ADR 0024). It hands
+        # back counts and symbol names, never a price or a return.
+        "src/qp/monitor/status.py",
         "src/qp/validation/holdout.py",  # research_prices, which filters
         "pipelines/daily.py",
         "pipelines/news.py",

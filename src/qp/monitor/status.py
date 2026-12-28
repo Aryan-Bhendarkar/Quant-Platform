@@ -4,6 +4,7 @@ Fails closed: whatever is missing or unreadable is a problem, never a clean resu
 operational, not research, so it reads the latest sessions (close verification, ADR 0024). It
 shows no price and no return."""
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -41,6 +42,12 @@ class Snapshot:
         if self.halted:
             return 2
         return 1 if self.problems else 0
+
+
+def _no_figures(text: str) -> str:
+    """Text written elsewhere (the run record, an error) with its figures taken out: a failed NSE
+    check records the closes that differed, and no price or return is shown here."""
+    return re.sub(r"\d+\.\d+", "#", re.sub(r"\{[^}]*\}?", "{not shown}", text))
 
 
 def _kill_switch(data_dir: Path, out: Snapshot) -> None:
@@ -85,7 +92,8 @@ def _last_run(data_dir: Path, out: Snapshot) -> tuple[bool, date | None]:
                 "where s.step = 'nse_check' order by r.started_at desc, s.session desc limit 1"
             ).fetchone()
     except duckdb.Error as error:
-        out.problems.append(f"the run record cannot be read (is a run in progress?): {error}")
+        why = _no_figures(str(error))
+        out.problems.append(f"the run record cannot be read (is a run in progress?): {why}")
         return False, None
     if run is None:
         out.problems.append("no daily run is recorded")
@@ -93,8 +101,11 @@ def _last_run(data_dir: Path, out: Snapshot) -> tuple[bool, date | None]:
     _, status, started, ended, detail = run
     out.run.append(f"Last daily run: {status}, started {started}, ended {ended or 'never'}")
     if detail:
-        out.run.append(f"  {detail}")
-    out.steps = [f"{session} {step}: {what} {why}".rstrip() for session, step, what, why in steps]
+        out.run.append(f"  {_no_figures(detail)}")
+    out.steps = [
+        f"{session} {step}: {what} {_no_figures(why)}".rstrip()
+        for session, step, what, why in steps
+    ]
     if status not in _DONE:
         out.problems.append(f"last daily run: {status}" + ("" if ended else " (never finished)"))
     if checked and checked[1] == "failed":
@@ -179,7 +190,7 @@ def _closes(
         try:
             verified, good = _verified_text(data_dir, session, etfs)
         except Exception as error:  # no prices, a broken file: unknown, never verified
-            verified, good = f"closes cannot be checked: {error}", 0
+            verified, good = f"closes cannot be checked: {_no_figures(str(error))}", 0
             out.problems.append(f"{session}: closes cannot be checked")
         out.closes.append(f"{session}: {check}; {verified}")
         if "cannot be read" in check:
