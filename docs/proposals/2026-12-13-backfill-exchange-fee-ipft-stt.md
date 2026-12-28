@@ -1,6 +1,11 @@
 # Proposal: backfill exchange fee, IPFT and STT from NSE circulars (P0-16)
 
 - Date: 2026-12-13
+- Status: applied 2026-12-13 (PR #18), verified 2026-12-28: all 8 exchange-fee, 3 IPFT and 3 STT rows
+  are in `config/costs.yaml`; ETF STT by instrument is in `charges()`; boundary tests, the pinned
+  earliest date and the `verification` field are in `tests/test_costs.py`. The unsourced periods
+  were settled by ADR 0019 (and the SEBI fee is now sourced from 2009-07-01). The stock discount
+  under "Not modelled" is still not modelled.
 - Zone: protected (the cost table). Not edited here; apply in an owner-mode session.
 - Evidence: the circulars below, fetched from NSE and read in full. Cached under
   `QP_DATA_DIR/raw/nse/` with SHA-256 in `manifest_nse.csv`.
