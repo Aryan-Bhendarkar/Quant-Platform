@@ -1,0 +1,454 @@
+"""The OMS: one path for orders, idempotent, fail closed (P1-09)."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
+from exec_helpers import (
+    ALL,
+    CASH,
+    COSTS,
+    LAST,
+    SAFE,
+    STOCKS,
+    TRADE,
+    Book,
+    D,
+    bar,
+    buys,
+    checked,
+    market,
+    session,
+)
+
+from qp.execution.oms import Oms
+from qp.execution.paper import PaperAdapter
+from qp.execution.types import (
+    AdapterRejected,
+    AdapterUnknown,
+    CloseCheck,
+    Intent,
+    SentOrder,
+)
+from qp.risk.killswitch import KillSwitchError
+
+ATR = {s: 2.0 for s in ALL}
+
+
+def outcome(results: list[Any], symbol: str) -> Any:
+    (found,) = [r for r in results if r.symbol == symbol]
+    return found
+
+
+def test_an_approved_order_carries_the_tag_and_a_limit_inside_the_band(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    results = book.oms.submit(buys(STOCKS[:16]), market())
+    assert {r.status for r in results} == {"open"}
+    sent = book.adapter.lookup(results[0].client_id)
+    assert sent is not None
+    assert sent.tag == "qp-test"
+    assert sent.limit_price == D("102.00")
+
+
+def test_a_limit_outside_the_band_is_refused_by_the_gate(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    intents = [*buys(STOCKS[:15]), Intent("S15", "buy", 100, limit_price=D("102.01"))]
+    result = outcome(book.oms.submit(intents, market()), "S15")
+    assert result.status == "refused"
+    assert "price_outside_band" in result.reasons
+
+
+def test_a_retry_sends_nothing_twice(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    first = book.oms.submit(buys(STOCKS[:16]), market())
+    book.reopen()
+    again = book.oms.submit(buys(STOCKS[:16], 120), market())  # even with a new quantity
+    assert [r.client_id for r in again] == [r.client_id for r in first]
+    assert {r.status for r in again} == {"open"}
+    book.oms.settle(session(), atr=ATR)
+    assert book.adapter.positions() == {s: 100 for s in STOCKS[:16]}
+    assert {r.status for r in book.oms.submit(buys(STOCKS[:16]), market())} == {"filled"}
+
+
+class Crashing(PaperAdapter):
+    """Dies right after the broker has taken the order."""
+
+    crash = True
+
+    def send(self, order: SentOrder) -> None:
+        super().send(order)
+        if Crashing.crash:
+            Crashing.crash = False
+            raise RuntimeError("power cut")
+
+
+def test_a_crash_between_send_and_record_does_not_send_again(tmp_path: Path) -> None:
+    Crashing.crash = True
+    book = Book(tmp_path, adapter=lambda f: Crashing(f / "broker.json", CASH, COSTS))
+    with pytest.raises(RuntimeError):
+        book.oms.submit(buys(STOCKS[:16]), market())
+    book.reopen()
+    results = book.oms.submit(buys(STOCKS[:16]), market())
+    assert {r.status for r in results} == {"open"}
+    book.oms.settle(session(), atr=ATR)
+    assert book.adapter.positions() == {s: 100 for s in STOCKS[:16]}
+    assert book.oms.reconcile() == ()
+
+
+class Lost(PaperAdapter):
+    """A broker that may or may not have the order, and cannot say."""
+
+    dedupes_client_ids = False
+    sends = 0
+
+    def send(self, order: SentOrder) -> None:
+        Lost.sends += 1
+        raise AdapterUnknown("timed out")
+
+    def lookup(self, client_id: str) -> SentOrder | None:
+        return None
+
+
+def test_an_order_in_doubt_is_never_sent_again(tmp_path: Path) -> None:
+    Lost.sends = 0
+    book = Book(tmp_path, adapter=lambda f: Lost(f / "broker.json", CASH, COSTS))
+    book.oms.submit([Intent(SAFE, "buy", 10)], market())
+    (result,) = book.oms.submit([Intent(SAFE, "buy", 10)], market())
+    assert Lost.sends == 1
+    assert result.status == "pending"
+
+
+class Refusing(PaperAdapter):
+    def send(self, order: SentOrder) -> None:
+        raise AdapterRejected("margin")
+
+
+def test_repeated_order_errors_trip_the_kill_switch_and_stop_sending(tmp_path: Path) -> None:
+    book = Book(tmp_path, adapter=lambda f: Refusing(f / "broker.json", CASH, COSTS))
+    results = book.oms.submit(buys(STOCKS[:16]), market())
+    assert [r.status for r in results].count("error") == 3
+    assert book.kill.status().halted
+    assert "order_errors" in book.kill.status().reason
+
+
+class Halved(PaperAdapter):
+    """A broker that fills half of every order."""
+
+    def send(self, order: SentOrder) -> None:
+        super().send(replace(order, quantity=order.quantity // 2))
+
+
+def test_a_partial_fill_is_booked_as_it_happened(tmp_path: Path) -> None:
+    book = Book(tmp_path, adapter=lambda f: Halved(f / "broker.json", CASH, COSTS))
+    book.oms.submit(buys(STOCKS[:16]), market())
+    report = book.oms.settle(session(), atr=ATR)
+    assert {(o.status, o.quantity, o.filled_quantity) for o in book.oms.orders()} == {
+        ("partial", 100, 50)
+    }
+    assert report.mismatches == ()
+    assert book.oms.positions() == book.adapter.positions()
+    assert book.adapter.stops()["S00"].quantity == 50
+
+
+def test_shortfall_is_recorded_for_every_fill_and_order(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    for order in book.oms.orders():
+        assert order.decision_close == D(100)
+        assert order.shortfall_bps == D(15)  # 15 bps of slippage, open = close
+
+
+def test_an_unfilled_limit_order_keeps_its_decision_close(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    report = book.oms.settle(session(bars={"S00": bar("S00", "103")}), atr=ATR)
+    assert report.expired["qp-20261228-B-S-S00"] == "limit_not_reached"
+    order = next(o for o in book.oms.orders() if o.symbol == "S00")
+    assert (order.status, order.decision_close, order.shortfall_bps) == ("expired", D(100), None)
+
+
+def test_two_sells_of_one_isin_pay_the_dp_charge_once(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    intents = [Intent("S00", "sell", 40), Intent("S01", "sell", 40)]
+    book.oms.submit(intents, market(last, trade))
+    # S00 also gaps through its stop: a second sell of the same ISIN that day
+    report = book.oms.settle(session(trade, bars={"S00": bar("S00", "99", "50")}), atr=ATR)
+    sells = [f for f in report.fills if f.side == "sell"]
+    assert sorted(f.symbol for f in sells) == ["S00", "S00", "S01"]
+    assert report.dp_charge == D("47.20")
+    assert report.mismatches == ()
+    assert book.oms.positions()["S01"] == 60
+    assert "S00" not in book.oms.positions()
+
+
+def test_a_stop_and_an_exit_on_one_day_sell_once(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    book.oms.submit([Intent("S00", "sell", 100)], market(last, trade))
+    report = book.oms.settle(session(trade, bars={"S00": bar("S00", "99", "70")}), atr=ATR)
+    assert [f.quantity for f in report.fills] == [100]
+    assert "S00" not in book.adapter.positions()
+    assert "S00" not in book.adapter.stops()
+    assert report.mismatches == ()
+
+
+class DoubleSell(PaperAdapter):
+    """A broker on which the resting stop and the exit order both filled."""
+
+    def execute(self, data: Any) -> Any:
+        result = super().execute(data)
+        sells = [f for f in result.fills if f.side == "sell"]
+        extra = tuple(
+            replace(f, fill_id=f"gtt-{f.fill_id}", client_id=f"gtt-{data.session}-{f.symbol}")
+            for f in sells
+        )
+        return replace(result, fills=result.fills + extra)
+
+
+def test_a_stop_and_an_exit_both_filling_trips_reconciliation(tmp_path: Path) -> None:
+    book = Book(tmp_path, adapter=lambda f: DoubleSell(f / "broker.json", CASH, COSTS))
+    book.filled()
+    last, trade = book.next_day()
+    book.oms.submit([Intent("S00", "sell", 100)], market(last, trade))
+    report = book.oms.settle(session(trade), atr=ATR)
+    assert report.mismatches
+    assert book.kill.status().halted
+    assert any("reconcil" in a.lower() for a in book.alerts)
+
+
+class Drifted(PaperAdapter):
+    drift = False
+
+    def positions(self) -> dict[str, int]:
+        held = super().positions()
+        if Drifted.drift and held:
+            first = sorted(held)[0]
+            held[first] -= 1
+        return held
+
+
+def test_a_position_mismatch_trips_the_kill_switch_and_blocks_orders(tmp_path: Path) -> None:
+    Drifted.drift = False
+    book = Book(tmp_path, adapter=lambda f: Drifted(f / "broker.json", CASH, COSTS))
+    book.filled()
+    Drifted.drift = True
+    last, trade = book.next_day()
+    (result,) = book.oms.submit([Intent("S01", "sell", 10)], market(last, trade))
+    assert result.status == "refused"
+    assert result.reasons == ("kill_switch_halted",)
+    assert book.oms.gate_state(market(last, trade)).reconciled is False
+    assert "reconciliation_mismatch" in book.kill.status().reason
+
+
+def test_a_resting_disaster_stop_does_not_block_the_exit(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    assert book.adapter.stops()["S00"].quantity == 100
+    last, trade = book.next_day()
+    state = book.oms.gate_state(market(last, trade))
+    assert state.open_orders == ()
+    (result,) = book.oms.submit([Intent("S00", "sell", 100)], market(last, trade))
+    assert (result.status, result.quantity) == ("open", 100)
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        checked(LAST, ALL, {"S00": "not the official bhavcopy close and not confirmed"}),
+        checked(LAST, ALL, {s: "the session is suspect" for s in ALL}),
+        checked(LAST, ALL, {"S00": "no stored EQ close"}),
+        checked(LAST, [s for s in ALL if s != "S00"]),  # never asked
+        checked(date(2026, 12, 23), ALL),  # asked about another session
+    ],
+)
+def test_an_unverified_close_gets_no_order(tmp_path: Path, check: CloseCheck) -> None:
+    book = Book(tmp_path)
+    result = outcome(book.oms.submit(buys(STOCKS[:17]), market(check=check)), "S00")
+    assert result.status == "refused"
+    assert any(r.startswith("unverified_close") for r in result.reasons)
+    assert book.adapter.lookup(result.client_id) is None
+
+
+def test_a_fill_on_an_unverified_session_is_flagged_and_alerted(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    bad = checked(TRADE, ALL, {"S00": "not confirmed"})
+    report = book.oms.settle(session(check=bad), atr=ATR)
+    assert any("S00" in line for line in report.unverified)
+    assert any("unverified" in a.lower() for a in book.alerts)
+
+
+def test_a_settlement_can_be_run_twice(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    first = book.oms.settle(session(), atr=ATR)
+    book.reopen()
+    assert book.oms.settle(session(), atr=ATR) == first
+    assert book.oms.positions() == book.adapter.positions()
+
+
+def test_a_crash_while_recording_a_settlement_is_recovered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+
+    def die(*_: object) -> None:
+        raise RuntimeError("power cut")
+
+    monkeypatch.setattr(type(book.oms), "_record_stops", die)
+    with pytest.raises(RuntimeError):
+        book.oms.settle(session(), atr=ATR)
+    monkeypatch.undo()
+    book.reopen()
+    assert book.oms.positions() == {}  # nothing half recorded
+    report = book.oms.settle(session(), atr=ATR)
+    assert report.mismatches == ()
+    assert len(report.fills) == 16
+
+
+def test_a_split_rescales_the_position_and_the_stop(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    before = book.adapter.stops()["S00"].trigger
+    split = bar("S00", "50", ratio=D(2))
+    report = book.oms.settle(session(date(2026, 12, 29), bars={"S00": split}), atr=ATR)
+    assert book.oms.positions()["S00"] == 200
+    assert book.adapter.stops()["S00"].trigger == pytest.approx(before / 2)
+    assert report.fills == ()  # the halved price is not a stop hit
+    assert report.mismatches == ()
+
+
+def test_the_report_names_assumed_rates_and_etfs_are_priced_as_funds(tmp_path: Path) -> None:
+    segments = {
+        name: {**t, "brokerage": [{**x, "verification": "assumed"} for x in t["brokerage"]]}
+        for name, t in COSTS.segments.items()
+    }
+    costs = replace(COSTS, segments=segments)
+    book = Book(tmp_path, adapter=lambda f: PaperAdapter(f / "broker.json", CASH, costs))
+    book.oms.submit([Intent(SAFE, "buy", 100), Intent("NIFTYBEES", "buy", 100)], market())
+    report = book.oms.settle(session(), atr=ATR)
+    assert {f.instrument for f in report.fills} == {"equity_fund_unit", "other_fund_unit"}
+    assert "brokerage" in report.assumed
+
+
+def test_the_kill_switch_cancels_sells_and_moves_to_the_safe_etf(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    book.oms.submit([Intent("S00", "sell", 100)], market(last, trade))
+    results = book.oms.kill("manual", "owner", market(last, trade))
+    assert book.kill.status().halted
+    assert {r.symbol for r in results} == {*STOCKS[:16], SAFE}
+    assert {r.status for r in results} == {"open"}
+    assert all(r.client_id.split("-")[3] == "K" for r in results)
+    assert any("KILL SWITCH" in a for a in book.alerts)
+
+
+def test_a_halted_switch_blocks_buys(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.kill.trip("manual", "test", now=book.clock())
+    results = book.oms.submit(buys(STOCKS[:16]), market())
+    assert all("kill_switch_halted" in r.reasons for r in results)
+
+
+def test_a_kill_switch_that_cannot_save_stops_the_oms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = Book(tmp_path)
+
+    def broken(*_: object, **__: object) -> None:
+        raise KillSwitchError("DO NOT TRADE")
+
+    monkeypatch.setattr(book.kill, "trip", broken)
+    with pytest.raises(KillSwitchError):
+        book.oms.kill("manual", "owner", market())
+    assert any("DO NOT TRADE" in a for a in book.alerts)
+    with pytest.raises(KillSwitchError):
+        book.oms.submit(buys(STOCKS[:16]), market())
+
+
+def test_a_drawdown_to_the_last_rung_trips(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled(quantity=150)  # about a quarter of the book: the turnover limit
+    crash = {s: bar(s, "1", "1") for s in STOCKS}
+    book.oms.settle(session(date(2026, 12, 29), bars=crash), atr=ATR)
+    assert "drawdown_ladder" in book.kill.status().reason
+
+
+def test_orders_are_rate_limited(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    assert sum(book.clock.slept) >= 7  # 16 orders at 2 a second
+
+
+def test_only_paper_mode_is_accepted(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    with pytest.raises(ValueError, match="paper"):
+        Oms(
+            tmp_path / "live.duckdb",
+            book.adapter,
+            book.kill,
+            book.oms.config,
+            COSTS,
+            mode="live",
+            algo_tag="x",
+            initial_cash=CASH,
+            alert=print,
+            previous_session=lambda day: day,
+        )
+
+
+def test_a_halt_from_outside_is_carried_out_the_next_evening(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    book.kill.trip("manual", "from the UI", now=book.clock())
+    last, trade = book.next_day()
+    (strategy,) = book.oms.submit([Intent("S16", "buy", 10)], market(last, trade))
+    assert strategy.reasons == ("kill_switch_halted",)
+    exits = [o for o in book.oms.orders() if o.origin == "kill_switch"]
+    assert {o.symbol for o in exits} == {*STOCKS[:16], SAFE}
+    assert {o.status for o in exits} == {"open"}
+
+
+def test_a_halt_is_not_lost_by_a_crash_after_the_settlement_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = Book(tmp_path)
+    book.filled(quantity=150)
+    crash = session(date(2026, 12, 29), bars={s: bar(s, "1", "1") for s in STOCKS})
+
+    def die(*_: object) -> None:
+        raise RuntimeError("power cut")
+
+    monkeypatch.setattr(type(book.oms), "_after", die)
+    with pytest.raises(RuntimeError):
+        book.oms.settle(crash, atr=ATR)
+    monkeypatch.undo()
+    book.reopen()
+    book.oms.settle(crash, atr=ATR)
+    assert "drawdown_ladder" in book.kill.status().reason
+
+
+def test_too_many_pending_sessions_trips_stale_data(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    results = book.oms.submit(buys(STOCKS[:16]), market(pending_sessions=6))
+    assert {r.status for r in results} == {"refused"}
+    assert "stale_data" in book.kill.status().reason
+
+
+def test_an_order_on_a_split_day_keeps_its_shares_and_rescales_its_limit(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    report = book.oms.settle(session(bars={"S00": bar("S00", "50", ratio=D(2))}), atr=ATR)
+    assert report.expired == {}
+    assert book.oms.positions()["S00"] == 100
+    order = next(o for o in book.oms.orders() if o.symbol == "S00")
+    assert order.shortfall_bps == D(15)  # against the close in the new shares

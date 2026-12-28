@@ -40,8 +40,8 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P1-07](P1-07-portfolio-construction.md) | Portfolio construction | P1-06 | – | todo |
 | [P1-11](P1-11-risk-flag-data-surveillance-pledges-price-bands.md) | Risk-flag data: surveillance, pledges, price bands, results blackout | P0-10, P0-11 | – | todo |
 | [P1-08](P1-08-risk-engine-and-kill-switch.md) | Risk engine and kill switch | P1-07, P1-11 | yes | review |
-| [P1-09](P1-09-oms-and-openalgo-adapter-paper-mode.md) | OMS and OpenAlgo adapter (paper mode) | P1-08 | – | todo |
-| [P1-10](P1-10-qp-command-line-tool.md) | `qp` command-line tool | P1-03 | – | todo |
+| [P1-09](P1-09-oms-and-openalgo-adapter-paper-mode.md) | OMS and OpenAlgo adapter (paper mode) | P1-08 | – | review |
+| [P1-10](P1-10-qp-command-line-tool.md) | `qp` command-line tool | P1-03 | – | review |
 
 ## Later phases (expanded into tickets when the phase starts)
 

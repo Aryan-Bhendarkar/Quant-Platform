@@ -53,9 +53,16 @@ OPERATIONAL = frozenset(
         "src/qp/data/third_party.py",
         "src/qp/data/update.py",
         "src/qp/data/verify.py",
+        # P1-10: `qp status` and `qp report daily` verify the latest closes (ADR 0024). It reads
+        # recent sessions and hands back counts, verification reasons and symbol names, with no
+        # price, volume or return. The entry is per file, so any code may call its `collect()`.
+        "src/qp/monitor/status.py",
         "src/qp/validation/holdout.py",  # research_prices, which filters
         "pipelines/daily.py",
         "pipelines/news.py",
+        # close_check (ADR 0024, P1-09): live gating of paper orders. It applies
+        # require_operational to its own caller, so it is no way round for research.
+        "pipelines/paper.py",
         "pipelines/steps.py",
     )
 )

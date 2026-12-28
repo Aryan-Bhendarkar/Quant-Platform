@@ -47,17 +47,36 @@ UNCAPPED = (
     "src/qp/data/regulator_feeds.py",
     "pipelines/news.py",
     "src/qp/cli.py",
+    # P1-10: `qp status` and `qp report daily` check the latest closes (ADR 0024); operational,
+    # and they show no price and no return.
+    "src/qp/monitor/status.py",
     "src/qp/validation/holdout.py",
     # The lock itself (P1-05): holds the config-folder setting moved out of holdout.py.
     "src/qp/validation/guard.py",
 )
+# A file that is checked like any other, but for these exact imports. pipelines/paper.py gates live
+# paper orders on the recent closes (ADR 0024); it refuses a caller that is not operational.
+FILE_ALLOWED = {
+    "pipelines/paper.py": {
+        "from qp.data.nse_mcp import close_verification",
+        "from qp.validation.guard import require_operational",
+    }
+}
 # The only names checked code may import from the data layer or the holdout module.
 ALLOWED = {
     "qp.cli": set[str](),  # imports the uncapped loader, so nothing may be taken from it
     "qp.validation.holdout": {"research_prices", "holdout_start", "HoldoutError"},
     "qp.validation.guard": {"research_end"},
     "qp.data.universe_membership": {"universe", "UniverseError"},
+    # P1-10: these import the data layer, so only names that hand out no prices may be taken
+    "qp.monitor.status": {"Snapshot", "collect", "report_markdown", "status_lines"},
+    "pipelines.daily": {"max_pending_sessions"},
+    "pipelines.steps": {"allowed_etfs"},
 }
+
+
+# packages whose attributes reach a guarded module
+PARENTS = ("qp", "qp.validation", "qp.monitor", "pipelines")
 
 
 def _store_prices(data_dir: Path, days: list[date]) -> None:
@@ -131,7 +150,12 @@ def _absolute(node: ast.ImportFrom, path: str) -> str:
 
 
 def _guarded(module: str) -> bool:
-    return module == "qp.data" or module.startswith("qp.data.") or module in ALLOWED
+    # pipelines.paper reads recent closes, so research code may not name it either
+    return (
+        module in ("qp.data", "pipelines.paper")
+        or module.startswith("qp.data.")
+        or module in ALLOWED
+    )
 
 
 def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[str]:
@@ -148,8 +172,8 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
                 # without `as`, `import qp.x` binds `qp` and so reaches every loaded loader
                 if _guarded(a.name)
                 or a.name == "importlib"
-                or a.name in ("qp", "qp.validation")
-                or (a.name.startswith("qp.") and a.asname is None)
+                or a.name in PARENTS
+                or (a.name.startswith(("qp.", "pipelines.")) and a.asname is None)
             ]
         elif isinstance(node, ast.ImportFrom):
             module = _absolute(node, path)
@@ -158,7 +182,7 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
                 if (
                     module == "importlib"
                     or (_guarded(module) and name not in ALLOWED.get(module, set()))
-                    or (module in ("qp", "qp.validation") and _guarded(full))
+                    or (module in PARENTS and _guarded(full))
                 ):
                     found.append(f"from {module} import {name}")
         elif isinstance(node, ast.keyword) and node.arg == "allow_holdout":
@@ -209,7 +233,24 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "from qp.validation.holdout import open_once",
         "from qp import cli",
         "import qp.cli as cli",
+        "from qp.monitor import status",
+        "from ..monitor import status",
+        "import qp.monitor.status",
+        "import qp.monitor as monitor",
+        "from qp.monitor.status import nse_mcp",
+        "from qp.monitor.status import daily_symbols",
+        "from pipelines import steps",
+        "from pipelines import daily",
+        "import pipelines.steps as steps",
+        "import pipelines.daily as daily",
+        "import pipelines",
+        "from pipelines.steps import scan_prices",
+        "from pipelines.steps import daily_symbols",
+        "from pipelines.daily import run_daily",
         "import qp.validation.costs",
+        "from pipelines.paper import close_check",
+        "from pipelines import paper",
+        "import pipelines.paper as paper",
     ],
 )
 def test_the_bypass_check_catches(source: str) -> None:
@@ -226,6 +267,10 @@ def test_the_bypass_check_catches(source: str) -> None:
         "from qp.validation.costs import charges",
         "import qp.validation.costs as costs",
         "from .base import Strategy",
+        "from qp.monitor.status import Snapshot, collect, report_markdown, status_lines",
+        "from pipelines.daily import max_pending_sessions",
+        "from pipelines.steps import allowed_etfs",
+        "from pipelines import notify",
     ],
 )
 def test_the_bypass_check_allows(source: str) -> None:
@@ -303,6 +348,18 @@ def test_no_research_code_bypasses_the_holdout_cap() -> None:
     bypasses = {
         name: found
         for name, source in _research_sources()
-        if (found := _holdout_bypasses(source, name))
+        if (
+            found := [
+                x for x in _holdout_bypasses(source, name) if x not in FILE_ALLOWED.get(name, ())
+            ]
+        )
     }
     assert not bypasses
+
+
+@pytest.mark.leakage
+def test_a_file_with_an_allowance_is_still_checked_for_everything_else() -> None:
+    assert set(FILE_ALLOWED) == {"pipelines/paper.py"}
+    assert not set(FILE_ALLOWED) & set(UNCAPPED)
+    source = "from qp.data.store import read_prices"
+    assert set(_holdout_bypasses(source)) - FILE_ALLOWED["pipelines/paper.py"]
