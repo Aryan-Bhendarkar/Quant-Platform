@@ -19,7 +19,15 @@ import polars as pl
 import pytest
 
 from qp import coverage as cov
-from qp.data import announcements, corporate_actions, liquidity_universe, smartapi, store
+from qp.data import (
+    announcements,
+    broker_jobs,
+    corporate_actions,
+    liquidity_universe,
+    nse_mcp,
+    smartapi,
+    store,
+)
 from qp.data import universe_membership as um
 from qp.data.bhavcopy import SCHEMA
 from qp.data.calendar import IST
@@ -43,6 +51,63 @@ def _days(count: int) -> list[date]:
             days.append(day)
         day += timedelta(days=1)
     return days
+
+
+SPLIT = date(2008, 6, 2)  # a 10:1 split of NIFTYBEES, after START
+
+
+def _csv(
+    data_dir: Path,
+    ex: date,
+    symbol: str = "OTHER",
+    purpose: str = "Annual General Meeting/Dividend - Rs 1 Per Share",
+) -> None:
+    """One filed NSE corporate-action CSV."""
+    folder = data_dir.joinpath(*corporate_actions.RAW_FOLDER)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{symbol}-{ex:%Y%m%d}.csv").write_text(
+        f"SYMBOL,SERIES,PURPOSE,FACE VALUE,EX-DATE\n{symbol},EQ,{purpose},10,{ex:%d-%b-%Y}\n",
+        encoding="utf-8",
+    )
+
+
+def _recorded(monkeypatch: pytest.MonkeyPatch, *rows: tuple[str, str, date]) -> None:
+    """The hand-recorded actions file, as (symbol, purpose, ex_date)."""
+    frame = pl.DataFrame(
+        {
+            "symbol": [r[0] for r in rows],
+            "company": [""] * len(rows),
+            "series": ["EQ"] * len(rows),
+            "purpose": [r[1] for r in rows],
+            "face_value": [None] * len(rows),
+            "ex_date": [r[2] for r in rows],
+            "source": [corporate_actions.RECORDED_FILE.name] * len(rows),
+        },
+        schema_overrides={
+            "symbol": pl.String,
+            "company": pl.String,
+            "series": pl.String,
+            "purpose": pl.String,
+            "face_value": pl.Float64,
+            "ex_date": pl.Date,
+            "source": pl.String,
+        },
+    )
+    monkeypatch.setattr(corporate_actions, "read_recorded", lambda: frame)
+
+
+def _split_prices(data_dir: Path, symbol: str, day: date) -> None:
+    """Divide `symbol`'s prices by ten from `day`, as a split shows in the store."""
+    frame = store.read_year(data_dir, day.year)
+    after = (pl.col("symbol") == symbol) & (pl.col("date") >= day)
+    store.write_year(
+        data_dir,
+        day.year,
+        frame.with_columns(
+            pl.when(after).then(pl.col(c) / 10).otherwise(pl.col(c)).alias(c)
+            for c in ("open", "high", "low", "close")
+        ),
+    )
 
 
 def _store(data_dir: Path, count: int = 700) -> None:
@@ -120,19 +185,8 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     ledger.append(book, _passed_row(trials.code_version()))
     monkeypatch.setattr(holdout, "_ledger_file", lambda: book)
     monkeypatch.setattr(liquidity_universe, "store_coverage", lambda _d: cov.Coverage.FULL)
-    empty = pl.DataFrame(
-        schema={
-            "symbol": pl.String,
-            "kind": pl.String,
-            "ex_date": pl.Date,
-            "factor": pl.Float64,
-            "amount": pl.Float64,
-            "status": pl.String,
-            "as_of": pl.Date,
-            "series": pl.String,
-        }
-    )
-    monkeypatch.setattr(corporate_actions, "read_actions", lambda _d: empty)
+    _csv(data_dir, _days(700)[-1])
+    _recorded(monkeypatch)
     marker = data_dir / "holdout_looks" / f"{NAME}.json"
     return SimpleNamespace(data=data_dir, book=book, marker=marker, config=config, tmp=tmp_path)
 
@@ -451,3 +505,111 @@ def test_a_notebook_cannot_read_news_as_of_a_holdout_moment(tmp_path: Path) -> N
         ):
             with pytest.raises(holdout.HoldoutError):
                 _notebook(call, news=news, moment=moment)
+
+
+# --- corporate actions and the benchmark must cover the holdout ---------------------------------
+
+
+@pytest.mark.parametrize("source", ["recorded", "nse"])
+def test_a_split_inside_the_holdout_is_applied(
+    setup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    plain = _numbers_of(setup)
+    _split_prices(setup.data, "NIFTYBEES", SPLIT)
+    purpose = "Face Value Split From Rs 10 To Re 1"
+    if source == "recorded":
+        _recorded(monkeypatch, ("NIFTYBEES", purpose, SPLIT))
+    else:
+        _csv(setup.data, SPLIT, "NIFTYBEES", purpose)
+    result = _open(setup)
+    assert result.metrics["max_drawdown"] < 0.5
+    assert result.metrics["total_return"] == pytest.approx(plain["total_return"], abs=0.02)
+
+
+def _numbers_of(setup: SimpleNamespace) -> dict[str, float]:
+    """The holdout numbers of the same store without a split, from a look then undone."""
+    before = setup.book.read_bytes()
+    metrics = dict(_open(setup).metrics)
+    setup.book.write_bytes(before)
+    setup.marker.unlink()
+    return metrics
+
+
+def test_an_unrecorded_split_gives_no_result(setup: SimpleNamespace) -> None:
+    _split_prices(setup.data, "NIFTYBEES", SPLIT)
+    with pytest.raises(holdout.HoldoutError, match="split"):
+        _open(setup)
+    assert ledger.read(setup.book)[-1]["status"] == "holdout_crashed"
+
+
+def test_a_recorded_holdout_action_the_prices_do_not_show_gives_no_result(
+    setup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _recorded(monkeypatch, ("NIFTYBEES", "Face Value Split From Rs 10 To Re 1", SPLIT))
+    with pytest.raises(holdout.HoldoutError, match="recorded"):
+        _open(setup)
+    assert ledger.read(setup.book)[-1]["status"] == "holdout_crashed"
+
+
+def test_action_files_that_stop_short_are_refused_unspent(setup: SimpleNamespace) -> None:
+    for file in setup.data.joinpath(*corporate_actions.RAW_FOLDER).glob("*.csv"):
+        file.unlink()
+    _csv(setup.data, START)
+    with pytest.raises(holdout.HoldoutError, match="corporate-action"):
+        _open(setup)
+    assert not _spent(setup)
+
+
+def test_a_tri_that_stops_short_of_the_prices_is_refused_unspent(setup: SimpleNamespace) -> None:
+    days = _days(700)
+    for file in setup.data.glob("raw/index_history/NIFTY_50/TR/*.csv"):
+        file.rename(file.with_name(f"tri_{days[0]:%d%m%Y}to{days[-20]:%d%m%Y}.csv"))
+    with pytest.raises(holdout.HoldoutError, match="TRI"):
+        _open(setup)
+    assert not _spent(setup)
+
+
+def test_a_row_written_after_the_first_check_is_caught_under_the_ledger_lock(
+    setup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another checkout with another data folder: only the check inside `ledger.append` sees it."""
+    real = holdout._claim
+
+    def claim(*args: Any) -> Path:
+        ledger.append(setup.book, _passed_row("v", status="holdout", params_json="{}", passed=""))
+        return real(*args)
+
+    monkeypatch.setattr(holdout, "_claim", claim)
+    reads: list[int] = []
+    _on_holdout_read(monkeypatch, lambda: reads.append(1))
+    with pytest.raises(holdout.HoldoutError, match="already opened"):
+        _open(setup)
+    assert not reads
+    assert not setup.marker.exists()
+
+
+# --- loaders the review named -------------------------------------------------------------------
+
+
+def test_a_callers_config_cannot_move_the_universe_cap_outside_pytest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    later = tmp_path / "later.yaml"
+    later.write_text("holdout:\n  start: 2030-01-01\n", encoding="utf-8")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST")
+    with pytest.raises(um.UniverseError, match="locked holdout"):
+        um.universe("NIFTY_50", date(2026, 1, 5), data_dir=tmp_path, validation_config=later)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "um.load_membership(d)",
+        "nse_mcp.close_verification(d, date(2026, 1, 5))",
+        "broker_jobs.daily_symbols(d, ['NIFTYBEES'], on_or_before=date(2026, 1, 5))",
+    ],
+)
+def test_a_notebook_cannot_read_recent_rows_through_the_helpers(tmp_path: Path, call: str) -> None:
+    _unreadable(tmp_path, "prices_daily/year=2026")
+    with pytest.raises(holdout.HoldoutError, match="holdout"):
+        _notebook(call, um=um, nse_mcp=nse_mcp, broker_jobs=broker_jobs, date=date, d=tmp_path)

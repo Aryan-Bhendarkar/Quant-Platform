@@ -68,10 +68,14 @@ class HoldoutError(Exception):
     """Holdout data was asked for outside `open_once`, or the holdout start cannot be read."""
 
 
+def testing() -> bool:
+    """A pytest run, the only place a caller's config is honoured."""
+    return PYTEST_ENV in os.environ and "pytest" in sys.modules
+
+
 def config_path() -> Path:
     """`validation.yaml` in the repo's `config/`; in `$QP_CONFIG_DIR` only while pytest runs."""
-    testing = PYTEST_ENV in os.environ and "pytest" in sys.modules
-    folder = os.environ.get(CONFIG_DIR_ENV) if testing else None
+    folder = os.environ.get(CONFIG_DIR_ENV) if testing() else None
     return (Path(folder) if folder else DEFAULT_CONFIG_DIR) / "validation.yaml"
 
 

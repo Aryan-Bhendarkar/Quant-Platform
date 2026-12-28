@@ -23,6 +23,19 @@ Irreversible. From the repo folder, with `QP_DATA_DIR` set and the passing run i
 
 Then commit `docs/research/trial_ledger.csv`.
 
+## Before the first look: corporate actions
+
+**A split with no row in either action file distorts the result, and the look cannot be repeated.**
+Before opening, import NSE corporate-action files up to the newest price date and record by hand,
+from exchange notices, every ETF split or bonus on or after `holdout.start` that NSE does not file.
+`qp data actions` will list such recorded rows as rejected: it sees research prices only. That is
+expected; `open_once` rebuilds the table inside the look.
+
+- Refused unspent: action files or the Nifty 50 TRI ending more than 10 days before the newest
+  stored session (dates are read for this; no price is).
+- Spent, with no result: a recorded row in the holdout that the prices do not show, or an ETF move
+  that looks like a split with no action. Single stocks are not checked for unfiled splits.
+
 ## Limits
 
 Python cannot stop code that patches the guard or reads the Parquet, DuckDB or raw files by path.

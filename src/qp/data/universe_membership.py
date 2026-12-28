@@ -363,6 +363,13 @@ def build_membership(
 
 
 def load_membership(data_dir: Path) -> tuple[pl.DataFrame, dict[str, dict[str, Any]]]:
+    """Every stored spell, holdout years included: for ingestion and checks only
+    (`guard.OPERATIONAL`). Research asks `universe`."""
+    guard.require_operational("load_membership")
+    return _load_membership(data_dir)
+
+
+def _load_membership(data_dir: Path) -> tuple[pl.DataFrame, dict[str, dict[str, Any]]]:
     """The built table and each index's coverage (dates parsed)."""
     table_file = table_dir(data_dir) / TABLE_NAME
     coverage_file = table_dir(data_dir) / COVERAGE_NAME
@@ -419,12 +426,15 @@ def universe(
     Days on or after `holdout.start` are refused unless `allow_holdout=True` (CLAUDE.md rule 5).
     Only live, paper and the daily run pass it; research code must not. The check comes first, so
     a refused day does not even read the table."""
-    if allow_holdout:
-        if day >= holdout_start(validation_config):
+    if not guard.opened():
+        # a caller's config could move the holdout date: honoured only by tests
+        if validation_config is not None and guard.testing():
+            locked = holdout_start(validation_config)
+        else:
+            locked = guard.holdout_start()
+        if day >= locked and allow_holdout:
             guard.require_operational(f"universe({day}, allow_holdout=True)")
-    elif not guard.opened():
-        locked = holdout_start(validation_config)
-        if day >= locked:
+        elif day >= locked:
             raise UniverseError(
                 f"{day} is in the locked holdout (holdout.start {locked} in "
                 "config/validation.yaml): research must not load it (CLAUDE.md rule 5). Live, "
@@ -435,7 +445,7 @@ def universe(
         if not value:
             raise UniverseError("QP_DATA_DIR is not set")
         data_dir = Path(value)
-    table, coverage = load_membership(data_dir)
+    table, coverage = _load_membership(data_dir)
     if index not in coverage:
         raise UniverseError(
             f"{index}: no membership data (held: {sorted(coverage)}); NIFTY_200 is not in the "
