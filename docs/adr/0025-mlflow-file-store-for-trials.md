@@ -13,6 +13,15 @@ sends telemetry unless told not to. CI syncs only the `dev` group.
 sets `MLFLOW_ALLOW_FILE_STORE`, `MLFLOW_DISABLE_TELEMETRY` and `DO_NOT_TRACK` itself, and uses only
 the client API. `mlflow-skinny>=3.18,<4` joins the `dev` group; `platform` keeps full `mlflow`.
 
+Two rules of the count and the deflation, both stricter than needed and both ours:
+
+- **Variance floor (house rule, not in Bailey and López de Prado).** The deflated Sharpe ratio uses
+  V = max(variance across the recorded trial Sharpe ratios, variance of one Sharpe estimate from
+  this many returns). The perturbation runs are near copies, so the paper's V alone would deflate
+  almost nothing. The tear sheet shows both variances and both ratios; the gate uses the floored
+  one. On the first real run: 0.27 floored, about 0.86 unfloored (both fail 0.95).
+- A damaged MLflow store (any experiment or run without a readable `meta.yaml`) stops the run.
+
 ## Consequences
 No database and no server. The file store gets only fixes upstream, so a future MLflow may remove
 it: the `<4` cap holds that back. An install without the `dev` or `platform` group cannot run

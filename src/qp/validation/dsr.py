@@ -12,6 +12,9 @@ ratio the best of N trials with no skill would be expected to show,
 where V is the variance of the trials' Sharpe ratios and c the Euler-Mascheroni constant. SR, SR0
 and V are per period (not annualised); g4 is the kurtosis, 3 for a normal. N is every trial: no
 clustering into "independent" ones, which would only lower it.
+
+House rule, not in the paper (ADR 0025): V is floored at the variance of one Sharpe estimate. Both
+variances and both ratios are reported; the gate uses the floored one.
 """
 
 from __future__ import annotations
@@ -43,7 +46,10 @@ class Deflated:
     trials: int
     sharpe: float  # per period, as are the next two
     benchmark_sharpe: float  # SR0
-    variance: float  # of the trials' Sharpe ratios
+    variance: float  # the one used: the larger of the two below
+    cross_trial_variance: float | None  # the paper's V; None with fewer than two trial ratios
+    floor_variance: float  # of one Sharpe estimate (house rule)
+    dsr_cross_trial_only: float | None  # DSR at the paper's V, for comparison
     observations: int
     skew: float
     kurtosis: float
@@ -102,14 +108,21 @@ def deflated_sharpe(
     it the deflation, almost nothing.
     """
     own = moments(returns)
-    variance = _sharpe_variance(own.sharpe, own.skew, own.kurtosis) / (own.observations - 1)
+    floor = _sharpe_variance(own.sharpe, own.skew, own.kurtosis) / (own.observations - 1)
     known = np.asarray(trial_sharpes, dtype=np.float64) / math.sqrt(PERIODS)
     known = known[np.isfinite(known)]
-    if len(known) > 1:
-        variance = max(variance, float(known.var(ddof=1)))
+    cross = float(known.var(ddof=1)) if len(known) > 1 else None
+    variance = floor if cross is None else max(floor, cross)
     benchmark = expected_max_sharpe(variance, trials)
+
+    def against(level: float) -> float:
+        return probabilistic_sharpe(own.sharpe, level, own.observations, own.skew, own.kurtosis)
+
     return Deflated(
-        dsr=probabilistic_sharpe(own.sharpe, benchmark, own.observations, own.skew, own.kurtosis),
+        dsr=against(benchmark),
+        cross_trial_variance=cross,
+        floor_variance=floor,
+        dsr_cross_trial_only=None if cross is None else against(expected_max_sharpe(cross, trials)),
         trials=trials,
         sharpe=own.sharpe,
         benchmark_sharpe=benchmark,

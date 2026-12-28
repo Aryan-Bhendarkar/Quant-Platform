@@ -114,3 +114,18 @@ def _no_actions(monkeypatch: pytest.MonkeyPatch) -> None:
         }
     )
     monkeypatch.setattr(corporate_actions, "read_actions", lambda _d: empty)
+
+
+def test_an_empty_mlflow_meta_file_is_a_plain_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _store(tmp_path / "data")
+    _no_actions(monkeypatch)
+    monkeypatch.setattr(liquidity_universe, "store_coverage", lambda _d: Coverage.FULL)
+    experiment = tmp_path / "data" / "mlruns" / "123"
+    experiment.mkdir(parents=True)
+    (experiment / "meta.yaml").write_bytes(b"")
+    code, output = _invoke(tmp_path / "data", tmp_path / "out", monkeypatch)
+    assert code == 1
+    assert "FAILED:" in output and "meta.yaml" in output
+    assert ledger.read(tmp_path / "trial_ledger.csv") == []
