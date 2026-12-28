@@ -17,6 +17,10 @@ verdict recorded. Nothing else counts as research.
 ## Files
 
 - `hypotheses/` — one file per idea, from `TEMPLATE.md`
-- `trial_ledger.csv` — every trial ever run (protected; written only by `qp validate`)
+- `trial_ledger.csv` — every trial ever run (protected; written only by `qp validate`). A run
+  writes a `started` row per batch of backtests before making them (`trials` says how many) and then
+  a `completed` or `crashed` row with the results. The trial count is the sum of `trials`; runs the
+  shared MLflow store holds and this file does not are added. `backfill` rows are runs made before
+  the ledger or outside `qp validate`.
 - `tear_sheets/` — HTML and JSON tear sheets, named by `run_id`
 - `paper/` — drafts for the research paper
