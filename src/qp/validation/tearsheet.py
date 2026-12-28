@@ -17,7 +17,10 @@ from qp.validation.backtest import BacktestRun
 _LIMITS = (
     "No dividends are credited (the benchmark is total return).",
     "Sharpe ratios use a zero risk-free rate; cash earns nothing.",
-    "The 2% limit-price band on live orders is not modelled: every order fills at the next open.",
+    "The live drawdown ladder (halve exposure at 15% from the peak, kill switch at 20%) is not "
+    "applied.",
+    "The ETF sleeve skips the 15% annual volatility target.",
+    "No averaging down is not enforced.",
     "Tax: no surcharge, no loss carried forward, charges not deducted from gains.",
 )
 
@@ -104,6 +107,7 @@ def build(
         "tax_assumed": sorted({name for r in run.taxes.values() for name in r.assumed}),
         "taxes": taxes,
         "untaxed_fund_gain": run.untaxed_gain,
+        "untaxed_fund_gain_by_year": run.untaxed_by_year,
         "written_off": run.written_off,
         "fills": len(run.fills),
         "stop_fills": sum(f.reason == "stop" for f in run.fills),
@@ -149,7 +153,9 @@ def _pairs(title: str, values: Mapping[str, Any] | None) -> str:
 
 def render(report: Report) -> str:
     data = _plain(report.data)
-    verdict = {0: "PASSED", 1: "FAILED", 2: "NOT A PLAIN PASS (assumed rates)"}[report.exit_code]
+    verdict = {0: "PASSED", 1: "FAILED", gates.QUALIFIED: "NOT A PLAIN PASS (assumed rates)"}[
+        report.exit_code
+    ]
     single = {
         k: v
         for k, v in data.items()
@@ -167,6 +173,8 @@ def render(report: Report) -> str:
         _pairs("Costs, rupees", data["costs"]),
         _table("Assumed rates used (ADR 0019)", data["assumed_lines"]),
         _table("Parameter perturbation", data["perturbation"]),
+        _pairs("Deflated Sharpe ratio (per-day figures)", data.get("deflated_sharpe")),
+        _pairs("Probability of backtest overfitting", data.get("pbo")),
         _table("Walk-forward folds (calendar years)", data["folds"]),
         _table("Capital-gains tax by financial year", data["taxes"]),
         _pairs("At 0.50% brokerage before 2019-10-01", data["brokerage_stress"]),
@@ -176,15 +184,18 @@ def render(report: Report) -> str:
     return "\n".join(parts)
 
 
+def payload(report: Report) -> dict[str, Any]:
+    """The tear sheet as JSON-ready values."""
+    out: dict[str, Any] = _plain(report.data)
+    out["gates"] = [asdict(g) for g in report.gates]
+    out["exit_code"] = report.exit_code
+    return out
+
+
 def write(report: Report, folder: Path) -> tuple[Path, Path]:
     """`tearsheet.json` and `tearsheet.html` in `folder`."""
     folder.mkdir(parents=True, exist_ok=True)
     json_file, html_file = folder / "tearsheet.json", folder / "tearsheet.html"
-    payload = {
-        **_plain(report.data),
-        "gates": [asdict(g) for g in report.gates],
-        "exit_code": report.exit_code,
-    }
-    json_file.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    json_file.write_text(json.dumps(payload(report), indent=1), encoding="utf-8")
     html_file.write_text(render(report), encoding="utf-8")
     return json_file, html_file

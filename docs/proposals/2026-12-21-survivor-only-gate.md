@@ -4,6 +4,7 @@
 - Status: partly applied in P1-03 (ticket P0-15, ADR 0014 section 6): item 1 and the tests of item
   4, except the ledger row and MLflow run. Item 2 (ledger column, MLflow) goes with P1-04, at the
   marked place in `qp.validation.validate.validate`. Item 3 (`open_once`) goes with P1-05.
+  Item 2 and the rest of item 4 applied in P1-04 (2026-12-28).
 - Touches: `src/qp/validation/` (protected); `config/validation.yaml` is not touched
 
 ## Problem
