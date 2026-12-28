@@ -1,1 +1,1 @@
-"""PROTECTED. Pre-trade checks, drawdown ladder, kill switch. Every order passes gate.check()."""
+"""PROTECTED. Pre-trade checks, drawdown ladder, kill switch. The final gate before any order."""
