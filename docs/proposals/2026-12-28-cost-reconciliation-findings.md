@@ -10,7 +10,7 @@
 From 2020-08-01 to 2023-03-31 NSE charged less for "EQ" stocks outside Nifty 50 and Next 50 and
 not under Graded Surveillance. In 2022 the first slab was Rs 2.75 per lakh against the model's
 Rs 3.45 (FA/50832, FA/51855, FA/53913). On a Rs 1.85 lakh round trip the model charges about
-Rs 3.00 (0.16 bps of turnover) too much.
+Rs 2.99 (0.08 bps of two-sided turnover) too much.
 
 **Recommendation: no change.** It errs toward higher cost, is small, and modelling it needs
 point-in-time Nifty 50, Next 50 and surveillance membership inside the cost function.

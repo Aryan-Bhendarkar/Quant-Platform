@@ -28,7 +28,7 @@ Files under `QP_DATA_DIR/raw/`, opened and read for this check. SHA-256 in
 | Exchange | F&A/6665: Rs 3.50 per lakh from 2005-10-01; F&A/13028 confirms it ran to 2009 | F&A/13028: first slab Rs 3.25 from 2009-10-01; FA/46730 quotes it as existing | FA/46730: Rs 3.45 from 2021-01-01; FA/56129 quotes it as existing |
 | IPFT | F&A/8337: Re 1 per Rs 100 crore from 2006-12-01 | same; FA/56129 quotes Rs 0.01 per crore as existing | same |
 | SEBI fee | **assumed** 0.01% (ADR 0019) | SEBI/LAD-NRO/GN/2019/03 (CSE notice): Rs 10 per crore from 2019-04-01 | same |
-| Stamp duty | Karnataka Act 1957 Art. 37(b) (PRS compilation): Re 1 per Rs 10,000 or part | Act 17 of 2017 (Indian Kanoon): 30 paise per Rs 10,000 or part | **no document held** for the central 0.015% on buy |
+| Stamp duty | Karnataka Act 1957 Art. 37(b) (PRS compilation; the substitution that inserted it is not dated there): Re 1 per Rs 10,000 or part | Act 17 of 2017 (Indian Kanoon): 30 paise per Rs 10,000 or part | **no document held** for the central 0.015% on buy |
 | GST / service tax | **assumed** 18% | **no document held** | **no document held** |
 | Brokerage, DP | **assumed** (Angel One's later schedule carried back) | Angel One pricing; no circular | same |
 
@@ -87,7 +87,7 @@ The three round trips are pinned in `tests/test_costs.py`
 
 - **Assumed, so there is nothing to reconcile with:** 2008 brokerage, SEBI fee, service tax and DP
   charge. In the 2008 round trip the assumed lines are 40.00 + 36.22 + 16.00 + 23.60 =
-  **115.82 of 618.22 (19%)**. The SEBI fee alone (36.22) is about 190 times the 2020 rate.
+  **115.82 of 618.22 (19%)**. The SEBI fee alone (36.22) is charged at 100 times the 2020 rate.
 - **No document held:** GST 18% (2020, 2022), the central stamp duty of 0.015% (2022), brokerage
   and DP charge (2020, 2022). The model's current-regime values for these were seen only on Angel
   One's calculator on 2026-12-12, which says nothing about 2020 or 2022.
@@ -100,7 +100,7 @@ under Graded Surveillance) throughout 2022: Rs 2.75 per lakh in the first slab, 
 Read in FA/50832 (to 2022-03-31), FA/51855 (2022-04-01 to 09-30) and FA/53913 (2022-10-01 to
 2023-03-31). FA/50832 and FA/53913 have no text layer and were read as page images. For the trade
 above, had it been such a stock: buy 1.851 x 2.75 = 5.09 against 6.39, sell 4.87 against 6.11;
-with GST, **Rs 3.00 too high on the round trip**. This is the deliberate simplification already
+with GST, **Rs 2.99 too high on the round trip**. This is the deliberate simplification already
 written in `config/costs.yaml` and errs toward higher cost. See
 `docs/proposals/2026-12-28-cost-reconciliation-findings.md`.
 
