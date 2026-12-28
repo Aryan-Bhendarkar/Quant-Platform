@@ -371,8 +371,10 @@ taken before (`A:\Quant Space\owner-lift-2026-12-28\`). The local hook was not a
 session and no guard file was changed. Every merge had green CI and an Opus sign-off.
 
 **Merged:** P0-20 (#54), P1-08 (#55), P1-03 with the survivor-only gate (#56), P1-04 (#59),
-P1-05 (#60). The P0-16 rate proposal and the holdout-loader proposal were already applied
-(checked row by row, status lines updated). See the PR list for P1-09 (#57) and P1-10 (#58).
+P1-05 (#60), P1-10 (#58), P1-09 (#57). The P0-16 rate proposal and the holdout-loader proposal were already applied
+(checked row by row, status lines updated). P1-10 and P1-09 also edit protected files (`guard.py`, the
+holdout guard list; `backtest.py`) under the same lift. Tickets stay at `review`; unticked boxes are
+listed in each ticket.
 
 **Result so far: nothing passes the gate.** The index trend filter, 2006-2024: Sharpe 0.36
 (Nifty 50 TRI 0.69), CAGR 4.9% (13.0%), max drawdown 52.4%, deflated Sharpe 0.27 at 34 trials
@@ -410,3 +412,7 @@ of the action files is not detected.
 times the approved value and a 2:1 split day sells half (paper and backtest); `qp run daily` typed
 by hand and `qp kill` can use different data folders; `qp.decision` reads the risk limits without
 the 24-hour delay; the backtest should share `qp.decision.limits`.
+
+**Also worth doing:** add `src/qp/decision/limits.py` and `stops.py` to CODEOWNERS and the hook (they
+decide backtest fills). A new data folder reads HALTED until the kill switch is restarted once.
+The nightly task does not yet call the risk engine or the order code.
