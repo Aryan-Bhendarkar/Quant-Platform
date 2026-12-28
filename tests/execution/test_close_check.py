@@ -14,8 +14,11 @@ from qp.data.calendar import IST
 from qp.execution.paper import PaperAdapter
 from qp.execution.types import Intent
 from qp.risk.gate import Instrument, Quote
+from qp.validation.holdout import HoldoutError, holdout_start
 from test_nse_lag import broker_rows, put_report, stored
 from test_nse_mcp import SESSION
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def ask(data: Path, symbol: str, tmp_path: Path) -> tuple[str, ...]:
@@ -66,3 +69,34 @@ def test_an_official_close_passes_the_check(tmp_path: Path) -> None:
     check = close_check(tmp_path, SESSION, ["AAA"])
     assert check.reason("AAA") is None
     assert check.reason("NOT_ASKED") == "not asked"
+
+
+def _run_as(name: str, code: str, **names: object) -> dict[str, object]:
+    """Run `code` as if it lived in the file `name`: the holdout guard judges callers by file."""
+    scope: dict[str, object] = dict(names)
+    exec(compile(code, str(ROOT / name), "exec"), scope)  # noqa: S102
+    return scope
+
+
+def _recent(tmp_path: Path) -> None:
+    assert holdout_start() <= SESSION
+    stored(tmp_path, ["AAA"])
+
+
+@pytest.mark.leakage
+def test_the_daily_run_can_check_closes_after_the_holdout_start(tmp_path: Path) -> None:
+    _recent(tmp_path)
+    scope = _run_as(
+        "pipelines/steps.py", "found = ask(d, s, ['AAA'])", ask=close_check, d=tmp_path, s=SESSION
+    )
+    assert scope["found"].reason("AAA") is None  # type: ignore[attr-defined]
+
+
+@pytest.mark.leakage
+@pytest.mark.parametrize("name", ["research/notebook.py", "src/qp/features/x.py"])
+def test_research_cannot_reach_recent_closes_through_the_paper_path(
+    tmp_path: Path, name: str
+) -> None:
+    _recent(tmp_path)
+    with pytest.raises(HoldoutError, match="close_check"):
+        _run_as(name, "ask(d, s, ['AAA'])", ask=close_check, d=tmp_path, s=SESSION)

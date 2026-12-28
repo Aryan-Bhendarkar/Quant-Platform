@@ -1,18 +1,14 @@
 # Proposal: one limit-order rule for backtest and paper (from P1-09)
 
-`qp.validation` is protected, so nothing there is changed. Compared with `qp.validation.backtest`
-on branch `ticket/P1-04-trial-ledger` (commit cc890f5, not merged).
+Paper follows the backtest's limit rule: fill at the open if it is inside the 2% limit, else at the
+limit if the day's range reaches it, else expire; on a split day the limit is put in the new shares
+and the quantity is unchanged. Both now decide this with `qp.decision.limits.limit_fill`.
 
-Paper now follows the backtest's limit rule: fill at the open if it is inside the 2% limit, else at
-the limit if the day's range reaches it, else expire; on a split day the limit is put in the new
-shares and the quantity is unchanged. The rule is in `qp.decision.limits` (outside the protected
-zone).
-
-**Proposed:** `_Book._limit_fill` calls `qp.decision.limits` (`band_limit` on the `Decimal` close,
-then `limit_fill`). Until then the two copies can disagree at the exact edge of the band, because
-the backtest computes the limit in floats: in 200,000 random bars crowded around the edge, 63
-differed. 56 were a low or high exactly touching the limit (one side fills, the other expires); 7
-were a fill price 0.0001 apart.
+**Follow-up (not done):** the two still compute the limit itself differently. Paper takes
+`band_limit` on the `Decimal` close; `_Book._limit_fill` computes it in floats. At the exact edge of
+the band they can disagree: in 200,000 random bars crowded around the edge, 63 differed (56 a low or
+high exactly touching the limit, 7 a fill price 0.0001 apart). Making the backtest use `band_limit`
+would move those cases, so it changes backtest results and was left out of P1-09.
 
 ## What still differs
 

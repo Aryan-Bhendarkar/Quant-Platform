@@ -56,6 +56,9 @@ OPERATIONAL = frozenset(
         "src/qp/validation/holdout.py",  # research_prices, which filters
         "pipelines/daily.py",
         "pipelines/news.py",
+        # close_check (ADR 0024, P1-09): live gating of paper orders. It applies
+        # require_operational to its own caller, so it is no way round for research.
+        "pipelines/paper.py",
         "pipelines/steps.py",
     )
 )

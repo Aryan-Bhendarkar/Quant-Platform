@@ -51,6 +51,14 @@ UNCAPPED = (
     # The lock itself (P1-05): holds the config-folder setting moved out of holdout.py.
     "src/qp/validation/guard.py",
 )
+# A file that is checked like any other, but for these exact imports. pipelines/paper.py gates live
+# paper orders on the recent closes (ADR 0024); it refuses a caller that is not operational.
+FILE_ALLOWED = {
+    "pipelines/paper.py": {
+        "from qp.data.nse_mcp import close_verification",
+        "from qp.validation.guard import require_operational",
+    }
+}
 # The only names checked code may import from the data layer or the holdout module.
 ALLOWED = {
     "qp.cli": set[str](),  # imports the uncapped loader, so nothing may be taken from it
@@ -131,7 +139,12 @@ def _absolute(node: ast.ImportFrom, path: str) -> str:
 
 
 def _guarded(module: str) -> bool:
-    return module == "qp.data" or module.startswith("qp.data.") or module in ALLOWED
+    # pipelines.paper reads recent closes, so research code may not name it either
+    return (
+        module in ("qp.data", "pipelines.paper")
+        or module.startswith("qp.data.")
+        or module in ALLOWED
+    )
 
 
 def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[str]:
@@ -158,7 +171,7 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
                 if (
                     module == "importlib"
                     or (_guarded(module) and name not in ALLOWED.get(module, set()))
-                    or (module in ("qp", "qp.validation") and _guarded(full))
+                    or (module in ("qp", "qp.validation", "pipelines") and _guarded(full))
                 ):
                     found.append(f"from {module} import {name}")
         elif isinstance(node, ast.keyword) and node.arg == "allow_holdout":
@@ -210,6 +223,9 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "from qp import cli",
         "import qp.cli as cli",
         "import qp.validation.costs",
+        "from pipelines.paper import close_check",
+        "from pipelines import paper",
+        "import pipelines.paper as paper",
     ],
 )
 def test_the_bypass_check_catches(source: str) -> None:
@@ -303,6 +319,18 @@ def test_no_research_code_bypasses_the_holdout_cap() -> None:
     bypasses = {
         name: found
         for name, source in _research_sources()
-        if (found := _holdout_bypasses(source, name))
+        if (
+            found := [
+                x for x in _holdout_bypasses(source, name) if x not in FILE_ALLOWED.get(name, ())
+            ]
+        )
     }
     assert not bypasses
+
+
+@pytest.mark.leakage
+def test_a_file_with_an_allowance_is_still_checked_for_everything_else() -> None:
+    assert set(FILE_ALLOWED) == {"pipelines/paper.py"}
+    assert not set(FILE_ALLOWED) & set(UNCAPPED)
+    source = "from qp.data.store import read_prices"
+    assert set(_holdout_bypasses(source)) - FILE_ALLOWED["pipelines/paper.py"]

@@ -42,6 +42,7 @@ import polars as pl
 import yaml
 
 from qp.coverage import Coverage, require_full
+from qp.decision.limits import limit_fill
 from qp.decision.portfolio import RISK_LIMITS_FILE, Holding, PortfolioConfig, construct
 from qp.decision.sleeve import reached, switch_target
 from qp.decision.stops import average_true_range, disaster_stop_price, stop_fill_price
@@ -343,12 +344,10 @@ class _Book:
         last, bar = self.data.bars[key][days[found - 1]], self.data.bars[key][day]
         close = last.close * last.adj_factor / bar.adj_factor  # in today's price basis
         limit = close * (1 + self.band if buying else 1 - self.band)
-        if (level <= limit) if buying else (level >= limit):
-            return level
-        if (bar.low <= limit) if buying else (bar.high >= limit):
-            return limit
-        self.run.notes["order_expired_limit"] += 1
-        return None
+        price = limit_fill(level, bar.low, bar.high, limit, buying=buying)  # paper's rule too
+        if price is None:
+            self.run.notes["order_expired_limit"] += 1
+        return price
 
     def buy(self, key: str, qty: int, day: date, reason: str) -> None:
         bar = self.data.bars[key].get(day)
