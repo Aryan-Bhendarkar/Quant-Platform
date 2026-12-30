@@ -5,6 +5,9 @@ approval of any code and no evidence of a trading edge). Aryan asked for review,
 code changes still need an owner-mode session. Companion files: `open-decisions-2026-12-29.md`,
 `self-improving-platform-plan.md`.
 
+Amended 2026-12-30 with Aryan's decisions on capital and restarts (end of this file), and with the
+sector coverage measured on the real list.
+
 ## The main finding
 
 Three things stop paper trading today, and only one is a rule being too strict:
@@ -28,7 +31,7 @@ stage is added; limits are not loosened by mode.
 | Purpose | Find bugs in orders, fills, reconciliation, kill switch | Prove a validated strategy |
 | Needs a validation pass | No | Yes |
 | Counts toward the paper gate or live | Never, except one kill-switch drill (below) | Yes |
-| Capital | Rs 10 lakh | The intended live amount (Rs 1 lakh today) |
+| Capital | Rs 10 lakh | Rs 10 lakh |
 
 **Practice never runs a candidate strategy on 2025-and-later prices.** Either replay pre-2025
 prices, or trade a fixed dummy basket on live days. Replay takes sessions from price dates, closes
@@ -56,8 +59,9 @@ its own data folder.
    current equity as the peak (the gate gets no off switch). The run with them is reported and used
    for tracking. Both are logged.
 4. **Unlabelled shares.** Gate and portfolio construction both count them against every sector.
-   Momentum validation does not run if any month's liquid universe is under 95% labelled. Today's
-   stand-in measure is 61-73%.
+   Momentum validation does not run if any month's liquid universe is under 95% labelled. With the
+   real Nifty Total Market list of 2026-12-30, yearly coverage is 56-89% for 2005-2019, 92% in 2020
+   and 95-99% for 2021-2024, so this is not yet met.
 5. **Volatility target.** The same 15% target in the gate and the ETF sleeve backtest.
 6. **Capital share.** Backtest, paper and live use the same `capital_share`. With 40% idle, the
    35% drawdown gate becomes 21% (35% x 0.60), and the index drawdown it is compared with is scaled
@@ -97,7 +101,7 @@ its own data folder.
 |---|---|---|---|
 | 25% daily turnover | All trades | Waived only for a first build, a restart after liquidation, or when under 15 names are held (fix 2), and for forced exits | Same in every mode |
 | 10% stock, 30% sector, 15 names, 15% volatility, ladder -10/-15/-20 | | Unchanged | |
-| Restart after a kill | Person, post-mortem, paper pass | Practice: person and a one-line reason | Gate paper and live unchanged; a second kill within 12 months forces a review. The paper pass is a practice replay, dated after the halt, that exercises every trigger of that halt and ends reconciled |
+| Restart after a kill | Person, post-mortem, paper pass | Practice: person and a one-line reason | A restart with a written reason in the log does not count as a manual override. Gate paper and live otherwise unchanged; a second kill within 12 months forces a review. The paper pass is a practice replay, dated after the halt, that exercises every trigger of that halt and ends reconciled |
 | News calls | 80 filing reads a day, plus one research note | 79 filing reads on a day the morning advisor has not yet spoken | The advisor is text only: it places, changes and cancels no order, and its code is finished before the freeze |
 | Config delay, order error limit, catch-up limit | 24 h, 3, 5 sessions | Unchanged | |
 
@@ -114,13 +118,16 @@ dearer):
 | Rs 3 lakh | 7,200 | 13 | 23 | 83% | 0.6% |
 | Rs 10 lakh | 24,000 | 1 | 25 | 94% | 0.3% |
 
-- **Practice: Rs 10 lakh.** Nearly every name fills, even at half exposure.
-- **Gate paper: the intended live amount**, Rs 1 lakh under today's ceiling. It works but poorly:
-  about 6 names missing and a third of the sleeve idle.
-- **Live at Rs 25,000 is not viable** (under 15 names in about 99% of draws). Live above Rs 25,000
-  needs `initial_live_capital_inr` raised.
-- **Aryan's decision, before the freeze:** keep Rs 1 lakh, or raise the live ceiling to Rs 3 lakh
-  and validate and paper-trade there. It is also the backtest's default capital, so changing it
+- **Practice and gate paper: Rs 10 lakh** (Aryan, 2026-12-30: paper is for research results).
+  Nearly every name fills, even at half exposure.
+- **Results at Rs 10 lakh do not carry over to a small account.** Any published or quoted figure
+  states the paper capital.
+- **Live starts small and later.** At Rs 25,000, today's `initial_live_capital_inr`, the strategy is
+  not viable (under 15 names in about 99% of draws). Rs 1 lakh, today's ceiling, works poorly: about
+  6 names missing and a third of the sleeve idle.
+- **Before any live money:** a backtest at the live amount passes the same gates, then a paper run at
+  that amount of at least one month with one rebalance, ending reconciled.
+- **Set the live starting amount before the freeze.** It is in protected config, so changing it
   later voids the pass.
 
 ## Group 3: research honesty (keep)
@@ -132,11 +139,11 @@ and 2% tracking. The trend filter is recorded as failed, with no rescue rerun af
 Do not move the Sharpe gate to excess returns while keeping 0.6; show the excess-return figure
 beside it, for the index too.
 
-## Still Aryan's decisions
+## Aryan's decisions (2026-12-30)
 
-- Paper and live capital (above).
-- Whether a documented restart counts against `manual_overrides_allowed: 0`. As written, one halt
-  could fail the paper gate.
+- Paper capital: Rs 10 lakh for practice and gate paper. Live: small, later (see Paper capital).
+- A restart with a written reason in the log does not count against `manual_overrides_allowed: 0`.
+- Still open: the live starting amount.
 
 ## Build order
 
@@ -150,8 +157,9 @@ that changes code comes first, then a freeze.
 | 3 | Holdout rules, split checks, the T-bill series (still waiting on Aryan) | Yes |
 | 4 | Practice stage: mode, separate folder, orders wired into the daily run; run it | Partly |
 | 5 | Freeze code and config | - |
-| 6 | Momentum validation on real data, once, logged | No |
+| 6 | Momentum validation on real data at Rs 10 lakh (`--capital 1000000`), once, logged | No |
 | 6b | If 6 passes and stored sessions run from 2025-01-01 to at least 2026-12-31, open the holdout once. Pass: drawdown at most 21% and Sharpe above zero after costs, tax and the T-bill rate, run without ladder and kill. A fail ends this candidate | No |
-| 7 | Gate paper, only if 6b passes | No |
+| 7 | Gate paper at Rs 10 lakh, only if 6b passes | No |
+| 8 | Before live: the live-size backtest and paper run above | No |
 
 Also add `src/qp/decision/limits.py` and `stops.py` to the protected list.

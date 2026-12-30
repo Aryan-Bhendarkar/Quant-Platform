@@ -42,6 +42,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P1-08](P1-08-risk-engine-and-kill-switch.md) | Risk engine and kill switch | P1-07, P1-11 | yes | review |
 | [P1-09](P1-09-oms-and-openalgo-adapter-paper-mode.md) | OMS and OpenAlgo adapter (paper mode) | P1-08 | – | review |
 | [P1-10](P1-10-qp-command-line-tool.md) | `qp` command-line tool | P1-03 | – | review |
+| [P1-12](P1-12-rules-rewrite-fixes.md) | Build the rules rewrite (fixes 1 to 15) | P1-08, P1-09 | yes | todo |
 
 ## Later phases (expanded into tickets when the phase starts)
 
