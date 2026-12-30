@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from io import StringIO
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 import polars as pl
 
@@ -219,7 +219,11 @@ def load(data_dir: Path, history: pl.DataFrame) -> Sectors:
     return Sectors(pl.read_parquet(path), history, read_overrides(OVERRIDES_FILE))
 
 
-def coverage(universe: pl.DataFrame, sectors: Sectors, *, before: date) -> pl.DataFrame:
+class Lookup(Protocol):
+    def of(self, symbol: str, day: date, *, security_id: str | None = None) -> str | None: ...
+
+
+def coverage(universe: pl.DataFrame, sectors: Lookup, *, before: date) -> pl.DataFrame:
     """Share of each month's universe that has a label, for months before `before`."""
     kept = universe.filter(pl.col("asof") < before)
     ids = kept["security_id"] if "security_id" in kept.columns else [None] * kept.height

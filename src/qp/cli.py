@@ -925,11 +925,12 @@ def _market_data(data_dir: Path, name: str) -> Any:
     etfs = sorted(allowed_etfs())
     research = research_prices(data_dir).filter(pl.col("series").is_in(["EQ", "BE", "BZ"]))
     sessions = research.select("date").unique().collect()["date"].to_list()
-    universe = None
+    universe = labels = None
     if name == "nifty200_momentum":
         universe = pl.read_parquet(reference / liquidity_universe.TABLE_NAME).filter(
             pl.col("asof") < holdout_start()
         )
+        labels = sectors.load(data_dir, history)
     else:
         research = research.filter(pl.col("symbol").is_in(etfs))
     raw = research.select(
@@ -958,6 +959,7 @@ def _market_data(data_dir: Path, name: str) -> Any:
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
+        sectors=labels,
     )
 
 
@@ -1023,7 +1025,12 @@ def validate_strategy(
             log=trials.TrialLog(ledger.default_path(), data_dir / "mlruns"),
             capital=Decimal(capital) if capital else None,
         )
-    except (SurvivorOnlyError, bt.BacktestError, bt.HoldoutLeakError) as error:
+    except (
+        SurvivorOnlyError,
+        bt.BacktestError,
+        bt.HoldoutLeakError,
+        sectors.SectorError,
+    ) as error:
         typer.echo(f"REFUSED: {error}", err=True)
         raise typer.Exit(1) from error
     except (OSError, ValueError, ledger.LedgerError, pl.exceptions.PolarsError) as error:

@@ -231,7 +231,7 @@ def _run(name: str, data_dir: Path, coverage: Coverage) -> tuple[BacktestRun, pl
     """The strategy over everything `guard.research_end()` allows, and the benchmark. Features are
     computed in memory: nothing from the holdout is written to the shared stores."""
     from qp.cli import _delisted  # noqa: PLC0415
-    from qp.data import liquidity_universe  # noqa: PLC0415
+    from qp.data import liquidity_universe, sectors  # noqa: PLC0415
     from qp.data.corporate_actions import adjusted_prices  # noqa: PLC0415
     from qp.features.compute import compute_features  # noqa: PLC0415
     from qp.features.store import FeatureView  # noqa: PLC0415
@@ -242,9 +242,10 @@ def _run(name: str, data_dir: Path, coverage: Coverage) -> tuple[BacktestRun, pl
     prices = research_prices(data_dir).filter(pl.col("series").is_in(list(_SERIES)))
     sessions = prices.select("date").unique().collect()["date"].to_list()
     etfs = sorted(_allowed_etfs())
-    universe = None
+    universe = labels = None
     if name in bt._BASKETS:
         universe = liquidity_universe.build_table(data_dir, min(sessions), max(sessions))
+        labels = sectors.load(data_dir, history)
     else:
         prices = prices.filter(pl.col("symbol").is_in(etfs))
     raw = prices.select(
@@ -273,6 +274,7 @@ def _run(name: str, data_dir: Path, coverage: Coverage) -> tuple[BacktestRun, pl
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
+        sectors=labels,
     )
     run = bt.backtest(name, data, coverage=coverage, experiment=f"holdout {name}")
     return run, load_tri(data_dir)

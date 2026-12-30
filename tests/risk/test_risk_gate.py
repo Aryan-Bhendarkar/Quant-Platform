@@ -404,15 +404,47 @@ def test_thirty_percent_per_sector() -> None:
     assert "max_sector_weight" in reasons(result, "NEW")
 
 
-def test_an_unknown_sector_is_not_bought_but_can_be_sold() -> None:
-    for sector in (None, ""):
-        known = instruments() | {
-            "NEW": Instrument("share", sector),
-            "S00": Instrument("share", sector),
-        }
-        the_state = held(BOOK, instruments=known)
-        assert_buy_rejected(buy("NEW"), the_state, "unknown_sector")
-        assert_exit_passes(the_state)
+def unlabelled(*symbols: str) -> dict[str, Instrument]:
+    return instruments() | {s: Instrument("share", None) for s in symbols}
+
+
+@pytest.mark.parametrize("sector", [None, ""])
+def test_an_unlabelled_share_is_bought_within_every_sectors_room(sector: str | None) -> None:
+    # fix 4 (rules rewrite): no label is not a bar; the name counts against every sector.
+    # sector0 holds 20% of equity, the fullest, so 10% is the room
+    known = instruments() | {"NEW": Instrument("share", sector)}
+    result = check([buy("NEW", 800)], held(BOOK, instruments=known))
+    assert approved_qty(result, "NEW") == 800
+    assert_exit_passes(held(BOOK, instruments=known))
+
+
+def test_an_unlabelled_buy_is_cut_to_the_room_of_a_held_only_sector() -> None:
+    # sector "one" holds 25% and nothing of it is bought
+    one_sector = {s: Instrument("share", "one") for s in STOCKS[:5]}
+    known = unlabelled("NEW") | one_sector
+    result = check([buy("NEW", 900)], held(BOOK, instruments=known))
+    assert approved_qty(result, "NEW") == 500
+    assert "max_sector_weight" in reasons(result, "NEW")
+
+
+def test_unlabelled_buys_share_one_cap_when_nothing_is_labelled() -> None:
+    known = {s: Instrument("share", None) for s in ALL}
+    result = check(starter(300), state(instruments=known))
+    assert not result.approved  # 45% asked; 30% fits, under 15 names is another rule's business
+    spent = sum(v.quantity for v in [*result.approved, *result.trimmed]) * 100
+    assert spent <= 300_000
+
+
+def test_an_unlabelled_buy_and_a_labelled_buy_share_the_sector_room() -> None:
+    # sector0 holds 20%: NEW (sector0) and NEW2 (no label) have 10% between them
+    known = unlabelled("NEW2") | {"NEW": Instrument("share", "sector0")}
+    result = check([buy("NEW", 800), buy("NEW2", 800)], held(BOOK, instruments=known))
+    assert 0 < approved_qty(result, "NEW") + approved_qty(result, "NEW2") <= 1000
+
+
+def test_an_etf_without_a_sector_is_still_refused() -> None:
+    known = instruments() | {INDEX: Instrument("etf", None)}
+    assert_buy_rejected(buy(INDEX), held(BOOK, instruments=known), "unknown_sector")
 
 
 def test_held_names_with_no_sector_count_in_every_sector() -> None:

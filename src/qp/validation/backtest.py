@@ -36,12 +36,13 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import polars as pl
 import yaml
 
 from qp.coverage import Coverage, require_full
+from qp.data.sectors import coverage as label_coverage
 from qp.decision.limits import limit_fill
 from qp.decision.portfolio import RISK_LIMITS_FILE, Holding, PortfolioConfig, construct
 from qp.decision.sleeve import reached, switch_target
@@ -77,6 +78,8 @@ STRATEGIES: dict[str, Callable[[], Any]] = {
     "nifty200_momentum": Nifty200Momentum,
 }
 _BASKETS = ("nifty200_momentum",)
+# a month of the universe with fewer of its names labelled is not backtested (rules rewrite, fix 4)
+MIN_LABELLED = 0.95
 # A triggered stop goes to market, and the last session's book is marked out at its close.
 _UNLIMITED = ("stop", "final")
 
@@ -100,6 +103,12 @@ class Bar:
     adj_factor: float
 
 
+class SectorLookup(Protocol):
+    """The sector of a ticker on a day (`qp.data.sectors.Sectors`)."""
+
+    def of(self, symbol: str, day: date, *, security_id: str | None = None) -> str | None: ...
+
+
 @dataclass(frozen=True)
 class MarketData:
     """Everything a run may see. Build it with `market_data`, which checks the holdout."""
@@ -112,6 +121,7 @@ class MarketData:
     bars: dict[str, dict[date, Bar]]
     days: dict[str, list[date]]
     keys: dict[tuple[str, date], str]
+    sectors: SectorLookup | None = None
 
 
 def _refuse(last: object, what: str) -> None:
@@ -128,11 +138,13 @@ def market_data(
     *,
     universe: pl.DataFrame | None = None,
     delisted: Callable[[date], frozenset[str]] | None = None,
+    sectors: SectorLookup | None = None,
 ) -> MarketData:
     """`prices`: date, symbol, series, open, high, low, close, adj_close, adj_factor, turnover and
     optionally security_key (the company) and price_break. `sessions`: every day the market traded.
     `universe`: asof, as_of, symbol, coverage and optionally security_id. `delisted(day)`: the
-    keys known on `day` to be delisted or merged. Raises `HoldoutLeakError` rather than filter."""
+    keys known on `day` to be delisted or merged. `sectors`: needed by a basket strategy.
+    Raises `HoldoutLeakError` rather than filter."""
     _refuse(prices["date"].max(), "prices")
     _refuse(max(sessions, default=None), "sessions")
     _refuse(features.newest_date(), "features")
@@ -167,6 +179,7 @@ def market_data(
         bars=bars,
         days={key: sorted(by_day) for key, by_day in bars.items()},
         keys=keys,
+        sectors=sectors,
     )
 
 
@@ -624,6 +637,18 @@ class _Decider:
             return target, not reached(target, chosen[0], min_resize=self.config.min_resize_weight)
         return self._basket_target(day, following, current)
 
+    def _sectors(self, keys: list[str], day: date) -> dict[str, str | None]:
+        """Each name's sector as labelled for `day`."""
+        lookup = self.data.sectors
+        assert lookup is not None  # checked before the run
+        out = {}
+        for key in keys:
+            bar = self.data.bars.get(key, {}).get(day)
+            held = self.book.held.get(key)
+            symbol = bar.symbol if bar else held.symbol if held else key
+            out[key] = lookup.of(symbol, day, security_id=key if key != symbol else None)
+        return out
+
     def _basket_target(
         self, day: date, following: date, current: Mapping[str, float]
     ) -> tuple[Mapping[str, float], bool]:
@@ -650,7 +675,7 @@ class _Decider:
             following,
             signals,
             prices,
-            {},  # no sector data is held: construct caps the whole basket (30%)
+            self._sectors(names, day),
             holdings,
             last_session=day,
             delisted=self.data.delisted(day),
@@ -668,6 +693,28 @@ def _check_coverage(data: MarketData, name: str, experiment: str) -> None:
         raise BacktestError(f"{name} needs a point-in-time universe table")
     for stamp in data.universe["coverage"].unique().to_list():
         require_full(stamp, f"{experiment} (universe table)")
+    _check_labels(data, experiment)
+
+
+def _check_labels(data: MarketData, experiment: str) -> None:
+    """Refuse a basket run on a universe too thinly labelled for the sector cap. Judged on every
+    month the run can read before the holdout; holdout months are not read to decide."""
+    universe, lookup = data.universe, data.sectors
+    assert universe is not None
+    if lookup is None:
+        raise BacktestError(f"{experiment}: a basket strategy needs sector labels")
+    first = min((d for d in data.sessions if d >= COSTS_FROM), default=COSTS_FROM)
+    before = universe.filter(pl.col("asof") <= first)["asof"].max()
+    read = universe if before is None else universe.filter(pl.col("asof") >= before)
+    found = label_coverage(read, lookup, before=holdout_start())
+    thin = found.filter(pl.col("share") < MIN_LABELLED)
+    if not thin.is_empty():
+        worst = thin.sort("share", "asof").row(0, named=True)
+        raise BacktestError(
+            f"{experiment}: {thin.height} of {found.height} months have under "
+            f"{MIN_LABELLED:.0%} of the universe labelled with a sector "
+            f"(lowest {worst['share']:.0%} on {worst['asof']})"
+        )
 
 
 def backtest(

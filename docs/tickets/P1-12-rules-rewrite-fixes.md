@@ -25,8 +25,8 @@ only, so check each fix against the code first and record any disagreement inste
       `qp validate` pass unlocks the holdout; the holdout run uses that capital; the live ceiling
       is unchanged. Note: no tracking rerun exists in code yet (P2-06); it will get the same
       default through `backtest`
-- [ ] PR A, sectors: pass dated sector labels into the backtest (today it passes none, so the gate
-      would reject every share buy) and fix 4 (unlabelled shares and the 95% label check)
+- [x] PR A, sectors: pass dated sector labels into the backtest (today it passes none, so the gate
+      would reject every share buy) and fix 4 (unlabelled shares and the 95% label check). The check reads the months a run can use, before the holdout
 - [ ] PR B, rules that cannot all be true: fixes 1 to 3 (ETF caps, 5-session build plan, the gate
       inside the backtest), then fixes 5 and 6 (15% volatility target, one `capital_share` and the
       21% drawdown gate)
