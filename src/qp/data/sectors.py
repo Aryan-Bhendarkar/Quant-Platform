@@ -7,6 +7,9 @@ downloads by hand and imports. It is today's classification, so:
 - a company that has left the list has no label. That is more common for companies that later
   disappeared, so check `coverage` by year before these labels enter any backtest.
 
+- the security master holds a few companies as two securities (e.g. CASTROL and CASTROLIND: 13
+  liquid-universe names, 527 of 47,200 rows on 2026-12-30), and the older one gets no label.
+
 A ticker is resolved through the security master for the day asked about, so a renamed company
 keeps its label and a reused ticker does not borrow another company's.
 """
@@ -129,6 +132,7 @@ class Sectors:
         self._labels: dict[str, str] = {}
         self._unlinked: dict[str, str] = {}  # listed names the security master does not know
         self._alias: dict[str, str] = {}  # listed tickers newer than the master's spells
+        self.unmatched: list[str] = []  # list rows whose ticker the master gives to another ISIN
         for symbol, isin, sector in listed.select("symbol", "isin", "sector").iter_rows():
             sid = by_isin.get(isin)
             held = current.get(symbol)
@@ -141,6 +145,8 @@ class Sectors:
                     self._alias[symbol] = sid
             elif symbol not in self._spells:
                 self._unlinked[symbol] = sector
+            else:
+                self.unmatched.append(symbol)
 
     def _add(self, override: Override, known: set[str]) -> None:
         if override.sector not in known:
@@ -191,7 +197,10 @@ def import_list(data_dir: Path, source: Path, *, now: datetime, allow_smaller: b
     if target.exists() and not allow_smaller:
         held = pl.read_parquet(target).height
         if frame.height < SMALLEST_SHARE * held:
-            raise SectorError(f"{source.name} has {frame.height} names, the table has {held}")
+            raise SectorError(
+                f"{source.name} has {frame.height} names, the table has {held}; "
+                "--allow-smaller accepts it"
+            )
     body = source.read_bytes()
     raw = data_dir / "raw" / "sectors"
     raw.mkdir(parents=True, exist_ok=True)

@@ -172,6 +172,7 @@ def test_a_ticker_now_used_by_another_issuer_does_not_label_the_old_company(
 ) -> None:
     found = built(tmp_path, "A,Healthcare,INFY,EQ,INE999Z01011\n")
     assert found.of("INFY", date(2015, 1, 1)) is None
+    assert found.unmatched == ["INFY"]
     split = built(tmp_path, "A,Healthcare,INFY,EQ,INE009A01039\n")
     assert split.of("INFY", date(2015, 1, 1)) == "Healthcare"
 

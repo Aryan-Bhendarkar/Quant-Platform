@@ -335,6 +335,8 @@ def sectors_coverage() -> None:
     )
     for year, mean, worst in yearly.iter_rows():
         typer.echo(f"{year}: {mean:.0%} labelled (worst month {worst:.0%})")
+    if found.unmatched:
+        typer.echo(f"in the list but not matched (another ISIN): {', '.join(found.unmatched)}")
 
 
 @data_app.command("verify-plan")
