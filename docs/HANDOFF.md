@@ -65,6 +65,12 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
+- 2026-12-30 (later): imported the real Nifty Total Market list (750 symbols, fetched once through
+  `nse_web`). Sector coverage is 56-89% for 2005-2019, 92% in 2020, 95-99% for 2021-2024; the rules
+  need 95%, and 313 of 705 companies in the universe have no label. Owner decisions: paper at
+  Rs 10 lakh; a restart with a written reason is not a manual override. **Waiting on the owner:**
+  start the rule fixes with `.\scripts\windows\owner_session.ps1 -Ticket P1-12 -Slug rules-fixes`;
+  the live starting amount; which tools to install.
 - 2026-12-30: **Merged:** #62 sector labels with a dated override list; the morning advisor (opinion
   only, no price access). Written: `docs/research/rules-rewrite-2026-12-29.md` (signed off by an
   Opus reviewer; the owner asked for review and then approval) and

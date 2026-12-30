@@ -1,0 +1,46 @@
+# P1-12: Build the rules rewrite (fixes 1 to 15)
+
+- Phase: 1
+- Status: todo
+- Depends on: P1-05, P1-08, P1-09
+- protected: owner-mode
+- Spec: docs/research/rules-rewrite-2026-12-29.md (the fix numbers below are its numbers)
+
+## Goal
+
+Backtest, paper and live follow the rules as rewritten, so the practice stage (build order step 4)
+can be built.
+
+## How to work it
+
+One owner-mode session, several small pull requests in this order. Test first. Each gets the
+verifier's and the risk reviewer's sign-off; only Aryan merges. The doc was checked by reading
+only, so check each fix against the code first and record any disagreement instead of guessing.
+
+## Acceptance criteria
+
+- [ ] PR 0, paper capital: protected `capital.paper_capital_inr: 1000000` (config and `Capital`
+      model), used as the default by backtest, validate, holdout, the tracking rerun and the paper
+      order system and broker starting cash; `--capital` help updated. Tests: a default
+      `qp validate` pass unlocks the holdout; the holdout run uses that capital; the live ceiling
+      is unchanged
+- [ ] PR A, sectors: pass dated sector labels into the backtest (today it passes none, so the gate
+      would reject every share buy) and fix 4 (unlabelled shares and the 95% label check)
+- [ ] PR B, rules that cannot all be true: fixes 1 to 3 (ETF caps, 5-session build plan, the gate
+      inside the backtest), then fixes 5 and 6 (15% volatility target, one `capital_share` and the
+      21% drawdown gate)
+- [ ] PR C, ladder and halts: fixes 7 to 9, and the practice restart rule in the limits table
+- [ ] PR D, orders and holdings: fixes 10 to 13
+- [ ] PR E, first start and tracking: fix 14. Fix 15 and the restart rule have no code yet (nothing
+      reads `paper_gate`): record both beside those keys in `config/validation.yaml` and add their
+      enforcement to P2-06 in `docs/tickets/README.md`
+- [ ] PR F, fences: add `src/qp/decision/limits.py` and `stops.py` to the protected list (hook,
+      CODEOWNERS, tests); apply `docs/proposals/2026-12-30-advisor-scoring.md`
+- [ ] `scripts\windows\check.ps1` passes on every pull request
+
+## Not in this ticket
+
+- Build order step 4: practice mode, its own data folder, orders wired into the daily run.
+- The T-bill series and the holdout pass rules that need it (build order step 3).
+- The research fence and candidate registry from the self-improving plan: a later ticket.
+- Sector coverage (build order step 1): not protected.

@@ -15,7 +15,7 @@ execution desk, operations — each a module.
 |---|---|---|
 | Market | NSE cash equities and ETFs, delivery | Defined-risk index options; US equities via Alpaca |
 | Frequency | Daily bars, weekly/monthly rebalance | Intraday signals |
-| Capital | Paper, then ₹25,000 → ₹1 lakh cap | Scale only on a 12-month live record |
+| Capital | Paper at ₹10 lakh, then a small live start (amount open, see the rules rewrite) → ₹1 lakh cap | Scale only on a 12-month live record |
 | Not allowed | F&O, intraday, crypto, leverage, short selling | Reviewed one at a time |
 
 Design principles: one code path (backtest = paper = live); validate before you believe; the risk
@@ -129,7 +129,7 @@ and 08:30. A missed day delays a rebalance by one day; the next run catches up.
 
 ## 9. Strategy lifecycle
 
-Idea → Research → **Validation gate** → **Paper gate** → **Live gate (₹25k)** → Live (max ₹1 lakh)
+Idea → Research → **Validation gate** → **Paper gate** → **Live gate (small start, amount open)** → Live (max ₹1 lakh)
 → Retired → Post-mortem → Idea. Any failed gate returns to Research. ML models add shadow mode
 (3 months beside the live model) before promotion.
 
