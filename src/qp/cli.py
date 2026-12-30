@@ -27,6 +27,7 @@ from qp.data import (
     nse_web,
     official_bhavcopy,
     quality,
+    sectors,
     security_master,
     smartapi,
     third_party,
@@ -56,6 +57,8 @@ circulars_app = typer.Typer(
 data_app.add_typer(circulars_app, name="circulars")
 universe_app = typer.Typer(help="Point-in-time index membership (P0-06).", no_args_is_help=True)
 data_app.add_typer(universe_app, name="universe")
+sectors_app = typer.Typer(help="Sector labels for the sector cap.", no_args_is_help=True)
+data_app.add_typer(sectors_app, name="sectors")
 
 
 def _data_dir() -> Path:
@@ -294,6 +297,44 @@ def universe_build() -> None:
             f"{index}: {entry['covered_from']} to {entry['covered_through']}, "
             f"{entry['month_end_lists_checked']} month-end lists matched"
         )
+
+
+@sectors_app.command("import")
+def sectors_import(
+    file: Annotated[Path, typer.Argument(help="Constituent list CSV downloaded by hand.")],
+    allow_smaller: Annotated[
+        bool, typer.Option(help="Accept a list much smaller than the one held.")
+    ] = False,
+) -> None:
+    """Import an NSE Indices constituent list as the sector labels. No request is sent."""
+    try:
+        count = sectors.import_list(
+            _data_dir(), file, now=datetime.now(UTC), allow_smaller=allow_smaller
+        )
+    except (sectors.SectorError, OSError, UnicodeDecodeError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"{count} symbols labelled")
+
+
+@sectors_app.command("coverage")
+def sectors_coverage() -> None:
+    """Share of the liquid universe with a sector label, by year, before the holdout."""
+    data_dir = _data_dir()
+    try:
+        found = sectors.load(data_dir, liquidity_universe.load_history(data_dir))
+        universe = pl.read_parquet(data_dir / "reference" / "liquid_universe.parquet")
+    except (sectors.SectorError, liquidity_universe.LiquidityError, OSError) as error:
+        typer.echo(f"FAILED: {error}", err=True)
+        raise typer.Exit(1) from error
+    report = sectors.coverage(universe, found, before=security_master.holdout_start())
+    yearly = (
+        report.group_by(pl.col("asof").dt.year().alias("year"))
+        .agg(pl.col("share").mean(), pl.col("share").min().alias("worst_month"))
+        .sort("year")
+    )
+    for year, mean, worst in yearly.iter_rows():
+        typer.echo(f"{year}: {mean:.0%} labelled (worst month {worst:.0%})")
 
 
 @data_app.command("verify-plan")
