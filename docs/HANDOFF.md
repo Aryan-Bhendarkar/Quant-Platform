@@ -65,6 +65,16 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
+- 2026-12-30: **Merged:** #62 sector labels with a dated override list; the morning advisor (opinion
+  only, no price access). Written: `docs/research/rules-rewrite-2026-12-29.md` (signed off by an
+  Opus reviewer; the owner asked for review and then approval) and
+  `docs/research/self-improving-platform-plan.md`. **Waiting on the owner:** download the NSE
+  Nifty Total Market constituent CSV and run `qp data sectors import FILE`; owner-mode sessions for
+  rules fixes 1-15, the research fence and candidate registry, and
+  `docs/proposals/2026-12-30-advisor-scoring.md`; capital for paper and live (Rs 1 lakh or 3 lakh);
+  whether a documented restart counts as a manual override; which tools to install (NSE MCP first);
+  the T-bill series. Labels are not yet fit for a backtest (stand-in coverage 61-73%, need 95%).
+
 - 2026-12-22 (lead, end of run): **Merged to main (admin-merge, owner authorised):** #29 docs and owner_session hardening, #30 P0-05 corporate actions / adjusted prices, #31 P0-23 tax (cess, loss netting, 10%-first exemption; protected code identical to the owner session's signed-off diff). 1039 tests pass on the merged result. Branch protection is ON: every other PR waits for Aryan's click.
   - **Rule 5 accepted by owner (conditional on no harm to backtests):** 2025-26 facts only rescale units and route old actions to their company (reviewed at 5 asof dates). See the P0-05 ticket.
   - **Owner mode:** Aryan runs `scripts\windows\owner_session.ps1 -Ticket <id>` himself for protected tickets (`A:\Quant Space\qp-owner-3` belongs to the owner session; do not touch its files). Protected: P1-03, P1-04, P1-05, P1-08, P0-20, survivor-only gate proposal (docs/proposals/2026-12-21-survivor-only-gate.md).

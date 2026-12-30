@@ -4,7 +4,8 @@ It never fails the run. It returns a short note when something went wrong, which
 its result. Filings are fetched from where the last good collection ended, so a failed or blocked
 day is picked up later, and unread filings stay in the queue for `BACKLOG_DAYS`. Filings are read
 one company per call, newest first, at most `MAX_READ_CALLS_PER_DAY` calls in an IST day over all
-runs; the research note is one more call. All model calls share one time budget. An NSE refusal is
+runs; the research note is one more call. Those share one time budget. The morning advisor
+(`pipelines.advisor`) has its own, and counts as one of the capped calls. An NSE refusal is
 remembered so it is not sent again (ADR 0017 clause 6).
 """
 
@@ -15,6 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
+from pipelines import advisor
 from qp.data import announcements, nse_web, regulator_feeds
 from qp.data.calendar import IST
 from qp.llm import claude, news
@@ -34,6 +36,7 @@ FIRST_LOOKBACK_DAYS: Final = 3
 BACKLOG_DAYS: Final = 7
 EXPIRY_DAYS: Final = 2  # warn about unread filings that leave the queue within this many days
 BUDGET_SECONDS: Final = 480  # the whole news work; the daily run is killed at 30 minutes
+LATEST_ADVICE_SECONDS: Final = 20 * 60  # into the run; later than this the opinion is skipped
 MIN_CALL_SECONDS: Final = 30
 STALE_AFTER: Final = timedelta(hours=6)  # a run with nothing pending collects only if older
 
@@ -48,7 +51,12 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     runner: claude.Runner | None = None,
     feed_get: Callable[[str], bytes] = regulator_feeds.download,
     clock: Callable[[], float] = time.monotonic,
+    advise: bool = False,
+    run_age: Callable[[], float] | None = None,
 ) -> Callable[..., str]:
+    built = time.monotonic()  # the job is built as the daily run starts
+    age = run_age or (lambda: time.monotonic() - built)
+
     def collect(store: announcements.NewsStore, _: float) -> str:
         if reason := nse_web.block_reason(data_dir, now()):
             raise announcements.AnnouncementError(
@@ -108,6 +116,8 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
         for filing in store.unread(wanted, since, news.READ_VERSION, 10_000):  # newest first
             companies.setdefault(filing["symbol"], []).append(filing)
         allowed = MAX_READ_CALLS_PER_DAY - store.read_calls_on(now().date())
+        if advise and not store.has_research(now().date(), advisor.VERSION):
+            allowed -= 1  # the morning opinion has one call kept for it
         done = calls = failed = in_a_row = 0
         last_error = ""
         for symbol, filings in companies.items():
@@ -158,6 +168,12 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
         )
         return f"{len(body['points'])} points"
 
+    def opinion(store: announcements.NewsStore, _: float) -> str:
+        return advisor.advise(
+            store, data_dir, symbols(latest()), now=now(), cap=MAX_READ_CALLS_PER_DAY,
+            too_late=age() > LATEST_ADVICE_SECONDS, runner=runner,
+        )  # fmt: skip
+
     def job(*, only_if_stale: bool = False) -> str:
         deadline = clock() + BUDGET_SECONDS
         troubles: list[str] = []
@@ -175,6 +191,7 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
                     *((name, feed(name)) for name in regulator_feeds.FEEDS),
                     ("read", read),
                     ("research", research),
+                    *((("advisor", opinion),) if advise else ()),
                 )
                 for name, part in steps:
                     try:

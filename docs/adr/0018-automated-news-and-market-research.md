@@ -67,3 +67,11 @@ when unread filings are within 2 days of leaving the queue. Rows read this way h
 new version means the last 7 days of filings are read again, so the first runs use the full 80 calls.
 Unmeasured: the plan usage of up to 80 small calls, and how many fit in the 8-minute budget of one
 run.
+
+## Amendment 2026-12-30: the morning advisor
+
+Owner request. One more web-search call each weekday morning (`pipelines/advisor.py`) gives picks to
+buy, avoid and watch from the liquid symbol list. Only the date and that list are sent. It counts as
+one of the 80 capped calls, so reading gets 79 until it has spoken. It is opinion only: no order,
+strategy or feature reads it. Scoring its picks against later prices waits for an owner-mode change
+(`docs/proposals/2026-12-30-advisor-scoring.md`).
