@@ -42,7 +42,6 @@ import polars as pl
 import yaml
 
 from qp.coverage import Coverage, require_full
-from qp.data.sectors import coverage as label_coverage
 from qp.decision.limits import limit_fill
 from qp.decision.portfolio import RISK_LIMITS_FILE, Holding, PortfolioConfig, construct
 from qp.decision.sleeve import reached, switch_target
@@ -704,16 +703,26 @@ def _check_labels(data: MarketData, experiment: str) -> None:
     if lookup is None:
         raise BacktestError(f"{experiment}: a basket strategy needs sector labels")
     first = min((d for d in data.sessions if d >= COSTS_FROM), default=COSTS_FROM)
-    before = universe.filter(pl.col("asof") <= first)["asof"].max()
-    read = universe if before is None else universe.filter(pl.col("asof") >= before)
-    found = label_coverage(read, lookup, before=holdout_start())
-    thin = found.filter(pl.col("share") < MIN_LABELLED)
-    if not thin.is_empty():
-        worst = thin.sort("share", "asof").row(0, named=True)
+    # a table is usable from the day after `asof`: the one in force on `first` is before it
+    before = universe.filter(pl.col("asof") < first)["asof"].max()
+    read = universe.filter(pl.col("asof") < holdout_start())
+    if before is not None:
+        read = read.filter(pl.col("asof") >= before)
+    ids = read["security_id"] if "security_id" in read.columns else [None] * read.height
+    names: Counter[date] = Counter()
+    labelled: Counter[date] = Counter()
+    for asof, symbol, sid in zip(read["asof"], read["symbol"], ids, strict=True):
+        names[asof] += 1
+        labelled[asof] += lookup.of(symbol, asof, security_id=sid) is not None
+    share = {asof: labelled[asof] / count for asof, count in names.items()}
+    if not share:
+        raise BacktestError(f"{experiment}: no month of the universe to check for sector labels")
+    thin = sorted((value, asof) for asof, value in share.items() if value < MIN_LABELLED)
+    if thin:
+        worst, month = thin[0]
         raise BacktestError(
-            f"{experiment}: {thin.height} of {found.height} months have under "
-            f"{MIN_LABELLED:.0%} of the universe labelled with a sector "
-            f"(lowest {worst['share']:.0%} on {worst['asof']})"
+            f"{experiment}: {len(thin)} of {len(share)} months have under {MIN_LABELLED:.0%} "
+            f"of the universe labelled with a sector (lowest {worst:.0%} on {month})"
         )
 
 

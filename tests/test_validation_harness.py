@@ -372,20 +372,21 @@ def test_the_momentum_backtest_passes_dated_sector_labels_to_construct(
 ) -> None:
     real = bt.construct
     given: list[tuple[date, dict[str, str | None]]] = []
+    labels = Labels()
 
     def spy(asof: Any, *args: Any, **kwargs: Any) -> Any:
         given.append((kwargs["last_session"], dict(args[3])))
+        # the labels of this decision were looked up for its own day, never a later one
+        if args[3]:  # no names yet, so nothing was looked up
+            assert {day for _, day in labels.asked[-len(args[3]) :]} == {kwargs["last_session"]}
         return real(asof, *args, **kwargs)
 
     monkeypatch.setattr(bt, "construct", spy)
-    labels = Labels()
     bt.backtest(
         "nifty200_momentum", make_momentum(sectors=labels), coverage=Coverage.FULL, experiment="t"
     )
     assert given
     assert all(sectors[s] is not None for _, sectors in given for s in sectors if s.startswith("S"))
-    # every lookup is of a day the run had reached: never a later label
-    assert max(day for _, day in labels.asked) <= make_momentum().sessions[-1]
 
 
 def test_a_momentum_backtest_without_sector_labels_is_refused() -> None:
@@ -403,6 +404,16 @@ def test_a_month_under_95_percent_labelled_is_refused(missing: int, refused: boo
             bt.backtest("nifty200_momentum", data, coverage=Coverage.FULL, experiment="t")
     else:
         bt.backtest("nifty200_momentum", data, coverage=Coverage.FULL, experiment="t")
+
+
+def test_the_label_check_reads_neither_earlier_months_nor_the_holdout() -> None:
+    data = make_momentum(sectors=Labels())
+    assert data.universe is not None
+    unlabelled = data.universe.head(1).with_columns(
+        pl.lit("ZZZ").alias("symbol"), pl.lit(date(2026, 1, 30)).alias("asof")
+    )
+    table = pl.concat([data.universe, unlabelled])  # a holdout month, not one label
+    bt._check_labels(dataclasses.replace(data, universe=table), "t")
 
 
 def test_a_survivor_only_universe_table_is_refused() -> None:

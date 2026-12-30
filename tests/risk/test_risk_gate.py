@@ -447,6 +447,10 @@ def test_an_etf_without_a_sector_is_still_refused() -> None:
     assert_buy_rejected(buy(INDEX), held(BOOK, instruments=known), "unknown_sector")
 
 
+def test_an_unlabelled_holding_can_be_sold() -> None:
+    assert_exit_passes(held(BOOK, instruments=unlabelled("S00")))
+
+
 def test_held_names_with_no_sector_count_in_every_sector() -> None:
     known = instruments() | {s: Instrument("share", None) for s in STOCKS[:6]}  # 30% unknown
     assert_buy_rejected(buy("NEW"), held(BOOK, instruments=known), "max_sector_weight")
