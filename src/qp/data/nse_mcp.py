@@ -670,7 +670,7 @@ def _recheck_on_history(
             log.warning("%s %s: EQ history unavailable (%s)", symbol, session, error)
             report.unverified.append(symbol)
             continue
-        if eq.is_empty():
+        if eq.height != 1:  # none, or two series that day: which one is ours is not known
             report.unverified.append(symbol)
             continue
         ours, theirs = _number(mine["close"]), _number(eq["close"][0])
@@ -784,8 +784,8 @@ def stored_closes(prices: pl.DataFrame, broker: pl.DataFrame, session: date) -> 
     columns = ["symbol", "close", "volume"]
     bhav = (
         prices.filter((pl.col("date") == session) & pl.col("series").is_in(HELD_SERIES))
-        .sort("symbol", pl.col("series") != "EQ")
-        .unique("symbol", keep="first", maintain_order=True)
+        # BE or BZ only where there is no EQ row; a doubled row stays, and is refused later
+        .filter((pl.col("series") == "EQ") | ~(pl.col("series") == "EQ").any().over("symbol"))
         .select(columns)
         .with_columns(pl.lit("bhavcopy").alias("source"))
     )
@@ -886,9 +886,9 @@ def close_verification(
         .iter_rows()
     )
     official = set(
-        rows.filter(pl.col("series").is_in(HELD_SERIES) & (pl.col("source") == OFFICIAL_SOURCE))[
-            "symbol"
-        ]
+        rows.filter(pl.col("series").is_in(HELD_SERIES))
+        .filter((pl.col("series") == "EQ") | ~(pl.col("series") == "EQ").any().over("symbol"))
+        .filter(pl.col("source") == OFFICIAL_SOURCE)["symbol"]
     )
     folder = data_dir / "checks" / "nse_mcp"
     report = read_report(folder, session)

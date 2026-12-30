@@ -685,3 +685,22 @@ def test_a_be_close_is_checked_on_its_own_history(tmp_path: Path) -> None:
     nse.series = "BE"
     report = check_closes(api(tmp_path, nse), held, SESSION)
     assert list(report.confirmed) == ["AAA"]
+
+
+def test_two_series_on_one_day_confirm_nothing(tmp_path: Path) -> None:
+    held = pl.DataFrame({"symbol": ["AAA"], "close": [102.4], "volume": [1500]})
+    nse = Nse(None)
+
+    def two(url: str, body: dict[str, Any]) -> Any:
+        if body["params"]["name"] != "get_stock_history":
+            return nse(url, body)
+        asked = body["params"]["arguments"]
+        row = {"symbol": "AAA", "date": asked["endDate"], "volume": 1500}
+        rows = [
+            row | {"series": s} | dict.fromkeys(("open", "high", "low", "close", "prevClose"), c)
+            for s, c in (("BE", 95.0), ("EQ", 102.4))
+        ]
+        return envelope({"symbol": "AAA", "data": rows})
+
+    report = check_closes(api(tmp_path, two), held, SESSION)
+    assert report.unverified == ["AAA"] and not report.confirmed and not report.mismatches

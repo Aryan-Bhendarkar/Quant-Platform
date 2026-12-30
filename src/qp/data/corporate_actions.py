@@ -738,6 +738,20 @@ def write_actions(frame: pl.DataFrame, data_dir: Path) -> Path:
     return file
 
 
+def ex_dates(actions: pl.DataFrame, history: pl.DataFrame | None) -> frozenset[tuple[str, date]]:
+    """(security, ex-date) and (symbol, ex-date) of every announced action, keyed as
+    `adjusted_prices` keys prices, so a renamed company is found under its old name. An inferred
+    row is left out: its date is read off the prices afterwards, so no order could have known to
+    skip it."""
+    announced = actions.filter(pl.col("status") != INFERRED)
+    keyed = _keyed(announced, "ex_date", None if history is None else _spells(history, NO_DATE))
+    return frozenset(
+        pair
+        for key, symbol, day in keyed.select("_key", "symbol", "ex_date").iter_rows()
+        for pair in ((key, day), (symbol, day))
+    )
+
+
 def read_actions(data_dir: Path) -> pl.DataFrame:
     """The table for research callers: rows with `ex_date` before `holdout.start` only (CLAUDE.md
     rule 5). The build (`write_actions`) keeps every row in the parquet; this reader is the

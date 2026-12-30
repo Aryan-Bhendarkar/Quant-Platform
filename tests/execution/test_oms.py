@@ -41,7 +41,7 @@ from qp.execution.types import (
     SentOrder,
     SessionData,
 )
-from qp.risk.killswitch import KillSwitchError
+from qp.risk.killswitch import KillSwitch, KillSwitchError
 
 ATR = {s: 2.0 for s in ALL}
 
@@ -860,3 +860,47 @@ def test_work_plan_sees_a_restart_before_it_reads_the_rung(tmp_path: Path) -> No
     book.clock.now += timedelta(minutes=5)
     assert not book.oms.work_plan(market(day, day + timedelta(days=1), quotes=quotes))
     assert book.oms.rung() == ""
+
+
+def test_a_practice_folder_does_not_reset_the_gate_books_drawdown(tmp_path: Path) -> None:
+    drill = KillSwitch(tmp_path / "drill", practice=True)
+    drill.trip("drawdown_ladder", "drill", now=evening(TRADE))
+    drill.restart_practice("test", "drill", now=evening(TRADE))
+    assert KillSwitch(tmp_path / "drill").restarts() == []
+    assert drill.restarts()
+
+
+def test_the_2_percent_retry_is_not_sent_after_a_halt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = PaperAdapter.send
+    halted: list[bool] = []
+
+    def narrow(self: PaperAdapter, order: SentOrder) -> None:
+        if order.side == "sell" and order.limit_price < D(82) * D("0.98"):
+            if not halted:
+                KillSwitch(tmp_path / "kill").trip("stale_data", "x", now=evening(TRADE))
+                halted.append(True)
+            raise AdapterRejected("outside the circuit band")
+        real(self, order)
+
+    monkeypatch.setattr(PaperAdapter, "send", narrow)
+    _, orders = rung_evening(tmp_path)
+    assert orders and not [o for o in orders if o.status == "open"]
+
+
+def test_an_ex_date_learned_later_cancels_the_resting_order(tmp_path: Path) -> None:
+    book, orders = rung_evening(tmp_path)
+    name = orders[0].symbol
+    day = TRADE + timedelta(days=1)
+    quotes = {s: Quote(D(82), day) for s in ALL}
+    again = market(day, day + timedelta(days=1), quotes=quotes, ex_dates=frozenset({name}))
+    book.oms.work_plan(again)
+    stored_order = book.oms.journal.order(orders[0].client_id)
+    assert stored_order is not None and stored_order.status == "cancelled"
+    assert book.adapter.lookup(orders[0].client_id) is None
+
+
+def test_a_band_of_zero_or_less_is_unknown(tmp_path: Path) -> None:
+    _, orders = rung_evening(tmp_path, bands={s: D("-0.01") for s in STOCKS})
+    assert {o.limit_price for o in orders} == {D(82) * D("0.95")}

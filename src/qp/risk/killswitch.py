@@ -354,7 +354,9 @@ class KillSwitch:
     def restarts(self) -> list[Restart]:
         """Every past restart, oldest first. Empty if the state cannot be read."""
         state, _ = self._read()
-        return [] if state is None else _past(state["events"])
+        if state is None or (state.get("practice") is True and not self.practice):
+            return []  # a drill's restarts must not reset the gate book's peak
+        return _past(state["events"])
 
     def _lock(self) -> FileLock:
         return FileLock(self.path.with_suffix(".lock"), timeout=LOCK_TIMEOUT)
@@ -366,8 +368,8 @@ class KillSwitch:
                 json.dump(state, handle, indent=1)
                 handle.flush()
                 os.fsync(handle.fileno())
-            _retry(lambda: os.replace(partial, self.path))
             self.path.with_suffix(".seen").touch()  # a state file gone after this is lost
+            _retry(lambda: os.replace(partial, self.path))
         except OSError:
             if partial.exists():
                 os.remove(partial)

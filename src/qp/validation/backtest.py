@@ -175,7 +175,8 @@ def market_data(
     optionally security_key (the company) and price_break. `sessions`: every day the market traded.
     `universe`: asof, as_of, symbol, coverage and optionally security_id. `delisted(day)`: the
     keys known on `day` to be delisted or merged.
-    `ex_dates`: (symbol, ex-date) of every corporate action; nothing trades a stock that day.
+    `ex_dates`: (key, ex-date) of every corporate action; no order trades that key that day
+    (disaster stops still can).
     `sectors`: needed by a basket strategy.
     Raises `HoldoutLeakError` rather than filter."""
     _refuse(prices["date"].max(), "prices")
@@ -507,6 +508,7 @@ class _Book:
                 key: _money(bar.open) * position.qty
                 for key, position in self.held.items()
                 if (bar := self.data.bars[key].get(day)) is not None
+                and (key, day) not in self.data.ex_dates  # the rest stays owed
             }
             total = sum(open_value.values(), _ZERO)
             if total > 0:
@@ -854,7 +856,7 @@ class _Decider:
     ) -> list[Order]:
         """`orders` as the gate lets them through."""
         ex = self.data.ex_dates
-        barred = [o for o in orders if (self._symbol(o[0], day), following) in ex]
+        barred = [o for o in orders if (o[0], following) in ex]
         self.book.run.notes["skipped_ex_date"] += len(barred)
         orders = [o for o in orders if o not in barred]
         if not orders:

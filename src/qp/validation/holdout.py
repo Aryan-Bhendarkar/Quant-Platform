@@ -232,7 +232,7 @@ def _run(name: str, data_dir: Path, coverage: Coverage) -> tuple[BacktestRun, pl
     computed in memory: nothing from the holdout is written to the shared stores."""
     from qp.cli import _delisted  # noqa: PLC0415
     from qp.data import liquidity_universe, sectors  # noqa: PLC0415
-    from qp.data.corporate_actions import adjusted_prices  # noqa: PLC0415
+    from qp.data.corporate_actions import adjusted_prices, ex_dates  # noqa: PLC0415
     from qp.features.compute import compute_features  # noqa: PLC0415
     from qp.features.store import FeatureView  # noqa: PLC0415
     from qp.validation import backtest as bt  # noqa: PLC0415
@@ -274,7 +274,7 @@ def _run(name: str, data_dir: Path, coverage: Coverage) -> tuple[BacktestRun, pl
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
-        ex_dates=frozenset(actions.select("symbol", "ex_date").iter_rows()),
+        ex_dates=ex_dates(actions, spells),
         sectors=labels,
     )
     run = bt.backtest(name, data, coverage=coverage, experiment=f"holdout {name}", ladder=False)
