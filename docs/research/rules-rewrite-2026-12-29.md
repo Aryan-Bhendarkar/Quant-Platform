@@ -120,6 +120,10 @@ dearer):
 
 - **Practice and gate paper: Rs 10 lakh** (Aryan, 2026-12-30: paper is for research results).
   Nearly every name fills, even at half exposure.
+- **One protected paper-capital setting** (`capital.paper_capital_inr: 1000000`) is the default for
+  the backtest, validation, the holdout and the paper account. It is needed: today the default is
+  the Rs 1 lakh live ceiling, the holdout always runs at the default, and it only accepts a
+  default-capital pass. The live ceiling is not raised.
 - **Results at Rs 10 lakh do not carry over to a small account.** Any published or quoted figure
   states the paper capital.
 - **Live starts small and later.** At Rs 25,000, today's `initial_live_capital_inr`, the strategy is
@@ -143,6 +147,8 @@ beside it, for the index too.
 
 - Paper capital: Rs 10 lakh for practice and gate paper. Live: small, later (see Paper capital).
 - A restart with a written reason in the log does not count against `manual_overrides_allowed: 0`.
+  Only the restart is exempt: a manual halt, other than the kill-switch drill, still counts, because
+  it sells the book (our reading of the decision, not Aryan's words).
 - Still open: the live starting amount.
 
 ## Build order
@@ -157,8 +163,8 @@ that changes code comes first, then a freeze.
 | 3 | Holdout rules, split checks, the T-bill series (still waiting on Aryan) | Yes |
 | 4 | Practice stage: mode, separate folder, orders wired into the daily run; run it | Partly |
 | 5 | Freeze code and config | - |
-| 6 | Momentum validation on real data at Rs 10 lakh (`--capital 1000000`), once, logged | No |
-| 6b | If 6 passes and stored sessions run from 2025-01-01 to at least 2026-12-31, open the holdout once. Pass: drawdown at most 21% and Sharpe above zero after costs, tax and the T-bill rate, run without ladder and kill. A fail ends this candidate | No |
+| 6 | Momentum validation on real data at the default capital (then Rs 10 lakh), once, logged | No |
+| 6b | If 6 passes and stored sessions run from 2025-01-01 to at least 2026-12-31, open the holdout once. Pass: drawdown at most 21% and Sharpe above zero after costs, tax and the T-bill rate, run without ladder and kill, at the same capital. A fail ends this candidate | No |
 | 7 | Gate paper at Rs 10 lakh, only if 6b passes | No |
 | 8 | Before live: the live-size backtest and paper run above | No |
 

@@ -67,7 +67,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 - P3-01 Live adapter: next-open orders sent as AMO in the evening; DDPI/POA in place for GTT sells
 - P3-02 Daily GTT disaster-stop sync (create, update after corporate actions, verify) with alerts on any mismatch
 - P3-03 Final risk re-check immediately before any live order leaves the laptop
-- P3-04 Go-live checklist, kill-switch drill, ₹25,000 start
+- P3-04 Go-live checklist, kill-switch drill, small start (amount open: see docs/research/rules-rewrite-2026-12-29.md)
 
 ### P4: ML and news layer (2028)
 
