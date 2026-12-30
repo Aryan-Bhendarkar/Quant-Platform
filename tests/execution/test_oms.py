@@ -952,3 +952,41 @@ def test_a_kill_exit_uses_the_last_verified_close(tmp_path: Path) -> None:
     orders = book.oms.kill("manual", "drill", doubtful)
     first = next(o for o in orders if o.symbol == STOCKS[0])
     assert first.status == "open" and first.limit_price == D(95)
+
+
+def next_day(day: date) -> date:
+    return day + timedelta(days=1)
+
+
+def gap(book: Book, price: str, missing: int = 1) -> SessionReport:
+    """Settle the session after the build, with the first `missing` names not trading."""
+    day = next_day(TRADE)
+    book.clock.now = evening(day)
+    bars = {s: bar(s, price, price) for s in ALL if s not in STOCKS[:missing]}
+    return book.oms.settle(replace(session(day), bars=bars), atr=ATR)
+
+
+def test_two_unpriced_names_do_not_hide_a_real_fall(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    report = gap(book, "70", missing=2)  # the others are down 30% even at last prices
+    assert report.stressed and book.kill.status().halted
+
+
+def test_a_stuck_name_does_not_freeze_the_peak(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    gap(book, "130")
+    assert book.oms.peak() > D("1200000")
+
+
+def test_a_close_never_verified_is_not_used_for_a_kill_exit(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.set_plan({s: 550 for s in STOCKS[:16]})
+    book.oms.work_plan(market())
+    doubtful = replace(session(), check=checked(TRADE, [s for s in ALL if s != STOCKS[0]]))
+    book.oms.settle(doubtful, atr={s: 10.0 for s in ALL})
+    check = checked(TRADE, [s for s in ALL if s != STOCKS[0]])
+    orders = book.oms.kill("manual", "drill", market(TRADE, next_day(TRADE), check=check))
+    first = next(o for o in orders if o.symbol == STOCKS[0])
+    assert first.status == "refused"

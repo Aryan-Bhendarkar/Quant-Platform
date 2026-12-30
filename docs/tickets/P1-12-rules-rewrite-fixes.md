@@ -39,8 +39,9 @@ only, so check each fix against the code first and record any disagreement inste
 - [x] PR D, orders and holdings: fixes 10 to 13. Split in two, as PR B was. No exchange-band data
       source exists yet, so a forced sell uses 5% and retries at 2%. The decision engine's hard exits
       are not wired into the OMS; `FORCED_ORIGIN` is what they should use. Fix 11 readings: "the
-      book" in the 20% test is total equity at last prices; under stress nothing on the drawdown
-      ladder fires or lifts; a demerger is not yet told apart (only merged securities are).
+      book" in the 20% test is total equity at last prices; under stress the ladder judges
+      the book at last prices, so a fall it still shows fires, and nothing lifts or restarts; a name
+      past 21 sessions is settled at zero and no longer counts towards stress; a demerger is not yet told apart (only merged securities are).
       Whoever wires the daily run must supply `SessionData.merged` and `MarketContext.ex_dates` and
       `bands`, and must treat "not loaded" as unknown.
 - [ ] PR E, first start and tracking: fix 14. Fix 15 and the restart rule have no code yet (nothing

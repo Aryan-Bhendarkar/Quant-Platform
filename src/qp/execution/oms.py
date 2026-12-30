@@ -63,7 +63,7 @@ from qp.risk.killswitch import (
     KillSwitchError,
     fire_plan,
 )
-from qp.risk.marks import MERGED, UNKNOWN, UNVERIFIED, Stuck, mark_price, stressed
+from qp.risk.marks import MERGED, UNKNOWN, UNVERIFIED, Stuck, equity_price, stressed
 from qp.validation.costs import CostsConfig, Side
 
 # Statuses under which nothing is at the broker, so the same order may be tried again.
@@ -185,7 +185,7 @@ class Oms:
         return sorted(
             (day, Decimal(r["equity"]))
             for day, r in self.journal.sessions().items()
-            if r["equity"] is not None and not r["unverified"]
+            if r["equity"] is not None and not r.get("doubtful", bool(r["unverified"]))
         )
 
     def _sync_restarts(self) -> None:
@@ -232,13 +232,14 @@ class Oms:
 
     # -- holdings with no usable price ------------------------------------------------------
 
-    def _marks(self) -> dict[str, tuple[Decimal, int, str]]:
-        """symbol -> (last usable price, sessions without a bar, cause) at the last session."""
+    def _marks(self) -> dict[str, tuple[Decimal, int, str, bool]]:
+        """symbol -> (last price, sessions without a bar, cause, whether that price was ever
+        verified) at the last session."""
         sessions = self.journal.sessions()
         if not sessions:
             return {}
         stored = sessions[max(sessions)].get("marks", {})
-        return {s: (Decimal(p), n, c) for s, (p, n, c) in stored.items()}
+        return {s: (Decimal(p), n, c, ok) for s, (p, n, c, ok) in stored.items()}
 
     def _stuck(self, usable: Mapping[str, object]) -> dict[str, Stuck]:
         """The holdings with no usable quote this evening."""
@@ -265,7 +266,7 @@ class Oms:
             Decimal(0),
         )
         bad = stressed(stuck, equity=full)
-        return bad, {s: v.last if bad else mark_price(v) for s, v in stuck.items()}
+        return bad, {s: equity_price(v, bad=bad) for s, v in stuck.items()}
 
     def _last_closes(self, intents: Sequence[Intent], market: MarketContext) -> MarketContext:
         """A kill exit may go at the last verified close when today's is not verified."""
@@ -278,12 +279,14 @@ class Oms:
             if i.origin == gate.KILL_ORIGIN
             and i.side == "sell"
             and i.symbol in last
+            and last[i.symbol][3]  # a close that was never verified is no fallback
             and i.symbol in market.quotes
             and market.check.reason(i.symbol)
         }
         if not names:
             return market
         quotes = {s: gate.Quote(last[s][0], market.last_session) for s in names}
+        self.alert(f"kill exit at the last verified close: {', '.join(sorted(names))}")
         check = replace(
             market.check,
             asked=market.check.asked | names,
@@ -868,6 +871,13 @@ class Oms:
             if reason:
                 unverified.append(f"{symbol}: {reason}")
         equity, marks, bad = self._value(data, unverified)
+        # a session whose only gaps are names that did not trade still sets the peak
+        doubtful = bad or data.check.session != day
+        doubtful = doubtful or any(
+            data.check.reason(s)
+            for s in {*book.positions(), *(f.symbol for f in execution.fills)}
+            if s in data.bars
+        )
         assumed = {line for f in execution.fills for line in f.charges.assumed}
         self.journal.save_session(
             day,
@@ -878,6 +888,7 @@ class Oms:
                 "equity": str(equity),
                 "marks": marks,
                 "stressed": bad,
+                "doubtful": doubtful,
                 "unverified": unverified,
                 "assumed": sorted(assumed | set(settlement.assumed)),
                 "mismatches": list(self.reconcile()),
@@ -887,7 +898,7 @@ class Oms:
 
     def _value(
         self, data: SessionData, unverified: list[str]
-    ) -> tuple[Decimal, dict[str, tuple[str, int, str]], bool]:
+    ) -> tuple[Decimal, dict[str, tuple[str, int, str, bool]], bool]:
         """Equity at this session's close, what each holding was priced from, and whether too much
         of the book was unpriced to trust it. Names marked by rule are added to `unverified`."""
         book, prior = self.ledger(), self._marks()
@@ -899,21 +910,20 @@ class Oms:
             verified = data.check.session == data.session and data.check.reason(symbol) is None
             if bar and verified:
                 priced += bar.close * quantity
-                marks[symbol] = (str(bar.close), 0, "")
+                marks[symbol] = (str(bar.close), 0, "", True)
                 continue
-            if last is None:  # never priced since it was bought
-                last = bar.close if bar else book.average_price(symbol)
+            known = bool(old and old[3])
+            if last is None:  # never verified since it was bought: its cost is the best we have
+                last = book.average_price(symbol)
             missed = 0 if bar else (old[1] if old else 0) + 1
             cause = UNVERIFIED if bar else MERGED if symbol in data.merged else UNKNOWN
             stuck[symbol] = Stuck(quantity, last, cause, missed)
-            marks[symbol] = (str(last), missed, cause)
+            marks[symbol] = (str(last), missed, cause, known)
             if not bar:
                 unverified.append(f"{symbol}: no close, marked as {cause}")
         full = priced + sum((v.last * v.quantity for v in stuck.values()), Decimal(0))
         bad = stressed(stuck, equity=full)
-        marked = sum(
-            ((v.last if bad else mark_price(v)) * v.quantity for v in stuck.values()), Decimal(0)
-        )
+        marked = sum((equity_price(v, bad=bad) * v.quantity for v in stuck.values()), Decimal(0))
         return priced + marked, marks, bad
 
     def _record_orders(
@@ -1034,9 +1044,8 @@ class Oms:
             self.alert(f"UNVERIFIED {report.session}: {'; '.join(report.unverified)}")
         if report.mismatches:
             self._trip("reconciliation_mismatch", "; ".join(report.mismatches))
-        if report.stressed:
+        if report.stressed:  # the ladder below judges the book at those last prices
             self.alert(f"unpriced holdings on {report.session}: last prices used, stop buys")
-            return
         if report.equity is None:
             return
         reference = self.lifetime_reference()

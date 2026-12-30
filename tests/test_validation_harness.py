@@ -920,3 +920,38 @@ def test_the_backtest_marks_a_held_name_with_no_bar(
     book.mark(day)
     assert book.stressed is stressed
     assert float(before - book.equity()) == pytest.approx(cut * float(held.value))
+
+
+def test_a_merged_holding_sold_at_the_end_is_a_taxed_trade() -> None:
+    data = _slide_data(0.0)
+    days = data.sessions
+    data = replace(data, merged=lambda _day: frozenset({ON}))
+    run = bt.BacktestRun("index_trend_filter", Coverage.FULL, "t", Decimal(1_000_000))
+    book = bt._Book(run, data, CostsConfig.load())
+    book.buy(ON, 100, days[1], "test")
+    book.start_day(days[-1])
+    del data.bars[ON][days[-1]]
+    book.liquidate(days[-1])
+    assert [f for f in run.fills if f.side == "sell"] and run.trades
+
+
+def test_a_long_stuck_holding_keeps_its_last_volatility_estimate() -> None:
+    data = _slide_data(0.18)
+    days = data.sessions
+    for day in days[550:]:
+        del data.bars[ON][day]
+    data = replace(
+        data, prices=data.prices.filter((pl.col("key") != ON) | (pl.col("date") < days[550]))
+    )
+    run = bt.BacktestRun("index_trend_filter", Coverage.FULL, "t", Decimal(1_000_000))
+    book = bt._Book(run, data, CostsConfig.load())
+    book.buy(ON, 100, days[500], "test")
+    decider = bt._Decider(bt.STRATEGIES["index_trend_filter"](), data, book, ladder=True)
+    before = decider._covariance([ON, OFF], days[549])
+    book.start_day(days[-1])
+    book.mark(days[-1])
+    after = decider._covariance([ON, OFF], days[-1])
+    assert before is not None and after is not None and len(after.symbols) == 2
+    on = after.symbols.index(ON)
+    was = before.symbols.index(ON)
+    assert after.matrix[on][on] == pytest.approx(before.matrix[was][was])

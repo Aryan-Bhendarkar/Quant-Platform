@@ -44,3 +44,8 @@ def test_names_with_a_known_cause_are_not_stress() -> None:
 @given(st.integers(1, 10_000), st.integers(1, 100), st.sampled_from(["unknown", "merged"]))
 def test_a_mark_is_never_above_the_last_price(last: int, sessions: int, cause: str) -> None:
     assert 0 <= mark_price(Stuck(1, D(last), cause, sessions)) <= last
+
+
+def test_a_name_already_marked_at_nothing_is_not_stress_any_more() -> None:
+    dead = Stuck(10, D(100), "unknown", 22)
+    assert not stressed({"A": dead, "B": dead}, equity=D(1_000))

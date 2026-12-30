@@ -2,8 +2,10 @@
 
 One rule for paper, backtest and the gate. Unknown cause: the last price less 35%, then nothing
 after 21 sessions. A known merger or demerger, or a traded close that is not verified: the last
-usable price. With more than one unknown-cause name, or over 20% of the book in them, the marks are
-not trusted: use last prices, stop buys and do not fire the drawdown ladder.
+usable price. With more than one unknown-cause name, or over 20% of the book in them, the cut marks
+are not trusted: use last prices and stop buys. The drawdown ladder then judges the book at those
+last prices, the kindest they could be, so a fall it still shows is real. A name already marked at
+nothing is settled and no longer counts.
 """
 
 from __future__ import annotations
@@ -35,8 +37,16 @@ def mark_price(stuck: Stuck) -> Decimal:
     return stuck.last * (1 - UNKNOWN_CUT)
 
 
+def equity_price(stuck: Stuck, *, bad: bool) -> Decimal:
+    """What equity counts: under stress the last price, unless the name is already at nothing."""
+    mark = mark_price(stuck)
+    return stuck.last if bad and mark else mark
+
+
 def stressed(stuck: Mapping[str, Stuck], *, equity: Decimal) -> bool:
     """Whether the marks are not to be trusted. `equity` counts every name at its last price."""
-    unknown = [s for s in stuck.values() if s.cause == UNKNOWN]
+    unknown = [
+        s for s in stuck.values() if s.cause == UNKNOWN and s.sessions <= ZERO_AFTER_SESSIONS
+    ]
     value = sum((s.last * s.quantity for s in unknown), Decimal(0))
     return len(unknown) > 1 or value > STRESS_SHARE * equity
