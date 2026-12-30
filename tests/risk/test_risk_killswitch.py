@@ -620,3 +620,71 @@ def test_the_practice_restart_is_refused_outside_practice(tmp_path: Path) -> Non
     switch.trip("manual", "x", now=NOW)
     with pytest.raises(RestartRefused):
         switch.restart_practice("Aryan", "no", now=LATER)
+
+
+def manual_halt(tmp_path: Path, switch: KillSwitch, at: datetime) -> tuple[str | None, Path, Path]:
+    switch.trip("manual", "x", now=at)
+    halt_id = switch.status().halt_id
+    post_mortem, paper = documents(tmp_path, halt_id, ("manual",))
+    done = (at + timedelta(hours=1)).isoformat()
+    paper.write_text(pass_result(halt_id, ("manual",), completed_at=done), encoding="utf-8")
+    return halt_id, post_mortem, paper
+
+
+def test_the_year_runs_from_kill_to_kill_not_to_the_late_restart(tmp_path: Path) -> None:
+    switch = started(tmp_path)
+    _, post_mortem, paper = manual_halt(tmp_path, switch, LATER)
+    switch.restart("Aryan", post_mortem, paper, now=LATER + timedelta(days=1))
+    again = LATER + timedelta(days=360)
+    _, post_mortem, paper = manual_halt(tmp_path, switch, again)
+    with pytest.raises(RestartRefused, match="review"):
+        switch.restart("Aryan", post_mortem, paper, now=again + timedelta(days=30))
+
+
+def test_a_halt_tripped_while_restarting_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    switch = started(tmp_path)
+    _, post_mortem, paper = manual_halt(tmp_path, switch, LATER)
+    real = switch._review
+
+    def late(*args: Any) -> Any:
+        other = switch.path.parent / f"halt--stale_data--{int(LATER.timestamp() * 1e6)}--x.marker"
+        other.write_bytes(b"")
+        return real(*args)
+
+    monkeypatch.setattr(switch, "_review", late)
+    switch.restart("Aryan", post_mortem, paper, now=LATER + timedelta(days=1))
+    status = switch.status()
+    assert status.halted and "stale_data" in status.triggers
+
+
+def test_a_practice_switch_cannot_clear_a_gate_folder(tmp_path: Path) -> None:
+    KillSwitch(tmp_path).trip("drawdown_ladder", "lifetime: x", now=NOW)
+    with pytest.raises(RestartRefused, match="practice"):
+        KillSwitch(tmp_path, practice=True).restart_practice("Aryan", "no", now=LATER)
+    assert KillSwitch(tmp_path).status().lifetime
+
+
+def test_a_restart_after_the_history_was_lost_needs_a_review(tmp_path: Path) -> None:
+    switch = started(tmp_path)
+    switch.path.write_text("not json", encoding="utf-8")
+    _, post_mortem, paper = manual_halt(tmp_path, switch, LATER)
+    with pytest.raises(RestartRefused, match="review"):
+        switch.restart("Aryan", post_mortem, paper, now=LATER + timedelta(days=1))
+
+
+def test_the_post_mortem_is_not_its_own_review(tmp_path: Path) -> None:
+    switch = started(tmp_path)
+    switch.trip("drawdown_ladder", "lifetime: x", now=LATER)
+    halt_id = switch.status().halt_id
+    post_mortem, paper = documents(tmp_path, halt_id, ("drawdown_ladder",))
+    post_mortem.write_text(f"{halt_id} drawdown_ladder\nSigned: Aryan\n", encoding="utf-8")
+    done = (LATER + timedelta(hours=1)).isoformat()
+    paper.write_text(
+        pass_result(halt_id, ("drawdown_ladder",), completed_at=done), encoding="utf-8"
+    )
+    with pytest.raises(RestartRefused, match="same file"):
+        switch.restart(
+            "Aryan", post_mortem, paper, now=LATER + timedelta(days=1), review=post_mortem
+        )

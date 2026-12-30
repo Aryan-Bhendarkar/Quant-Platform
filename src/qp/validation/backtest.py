@@ -672,7 +672,7 @@ class _Decider:
             self.signals = result.signals
             if self.signals is not None:
                 self.plan = None  # a new rebalance replaces the plan
-            if self.rung and 1 - equity / self.peak < gate.RUNG_LIFT:
+            if self.signals is not None and self.rung and 1 - equity / self.peak < gate.RUNG_LIFT:
                 self.rung = ""
         if self.ladder and not self.rung and self._halves(equity):
             self.rung, self.plan = "selling", None
@@ -680,9 +680,16 @@ class _Decider:
         if self.signals is not None and equity > 0:
             self._make_plan(day, following, float(equity))
         if self.rung == "selling":
+            held = {k: p.qty for k, p in self.book.held.items() if p.qty > 0}
+            priced = all(
+                day in self.data.bars[k] for k in held if k != self.limits.kill_switch.safe_etf
+            )
             if sells := self._rung_orders(day, following):
+                if self.plan:
+                    self.plan = self.plan.worked()  # a plan ages every session, as in paper
                 return sells
-            self.rung = "active"
+            if priced:
+                self.rung = "active"
         return self._work(day, following)
 
     def _halting(self, equity: Decimal, index: int) -> bool:

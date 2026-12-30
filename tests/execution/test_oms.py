@@ -715,3 +715,69 @@ def test_the_rung_sells_to_half_the_running_share_and_lifts_below_12_percent(
     assert book.oms.rung() == "active"
     book.oms.set_plan(FIRST_SIXTEEN)  # still 16% under the peak
     assert book.oms.rung() == "active"
+
+
+def test_missing_prices_do_not_end_the_sell_down(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    book.oms.settle(crash(day, "82"), atr=ATR)
+    nothing: dict[str, Quote] = {}
+    book.oms.work_plan(market(day, day + timedelta(days=1), quotes=nothing))
+    assert book.oms.rung() == "selling"
+    assert any("no price" in a for a in book.alerts)
+
+
+def test_the_peak_resets_to_the_equity_before_the_restart(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    before = book.oms.peak()
+    book.kill.trip("drawdown_ladder", "x", now=book.clock.now)
+    restart(book.kill, tmp_path, book.clock.now)
+    book.oms.settle(crash(TRADE + timedelta(days=1), "82"), atr=ATR)  # -16% after the restart
+    assert book.oms.peak() > before * D("0.99") and book.oms.rung() == "selling"
+
+
+def test_a_lifetime_halt_that_cannot_be_saved_stops_the_oms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = Book(tmp_path)
+    big(book)
+
+    def broken(*_: object, **__: object) -> None:
+        raise KillSwitchError("DO NOT TRADE")
+
+    monkeypatch.setattr(book.kill, "trip", broken)
+    with pytest.raises(KillSwitchError):
+        book.oms.settle(crash(TRADE + timedelta(days=1), "20"), atr=ATR)
+    assert any(a.startswith("STOP") for a in book.alerts)
+
+
+def test_a_restart_is_seen_even_when_the_history_got_shorter(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    for _ in range(2):  # two restarts the OMS has seen
+        book.kill.trip("drawdown_ladder", "x", now=book.clock.now)
+        restart(book.kill, tmp_path, book.clock.now)
+        book.oms.peak()
+        book.clock.now += timedelta(hours=1)
+    book.kill.path.write_text("not json", encoding="utf-8")
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    book.kill.trip("drawdown_ladder", "x", now=book.clock.now)
+    book.oms.settle(crash(day, "82"), atr=ATR)
+    restart(book.kill, tmp_path, book.clock.now)
+    assert book.oms.peak() < D("900000")
+
+
+def test_the_rung_does_not_lift_on_an_unverified_session(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    book.oms.journal.put("rung", "active")
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    stale = replace(crash(day, "99"), check=checked(day, ()))
+    book.oms.settle(stale, atr=ATR)
+    book.oms.set_plan({})
+    assert book.oms.rung() == "active"

@@ -15,9 +15,9 @@ has a line `Signed: <the human>`. Code cannot prove a human wrote them; it can o
 without them, and records their hashes.
 
 A switch made with `practice=True` (its own folder, never the gate's or live's) is restarted by
-`restart_practice`: a person and a one-line reason.
-
-There is no initialiser: the very first run is halted too, and is started by the same `restart`.
+`restart_practice`: a person and a one-line reason. The state file records which kind made the
+folder, and each kind refuses the other's. A halt recorded over an unreadable state file has lost
+its history, so its restart needs the signed review too.
 """
 
 from __future__ import annotations
@@ -71,6 +71,7 @@ class Restart:
     """A past restart, and the halt it ended."""
 
     at: datetime
+    halted_at: datetime  # the first trip of the halt it ended
     triggers: frozenset[str]
     lifetime: bool
     reviewed: bool
@@ -179,6 +180,10 @@ def _is_lifetime(events: list[dict[str, Any]]) -> bool:
     return any(str(e.get("reason", "")).startswith(LIFETIME) for e in events)
 
 
+def _first_trip(halt: list[dict[str, Any]], restart: dict[str, Any]) -> datetime:
+    return min(datetime.fromisoformat(e["at"]) for e in halt or [restart])
+
+
 def _past(events: list[dict[str, Any]]) -> list[Restart]:
     out, start = [], 0
     for index, event in enumerate(events):
@@ -188,6 +193,7 @@ def _past(events: list[dict[str, Any]]) -> list[Restart]:
         out.append(
             Restart(
                 datetime.fromisoformat(event["at"]),
+                _first_trip(halt, event),
                 frozenset(_triggers(halt)),
                 _is_lifetime(halt),
                 "review_sha256" in event or "reason_practice" in event,
@@ -253,7 +259,7 @@ def _valid(state: Any, practice: bool) -> bool:
             )
         last = state["events"][-1]
         keys: tuple[str, ...] = ("human", "post_mortem_sha256", "paper_pass_sha256")
-        if practice and "reason_practice" in last:
+        if practice and state.get("practice") is True and "reason_practice" in last:
             keys = ("human", "reason_practice")
         return last["kind"] == "restart" and all(
             isinstance(last[key], str) and last[key] for key in keys
@@ -366,7 +372,10 @@ class KillSwitch:
         """Add trip events to the halt in force, or start one (lock held)."""
         old, _ = self._read()
         if old is None:
-            old = {"events": []}
+            existed = self.path.exists()
+            old = {"events": [], "practice": self.practice and not existed}
+            if existed:  # earlier kills are lost: the restart of this halt needs a review
+                events = [{**events[0], "history_lost": True}, *events[1:]]
             try:
                 if self.path.exists():
                     self.path.with_suffix(".corrupt").write_bytes(self.path.read_bytes())
@@ -377,6 +386,7 @@ class KillSwitch:
             "version": 1,
             "halted": True,
             "halt_id": halt_id,
+            "practice": old.get("practice") is True,
             "events": [*old["events"], *events],
         }
         self._write(state)
@@ -459,7 +469,14 @@ class KillSwitch:
             "human": human.strip(),
             "reason_practice": reason.strip(),
         }
-        self._locked(now, lambda: self._clear(event))
+
+        def clear() -> None:
+            state, markers = self._halt_in_force(now)
+            if state.get("practice") is not True:
+                raise RestartRefused("this folder's switch was not made for practice")
+            self._clear(state, markers, event)
+
+        self._locked(now, clear)
 
     def _locked(self, now: datetime, action: Callable[[], None]) -> None:
         _check_aware(now)
@@ -508,7 +525,9 @@ class KillSwitch:
         review: Path | None,
         now: datetime,
     ) -> None:
-        state, _ = self._halt_in_force(now)
+        state, markers = self._halt_in_force(now)
+        if state.get("practice") is True and not self.practice:
+            raise RestartRefused("this folder is a practice switch's: not for the gate or live")
         current = _current(state["events"])
         halt_id, triggers = state["halt_id"], _triggers(current)
         if not isinstance(human, str) or not human.strip():
@@ -521,7 +540,7 @@ class KillSwitch:
         _check_paper_pass(result, halt_id, triggers, latest, now)
         if report == result:
             raise RestartRefused("the post-mortem and the paper pass are the same file")
-        signed = self._review(state, triggers, human.strip(), review, now)
+        signed = self._review(state, triggers, human.strip(), review, {report, result})
         event = {
             "kind": "restart",
             "at": now.isoformat(),
@@ -531,7 +550,7 @@ class KillSwitch:
             "paper_pass_sha256": hashlib.sha256(result).hexdigest(),
             **signed,
         }
-        self._clear(event)
+        self._clear(state, markers, event)
 
     def _review(
         self,
@@ -539,28 +558,34 @@ class KillSwitch:
         triggers: set[str],
         human: str,
         review: Path | None,
-        now: datetime,
+        others: set[bytes],
     ) -> dict[str, str]:
         """The signed review's record, if this restart needs one (rules rewrite)."""
+        current = _current(state["events"])
+        killed = _first_trip(current, current[0])
         again = bool(triggers) and any(
-            r.triggers and now - r.at <= REVIEW_WINDOW for r in _past(state["events"])
+            r.triggers and killed - r.halted_at <= REVIEW_WINDOW for r in _past(state["events"])
         )
-        lifetime = _is_lifetime(_current(state["events"]))
-        if not (again or lifetime):
+        lifetime = _is_lifetime(current)
+        lost = any(e.get("history_lost") for e in current)
+        if not (again or lifetime or lost):
             return {}
         why = "a lifetime halt" if lifetime else "a second kill within 12 months"
+        if lost and not (again or lifetime):
+            why = "a halt whose history was lost"
         if review is None:
             raise RestartRefused(f"{why} needs a signed review")
         content = _read_document("review", review, state["halt_id"])
+        if content in others:
+            raise RestartRefused("the review is the same file as another document")
         lines = [line.strip() for line in content.decode("utf-8", errors="replace").splitlines()]
         if f"Signed: {human}" not in lines:
             raise RestartRefused(f"the review has no line 'Signed: {human}'")
         return {"review_sha256": hashlib.sha256(content).hexdigest()}
 
-    def _clear(self, event: dict[str, str]) -> None:
-        """Write the restart and remove the markers it covers (lock held)."""
-        now = datetime.fromisoformat(event["at"])
-        state, markers = self._halt_in_force(now)
+    def _clear(self, state: dict[str, Any], markers: list[str], event: dict[str, str]) -> None:
+        """Write the restart and remove the markers the documents were checked against (lock
+        held). A marker made since stays, and keeps the switch halted."""
         self._write({**state, "halted": False, "events": [*state["events"], event]})
         for name in markers:
             marker = self.path.parent / name
