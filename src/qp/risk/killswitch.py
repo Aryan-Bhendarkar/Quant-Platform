@@ -312,7 +312,9 @@ class KillSwitch:
             return None, "no kill switch state"
         except (OSError, ValueError):
             state = None
-        if not _valid(state, self.practice):
+        # a gate switch reads a practice folder's state too, and keeps it practice
+        practice = self.practice or (isinstance(state, dict) and state.get("practice") is True)
+        if not _valid(state, practice):
             return None, "kill switch state is unreadable"
         return state, ""
 
@@ -328,6 +330,8 @@ class KillSwitch:
 
     def status(self) -> KillStatus:
         state, fault = self._read()  # before the markers: a trip writes its marker first
+        if state is not None and state.get("practice") is True and not self.practice:
+            state, fault = None, "a practice switch's folder: not for the gate or live"
         markers = self._markers()
         marked = {str(_from_marker(m, datetime.now(UTC))["trigger"]) for m in markers or []}
         triggers = marked & set(TRIGGERS)
@@ -363,6 +367,7 @@ class KillSwitch:
                 handle.flush()
                 os.fsync(handle.fileno())
             _retry(lambda: os.replace(partial, self.path))
+            self.path.with_suffix(".seen").touch()  # a state file gone after this is lost
         except OSError:
             if partial.exists():
                 os.remove(partial)
@@ -372,7 +377,7 @@ class KillSwitch:
         """Add trip events to the halt in force, or start one (lock held)."""
         old, _ = self._read()
         if old is None:
-            existed = self.path.exists()
+            existed = self.path.exists() or self.path.with_suffix(".seen").exists()
             old = {"events": [], "practice": self.practice and not existed}
             if existed:  # earlier kills are lost: the restart of this halt needs a review
                 events = [{**events[0], "history_lost": True}, *events[1:]]

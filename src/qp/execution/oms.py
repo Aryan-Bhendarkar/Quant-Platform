@@ -29,6 +29,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
+from qp.decision.limits import band_limit
 from qp.decision.plan import (
     FIRST_BUILD,
     PLAN_SESSIONS,
@@ -98,7 +99,7 @@ class SessionReport:
 
 def client_order_id(trade_date: date, symbol: str, side: str, origin: str) -> str:
     """One order per day, symbol, side and origin, whatever its size: a retry finds it."""
-    kind = "K" if origin == gate.KILL_ORIGIN else "S"
+    kind = {gate.KILL_ORIGIN: "K", gate.FORCED_ORIGIN: "F"}.get(origin, "S")
     return f"qp-{trade_date:%Y%m%d}-{side[:1].upper()}-{kind}-{symbol}"
 
 
@@ -265,6 +266,7 @@ class Oms:
             self.alert("no build plan while the kill switch is halted")
             return
         self._since_halt()
+        self._sync_restarts()
         current = self.plan()
         if current and current.targets == dict(targets) and current.sessions_left == PLAN_SESSIONS:
             return  # the same evening's run again: its orders stand
@@ -338,9 +340,12 @@ class Oms:
         """This evening's orders towards the plan, sells first. Running it twice for one trade date
         sends nothing new."""
         self._since_halt()
+        self._sync_restarts()  # a restart clears the rung before it is read
         selling = self.rung() == "selling" and not self.switch.status().halted
         if selling and (forced := self._rung_orders(market)):  # exempt from the turnover limit
-            return self.submit([Intent(s, "sell", -q) for s, q in forced], market)
+            return self.submit(
+                [Intent(s, "sell", -q, gate.FORCED_ORIGIN) for s, q in forced], market
+            )
         plan = self.plan()
         if plan is None:
             return self.submit([], market)
@@ -563,6 +568,10 @@ class Oms:
             elif halted and intent.origin != gate.KILL_ORIGIN:  # strategies are stopped
                 records[index] = replace(record, status="refused", reasons=("kill_switch_halted",))
                 self.journal.save_order(records[index])
+            elif intent.symbol in market.ex_dates:  # no order at all (rules rewrite, fix 13)
+                records[index] = replace(record, status="refused", reasons=("ex_date",))
+                self.journal.save_order(records[index])
+                self.alert(f"no order for {intent.symbol}: {market.trade_date} is its ex-date")
             elif reason := self._unverified(market, intent.symbol):
                 records[index] = replace(
                     record, status="refused", reasons=(f"unverified_close:{reason}",)
@@ -585,6 +594,9 @@ class Oms:
             side: Side = "buy" if intent.side == "buy" else "sell"
             # with no close there is no limit: zero is refused by the gate
             limit = limit_price(close, side, self.config) if close else Decimal(0)
+            if close and side == "sell" and intent.origin != "strategy":  # a forced exit
+                band = market.bands.get(intent.symbol, gate.FORCED_BAND)
+                limit = band_limit(close, min(band, gate.FORCED_BAND), buying=False)
         return OrderRecord(
             client_order_id(market.trade_date, intent.symbol, intent.side, intent.origin),
             market.trade_date,
@@ -621,7 +633,8 @@ class Oms:
             elif record.origin != gate.KILL_ORIGIN and self.switch.status().halted:
                 records[index] = replace(record, status="refused", reasons=("kill_switch_halted",))
             else:
-                self._send(replace(record, quantity=verdict.quantity, reasons=verdict.reasons))
+                sized = replace(record, quantity=verdict.quantity, reasons=verdict.reasons)
+                self._send(sized, retry=self._narrower(sized, market))
                 continue
             self.journal.save_order(records[index])
         for index, record in fresh.items():  # a halt part way cancels what went before it
@@ -629,7 +642,15 @@ class Oms:
             assert stored is not None  # every branch above saves it
             records[index] = stored
 
-    def _send(self, record: OrderRecord) -> None:
+    def _narrower(self, record: OrderRecord, market: MarketContext) -> OrderRecord | None:
+        """A forced sell to try at 2% if the broker rejects it and its band is unknown."""
+        forced = record.side == "sell" and record.origin != "strategy"
+        if not forced or record.symbol in market.bands or not record.decision_close:
+            return None
+        limit = band_limit(record.decision_close, gate.FORCED_RETRY_BAND, buying=False)
+        return replace(record, limit_price=limit)
+
+    def _send(self, record: OrderRecord, *, retry: OrderRecord | None = None) -> None:
         while not gate.may_send(self._sent, self.clock(), self.config):
             self.sleep(_WAIT)
         record = replace(record, status="pending")
@@ -647,6 +668,10 @@ class Oms:
         try:
             self.adapter.send(order)
         except AdapterRejected as error:
+            if retry is not None:
+                self.alert(f"order {record.client_id} rejected ({error}): retrying at 2%")
+                self._send(retry)
+                return
             self._failed(replace(record, status="error", reasons=(f"rejected: {error}",)), error)
         except AdapterUnknown as error:
             self._failed(record, error)  # stays pending: in doubt

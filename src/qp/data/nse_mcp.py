@@ -658,11 +658,12 @@ def _recheck_on_history(
     session: date,
     report: CheckReport,
 ) -> None:
-    """Check `symbols` on `EQ` history for `session`, updating `report`."""
+    """Check `symbols` on their `EQ`, `BE` or `BZ` history for `session`, updating `report`."""
     for symbol in symbols:
         mine = rows[symbol]
         try:
-            eq = api.stock_history(symbol, end=session, months=1).filter(pl.col("date") == session)
+            history = api.stock_history(symbol, end=session, months=1, series=HELD_SERIES)
+            eq = history.filter(pl.col("date") == session)
         except NseMcpBlockedError:
             raise
         except NseMcpError as error:
@@ -773,12 +774,18 @@ def _compare(
         report.not_sampled = len(recheck[MAX_RECHECKS:])
 
 
+# the delivery series a holding can be in; BE and BZ are sold, never bought (rules rewrite, fix 10)
+HELD_SERIES = ("EQ", "BE", "BZ")
+
+
 def stored_closes(prices: pl.DataFrame, broker: pl.DataFrame, session: date) -> pl.DataFrame:
     """Closes held for `session`: the bhavcopy row where present, else the broker row.
     Columns symbol, close, volume, source (`bhavcopy` or `smartapi`)."""
     columns = ["symbol", "close", "volume"]
     bhav = (
-        prices.filter((pl.col("date") == session) & (pl.col("series") == "EQ"))
+        prices.filter((pl.col("date") == session) & pl.col("series").is_in(HELD_SERIES))
+        .sort("symbol", pl.col("series") != "EQ")
+        .unique("symbol", keep="first", maintain_order=True)
         .select(columns)
         .with_columns(pl.lit("bhavcopy").alias("source"))
     )
@@ -879,7 +886,9 @@ def close_verification(
         .iter_rows()
     )
     official = set(
-        rows.filter((pl.col("series") == "EQ") & (pl.col("source") == OFFICIAL_SOURCE))["symbol"]
+        rows.filter(pl.col("series").is_in(HELD_SERIES) & (pl.col("source") == OFFICIAL_SOURCE))[
+            "symbol"
+        ]
     )
     folder = data_dir / "checks" / "nse_mcp"
     report = read_report(folder, session)

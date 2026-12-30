@@ -116,6 +116,8 @@ def market(last: date = LAST, trade: date = TRADE, **changes: Any) -> MarketCont
         covariance=Covariance(last, names, matrix),
         check=checked(last, ALL),
         running_share=D("0.6"),
+        bands={},
+        ex_dates=frozenset(),
     )
     return replace(base, **changes)
 

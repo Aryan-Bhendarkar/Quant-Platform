@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -827,3 +828,31 @@ def test_a_session_with_no_price_does_not_end_the_backtest_sell_down(all_in: Non
         experiment="t",
     )
     assert [f for f in gap.fills if f.reason == "rung"]
+
+
+def _first_rung_sell(data: bt.MarketData) -> date:
+    run = bt.backtest("index_trend_filter", data, coverage=Coverage.FULL, experiment="t")
+    return next(f.date for f in run.fills if f.reason == "rung")
+
+
+def test_the_backtest_sends_no_order_on_an_ex_date(all_in: None) -> None:
+    data = _slide_data(0.18)
+    filled = _first_rung_sell(data)
+    run = bt.backtest(
+        "index_trend_filter",
+        replace(data, ex_dates=frozenset({(ON, filled)})),
+        coverage=Coverage.FULL,
+        experiment="t",
+    )
+    assert not [f for f in run.fills if f.date == filled and f.symbol == ON]
+    assert [f for f in run.fills if f.reason == "rung" and f.date > filled]
+
+
+def test_a_backtest_forced_sell_fills_through_a_4_percent_gap(all_in: None) -> None:
+    data = _slide_data(0.18)
+    filled = _first_rung_sell(data)
+    before = data.bars[ON][data.sessions[data.sessions.index(filled) - 1]]
+    bars = data.bars[ON]
+    gapped = before.close * 0.96
+    bars[filled] = replace(bars[filled], open=gapped, high=gapped, low=gapped)
+    assert _first_rung_sell(data) == filled

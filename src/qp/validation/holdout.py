@@ -274,6 +274,7 @@ def _run(name: str, data_dir: Path, coverage: Coverage) -> tuple[BacktestRun, pl
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
+        ex_dates=frozenset(actions.select("symbol", "ex_date").iter_rows()),
         sectors=labels,
     )
     run = bt.backtest(name, data, coverage=coverage, experiment=f"holdout {name}", ladder=False)

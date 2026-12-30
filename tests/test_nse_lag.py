@@ -41,6 +41,7 @@ class Nse:
     ) -> None:
         self.quoted, self.close, self.broken, self.down = quoted, close, broken, down
         self.odd = odd or {}
+        self.series = "EQ"
         self.history: list[str] = []
 
     def __call__(self, url: str, body: dict[str, Any]) -> Any:
@@ -58,7 +59,7 @@ class Nse:
         self.history.append(symbol)
         if symbol in self.broken:
             raise OSError("reset")
-        row = {"symbol": symbol, "series": "EQ", "date": asked["endDate"], "volume": 1500}
+        row = {"symbol": symbol, "series": self.series, "date": asked["endDate"], "volume": 1500}
         prices = dict.fromkeys(
             ("open", "high", "low", "close", "prevClose"), self.odd.get(symbol, self.close)
         )
@@ -669,3 +670,18 @@ def test_a_suspect_or_unreadable_report_verifies_nothing(tmp_path: Path) -> None
     assert not result.verified and "suspect" in result.unverified["AAA"]
     (tmp_path / "checks" / "nse_mcp" / f"{SESSION}.json").write_text("{broken", encoding="utf-8")
     assert not close_verification(tmp_path, SESSION, ["AAA"]).verified
+
+
+def test_an_official_be_close_is_verified(tmp_path: Path) -> None:
+    file = bhavcopy(tmp_path / "files", SESSION, ["AAA"])
+    file.write_text(file.read_text(encoding="utf-8").replace(",EQ,", ",BE,"), encoding="utf-8")
+    import_file(file, tmp_path)
+    assert close_verification(tmp_path, SESSION, ["AAA"]).verified
+
+
+def test_a_be_close_is_checked_on_its_own_history(tmp_path: Path) -> None:
+    held = pl.DataFrame({"symbol": ["AAA"], "close": [102.4], "volume": [1500]})
+    nse = Nse(None)
+    nse.series = "BE"
+    report = check_closes(api(tmp_path, nse), held, SESSION)
+    assert list(report.confirmed) == ["AAA"]

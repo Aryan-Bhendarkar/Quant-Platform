@@ -938,9 +938,10 @@ def _market_data(data_dir: Path, name: str) -> Any:
     ).collect()
     if raw.is_empty():
         raise bt.BacktestError(f"no price rows before the holdout in {data_dir}")
+    actions = read_actions(data_dir).filter(pl.col("ex_date") < holdout_start())
     adjusted = adjusted_prices(
         raw,
-        read_actions(data_dir).filter(pl.col("ex_date") < holdout_start()),
+        actions,
         max(sessions),
         history if history.height else None,
         keep_key=True,
@@ -959,6 +960,7 @@ def _market_data(data_dir: Path, name: str) -> Any:
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
+        ex_dates=frozenset(actions.select("symbol", "ex_date").iter_rows()),
         sectors=labels,
     )
 
