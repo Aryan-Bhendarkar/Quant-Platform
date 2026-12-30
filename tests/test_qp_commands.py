@@ -85,6 +85,7 @@ def _start_switch(data_dir: Path) -> None:
         "halt_id": halt.halt_id,
         "completed_at": (NOW - timedelta(days=1)).isoformat(),
         "triggers": ["manual"],
+        "reconciled": True,
     }
     paper_pass.write_text(json.dumps(record), encoding="utf-8")
     switch.restart("Owner", post_mortem, paper_pass, now=NOW)

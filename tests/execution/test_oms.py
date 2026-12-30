@@ -36,7 +36,9 @@ from qp.execution.types import (
     AdapterUnknown,
     CloseCheck,
     Intent,
+    Quote,
     SentOrder,
+    SessionData,
 )
 from qp.risk.killswitch import KillSwitchError
 
@@ -632,3 +634,84 @@ def test_a_switch_that_cannot_be_read_freezes(tmp_path: Path) -> None:
     book.kill.path.write_text("not json", encoding="utf-8")
     book.oms.submit([], market(last, trade))
     assert not [o for o in book.oms.orders() if o.origin == "kill_switch"]
+
+
+# --- carried over from the fix 2 reviews ----------------------------------------------------------
+
+
+def test_setting_the_same_plan_twice_the_same_evening_keeps_its_orders(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    for _ in range(2):  # the daily run stopped after sending and was run again
+        book.oms.set_plan(FIRST_SIXTEEN)
+        book.oms.work_plan(market())
+    book.oms.settle(session(), atr=ATR)
+    assert book.oms.positions() == FIRST_SIXTEEN
+
+
+def test_orders_resting_across_a_halt_and_restart_are_cancelled(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    book.kill.trip("manual", "ui", now=book.clock.now)
+    restart(book.kill, tmp_path, book.clock.now)
+    assert book.oms.settle(session(), atr=ATR).fills == ()
+    assert book.oms.positions() == {}
+
+
+# --- the peak, the lifetime reference and the -15% rung (rules rewrite, fixes 7, 8) ---------------
+
+
+def crash(day: date, price: str) -> SessionData:
+    return session(day, bars={s: bar(s, price, price) for s in STOCKS})
+
+
+def big(book: Book) -> None:
+    """16 names, 88% of the account. A wide ATR puts the disaster stops out of the way."""
+    book.oms.set_plan({s: 550 for s in STOCKS[:16]})
+    book.oms.work_plan(market())
+    book.oms.settle(session(), atr={s: 10.0 for s in ALL})
+
+
+def test_the_peak_resets_only_after_a_drawdown_halt(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    first = book.oms.peak()
+    book.oms.kill("manual", "x", market(*book.next_day()))
+    restart(book.kill, tmp_path, book.clock.now)
+    assert book.oms.peak() == first
+    book.kill.trip("drawdown_ladder", "x", now=book.clock.now + timedelta(minutes=2))
+    restart(book.kill, tmp_path, book.clock.now + timedelta(minutes=3))
+    assert book.oms.peak() < first  # the last verified equity, after the costs of the first buys
+
+
+def test_35_percent_below_the_lifetime_reference_halts_for_review(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    report = book.oms.settle(crash(TRADE + timedelta(days=1), "20"), atr=ATR)
+    assert report.equity is not None and report.equity < D(650000)
+    status = book.kill.status()
+    assert status.lifetime and "drawdown_ladder" in status.triggers
+
+
+def test_the_rung_sells_to_half_the_running_share_and_lifts_below_12_percent(
+    tmp_path: Path,
+) -> None:
+    book = Book(tmp_path)
+    big(book)  # 96% in shares
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    report = book.oms.settle(crash(day, "82"), atr=ATR)  # about -16%
+    assert report.equity is not None and book.oms.rung() == "selling"
+    assert not book.kill.status().halted
+    last, trade = day, day + timedelta(days=1)
+    quotes = {s: Quote(D(82), last) for s in STOCKS} | {SAFE: Quote(D(100), last)}
+    results = book.oms.work_plan(market(last, trade, quotes=quotes, running_share=D("0.6")))
+    assert results and {r.side for r in results} == {"sell"}
+    book.oms.settle(crash(trade, "82"), atr=ATR)
+    worth = sum(q * 82 for q in book.oms.positions().values())
+    assert worth <= D("0.3") * (book.oms.cash() + worth)
+    quotes = {s: Quote(D(82), trade) for s in STOCKS} | {SAFE: Quote(D(100), trade)}
+    book.clock.now = evening(trade)
+    book.oms.work_plan(market(trade, trade + timedelta(days=1), quotes=quotes))
+    assert book.oms.rung() == "active"
+    book.oms.set_plan(FIRST_SIXTEEN)  # still 16% under the peak
+    assert book.oms.rung() == "active"

@@ -84,3 +84,22 @@ def limit_sells(
     share = room / selling
     cut = [(s, q if q > 0 else -math.floor(-q * share)) for s, q in orders]
     return [(s, q) for s, q in cut if q]
+
+
+def rung_sells(
+    held: Mapping[str, int],
+    prices: Mapping[str, float],
+    *,
+    equity: float,
+    cap: float,
+    safe: str,
+) -> dict[str, int]:
+    """What the -15% rung sells so that shares and risky ETFs are within `cap` of `equity`: the
+    same fraction of each, rounded up (rules rewrite, fix 7). A name with no price is left."""
+    risky = {s: q for s, q in held.items() if s != safe and q > 0 and prices.get(s, 0) > 0}
+    value = sum(q * prices[s] for s, q in risky.items())
+    room = max(cap * equity, 0.0)
+    if value <= room:
+        return {}
+    fraction = 1 - room / value
+    return {s: min(q, math.ceil(q * fraction - 1e-9)) for s, q in sorted(risky.items())}

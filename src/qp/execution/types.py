@@ -112,6 +112,7 @@ class MarketContext:
     atr: Mapping[str, float]
     covariance: Covariance | None
     check: CloseCheck  # of `last_session`, for every symbol held or wanted
+    running_share: Decimal  # the running sleeves' total `capital_share`
 
 
 @dataclass(frozen=True)

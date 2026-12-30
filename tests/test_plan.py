@@ -14,6 +14,7 @@ from qp.decision.plan import (
     RESTART,
     BuildPlan,
     limit_sells,
+    rung_sells,
     waives_turnover,
 )
 
@@ -80,3 +81,26 @@ def test_cut_sells_never_exceed_the_limit_or_the_order(
     assert sum(-q * prices[s] for s, q in out) <= limit * equity * (1 + 1e-9)
     asked = dict(orders)
     assert all(asked[s] <= q < 0 for s, q in out)
+
+
+def test_the_rung_sells_the_same_share_of_each_name_rounding_up() -> None:
+    prices = {"A": 100.0, "B": 100.0, "LIQUIDBEES": 1000.0}
+    held = {"A": 301, "B": 99, "LIQUIDBEES": 5}
+    sells = rung_sells(held, prices, equity=50_000.0, cap=0.3, safe="LIQUIDBEES")
+    assert sells == {"A": 189, "B": 62}  # 62.5% of each, rounded up
+    assert rung_sells(held, prices, equity=1e6, cap=0.3, safe="LIQUIDBEES") == {}
+
+
+@given(
+    st.dictionaries(st.sampled_from("ABCDE"), st.integers(1, 10_000), min_size=1),
+    st.floats(1_000, 1e7),
+    st.floats(0.0, 1.0),
+)
+def test_after_the_rung_sells_the_book_is_within_the_cap(
+    held: dict[str, int], equity: float, cap: float
+) -> None:
+    prices = {s: 97.35 for s in held}
+    sells = rung_sells(held, prices, equity=equity, cap=cap, safe="LIQUIDBEES")
+    assert all(0 <= n <= held[s] for s, n in sells.items())
+    left = sum((q - sells.get(s, 0)) * prices[s] for s, q in held.items())
+    assert left <= cap * equity * (1 + 1e-9) + 1e-6
