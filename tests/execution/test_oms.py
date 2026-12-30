@@ -582,3 +582,17 @@ def test_no_restart_waiver_when_the_kill_sold_nothing(tmp_path: Path) -> None:
     book.oms.set_plan({s: 0 for s in STOCKS[:16]})
     plan = book.oms.plan()
     assert plan is not None and plan.kind == "rebalance"
+
+
+def test_setting_the_restart_plan_twice_keeps_it_a_restart(tmp_path: Path) -> None:
+    # the daily run may stop after `set_plan` and be run again the same evening
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    book.oms.kill("manual", "test", market(last, trade))
+    book.oms.settle(session(trade), atr=ATR)
+    restart(book.kill, tmp_path, book.clock.now)
+    for _ in range(2):
+        book.oms.set_plan(FIRST_SIXTEEN)
+        plan = book.oms.plan()
+        assert plan is not None and plan.kind == "restart"

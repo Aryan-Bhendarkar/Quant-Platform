@@ -611,6 +611,7 @@ def test_the_tear_sheet_is_written_as_json_and_html(
     report: tearsheet.Report, tmp_path: Path
 ) -> None:
     json_file, html_file = tearsheet.write(report, tmp_path)
+    assert "With the drawdown ladder and kill switch" in html_file.read_text(encoding="utf-8")
     loaded = json.loads(json_file.read_text(encoding="utf-8"))
     assert {g["name"] for g in loaded["gates"]} == RULES
     assert loaded["coverage"] == "full"

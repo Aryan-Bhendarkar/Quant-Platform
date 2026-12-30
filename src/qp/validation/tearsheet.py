@@ -176,6 +176,7 @@ def render(report: Report) -> str:
         _pairs("Probability of backtest overfitting", data.get("pbo")),
         _table("Walk-forward folds (calendar years)", data["folds"]),
         _table("Capital-gains tax by financial year", data["taxes"]),
+        _pairs("With the drawdown ladder and kill switch", data.get("with_ladder")),
         _pairs("At 0.50% brokerage before 2019-10-01", data["brokerage_stress"]),
         _pairs("Notes (counts)", data["notes"]),
         _table("Not modelled", [{"limit": text} for text in data["not_modelled"]]),

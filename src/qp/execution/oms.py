@@ -221,9 +221,7 @@ class Oms:
             kind = REBALANCE
         else:
             kind = FIRST_BUILD
-        with self.journal.transaction():
-            self._save_plan(BuildPlan(dict(targets), kind))
-            self.journal.put("killed", "")
+        self._save_plan(BuildPlan(dict(targets), kind))
 
     def _waives(self, plan: BuildPlan, held: Mapping[str, int]) -> bool:
         return waives_turnover(
@@ -616,6 +614,9 @@ class Oms:
             self.journal.add_event("fill", fill_to(fill))
         ratios = {s: data.bars[s].ratio for s in split}
         self._record_orders(day, execution, stops, ratios)
+        # a strategy has bought again: the book a kill sold is no longer being rebuilt
+        if any(f.side == "buy" and "-S-" in f.client_id for f in execution.fills):
+            self.journal.put("killed", "")
         if (plan := self.plan()) is not None:
             plan = plan.worked()  # one session of the five has passed
             for symbol, ratio in ratios.items():
