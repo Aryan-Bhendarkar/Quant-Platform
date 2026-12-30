@@ -154,7 +154,7 @@ must go there is (P). Needs Aryan's approval for a separate paper ledger (CLAUDE
 - R-2: planted-edge harness and the gate's detection rate.
 
 **Done-check:** a test proves the live path cannot enable either mode; the platform's trial count
-and code fingerprint are unchanged by paper work; an arXiv draft reports every result with its trial
+and code fingerprint are unchanged by paper-only work; an arXiv draft reports every result with its trial
 count.
 
 ## Standing work (any milestone)
