@@ -147,13 +147,15 @@ support is marked unverified in the report.
 
 ## M11: Research paper (see docs/END-GOAL.md)
 
-Starts only after the current build order (rules rewrite, steps 1 to 8) and never changes or slows
-the trading pipeline. Paper trials go in a separate paper ledger (P, owner mode).
-- R-1: survivor-only switch, a research-only mode, and the agent run on both data sets.
-- R-2: planted-edge harness, a research-only mode, and the gate's detection rate.
+Starts after the momentum verdict (rules rewrite step 6, or 6b if reached), pass or fail, and only
+while it takes no time from the later steps. Code stays outside `src/qp` and `config`; a change that
+must go there is (P). Needs Aryan's approval for a separate paper ledger (CLAUDE.md rule 4) first.
+- R-1: survivor-only research runner, and the agent run on both data sets.
+- R-2: planted-edge harness and the gate's detection rate.
 
-**Done-check:** a test proves the live path cannot enable either mode; the platform's trial count is
-unchanged by a paper run; an arXiv draft reports every result with its trial count.
+**Done-check:** a test proves the live path cannot enable either mode; the platform's trial count
+and code fingerprint are unchanged by paper work; an arXiv draft reports every result with its trial
+count.
 
 ## Standing work (any milestone)
 
