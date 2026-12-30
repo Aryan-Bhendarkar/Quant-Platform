@@ -1,0 +1,4 @@
+# Sector changes that NSE's current list cannot show: the company moved sector on a date, so the
+# list's label is wrong for the days before. One row per spell, both dates inclusive, `to` blank
+# for a spell that is still running. Add a row only from a public record, never from memory.
+symbol,sector,from,to
