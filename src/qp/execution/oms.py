@@ -336,13 +336,14 @@ class Oms:
             self.config,
             holdings,
             [gate.Order(o.symbol, o.side, o.quantity, o.limit_price) for o in working],
+            self.switch.status().triggers,
         )
         self.alert(plan.alert)
         if plan.sell:
             self.journal.put("killed", "1")
         intents = [Intent(s, "sell", q, gate.KILL_ORIGIN) for s, q in plan.sell.items()]
-        quote = market.quotes.get(plan.buy)
-        if quote is not None:
+        quote = market.quotes.get(plan.buy) if plan.buy else None
+        if plan.buy and quote is not None:
             limit = limit_price(quote.close, "buy", self.config)
             quantity = int(book.cash / (limit * (1 + cost_rates()[1])))
             if quantity > 0:

@@ -56,6 +56,12 @@ class KillStatus:
     halted: bool
     reason: str
     halt_id: str | None = None
+    # every trigger of the halt in force; empty if the halt cannot be read
+    triggers: frozenset[str] = frozenset()
+
+
+# Only these halts sell the book. The others freeze it: what is held stays, nothing is bought.
+LIQUIDATING = frozenset({"drawdown_ladder", "manual"})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -93,14 +99,32 @@ class FirePlan:
 
     cancel: tuple[Order, ...]
     sell: dict[str, int]
-    buy: str  # the safe ETF, with the cash available, through the gate as a `kill_switch` order
+    # None if the halt only freezes. Else the safe ETF, bought with the cash available, through
+    # the gate as a `kill_switch` order
+    buy: str | None
     stop_strategies: bool
     alert: str
 
 
 def fire_plan(
-    config: RiskConfig, holdings: Mapping[str, Position], open_orders: Sequence[Order]
+    config: RiskConfig,
+    holdings: Mapping[str, Position],
+    open_orders: Sequence[Order],
+    triggers: frozenset[str],
 ) -> FirePlan:
+    """What the halt in force asks for. Only a drawdown or manual halt sells."""
+    if not triggers & LIQUIDATING:
+        why = ", ".join(sorted(triggers)) or "unreadable halt"
+        return FirePlan(
+            cancel=tuple(open_orders),
+            sell={},
+            buy=None,
+            stop_strategies=True,
+            alert=(
+                f"KILL SWITCH ({why}): cancel {len(open_orders)} order(s); the book is frozen, "
+                "nothing is sold. Strategies are stopped."
+            ),
+        )
     safe = config.kill_switch.safe_etf
     sell = {s: p.quantity for s, p in sorted(holdings.items()) if s != safe and p.quantity > 0}
     return FirePlan(
@@ -250,15 +274,19 @@ class KillSwitch:
     def status(self) -> KillStatus:
         state, fault = self._read()  # before the markers: a trip writes its marker first
         markers = self._markers()
+        marked = {str(_from_marker(m, datetime.now(UTC))["trigger"]) for m in markers or []}
+        triggers = marked & set(TRIGGERS)
         if state is None:
-            return KillStatus(True, fault)
+            return KillStatus(True, fault, triggers=frozenset(triggers))
         if state["halted"]:
-            return KillStatus(True, state["events"][-1]["reason"], state["halt_id"])
+            triggers |= _triggers(_current(state["events"]))
+            reason = state["events"][-1]["reason"]
+            return KillStatus(True, reason, state["halt_id"], frozenset(triggers))
         if markers is None:
             return KillStatus(True, "kill switch folder cannot be read")
         if markers:
-            names = sorted({str(_from_marker(m, datetime.now(UTC))["trigger"]) for m in markers})
-            return KillStatus(True, f"halt marker: {', '.join(names)}")
+            names = ", ".join(sorted(marked))
+            return KillStatus(True, f"halt marker: {names}", triggers=frozenset(triggers))
         return KillStatus(False, "", state["halt_id"])
 
     def _lock(self) -> FileLock:

@@ -596,3 +596,39 @@ def test_setting_the_restart_plan_twice_keeps_it_a_restart(tmp_path: Path) -> No
         book.oms.set_plan(FIRST_SIXTEEN)
         plan = book.oms.plan()
         assert plan is not None and plan.kind == "restart"
+
+
+# --- which halts sell (rules rewrite, fix 9) -----------------------------------------------------
+
+
+@pytest.mark.parametrize("trigger", ["stale_data", "reconciliation_mismatch", "order_errors"])
+def test_a_halt_other_than_drawdown_or_manual_freezes_the_book(
+    tmp_path: Path, trigger: str
+) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    results = book.oms.kill(trigger, "test", market(last, trade))
+    assert results == [] and book.kill.status().halted
+    book.oms.submit([], market(last, trade))
+    book.oms.settle(session(trade), atr=ATR)
+    assert set(book.oms.positions()) == set(STOCKS[:16])
+    assert any("frozen" in a for a in book.alerts)
+
+
+def test_a_drawdown_added_to_a_freeze_sells(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    book.oms.kill("stale_data", "test", market(last, trade))
+    results = book.oms.kill("drawdown_ladder", "test", market(last, trade))
+    assert {r.symbol for r in results} == {*STOCKS[:16], SAFE}
+
+
+def test_a_switch_that_cannot_be_read_freezes(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    book.kill.path.write_text("not json", encoding="utf-8")
+    book.oms.submit([], market(last, trade))
+    assert not [o for o in book.oms.orders() if o.origin == "kill_switch"]

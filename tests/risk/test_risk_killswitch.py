@@ -514,8 +514,25 @@ def test_the_fire_plan_cancels_sells_and_moves_to_the_safe_etf() -> None:
         "OLD": Position(0, None),
     }
     orders = (Order("XYZ", "buy", 1, Decimal(10)),)
-    plan = fire_plan(CONFIG, holdings, orders)
+    plan = fire_plan(CONFIG, holdings, orders, frozenset({"manual"}))
     assert plan.cancel == orders
     assert plan.sell == {"ABC": 10}
     assert plan.buy == "LIQUIDBEES"
     assert plan.stop_strategies and "ABC" in plan.alert
+
+
+@pytest.mark.parametrize(
+    "triggers", [(), ("stale_data",), ("reconciliation_mismatch", "order_errors")]
+)
+def test_the_fire_plan_of_a_freeze_only_cancels(triggers: tuple[str, ...]) -> None:
+    holdings = {"ABC": Position(10, None)}
+    orders = (Order("XYZ", "buy", 1, Decimal(10)),)
+    plan = fire_plan(CONFIG, holdings, orders, frozenset(triggers))
+    assert plan.cancel == orders and plan.sell == {} and plan.buy is None
+
+
+def test_the_status_names_every_trigger_of_the_halt(tmp_path: Path) -> None:
+    switch = KillSwitch(tmp_path)
+    switch.trip("stale_data", "x", now=NOW)
+    switch.trip("drawdown_ladder", "y", now=NOW)
+    assert {"stale_data", "drawdown_ladder"} <= switch.status().triggers
