@@ -23,7 +23,8 @@ def switch_target(
     min_resize: float = 0.005,
 ) -> dict[str, float]:
     """The weights to hold after one session of moving `current` (symbol to fraction) into
-    `chosen`. Never more than `budget` in total and never negative: no leverage, no short."""
+    `chosen`. Never negative, and it never buys past `budget`: no leverage, no short. An oversized
+    `chosen` is trimmed once the other ETFs are sold."""
     others = {s: w for s, w in current.items() if s != chosen and w > _DUST}
     now = current.get(chosen, 0.0)
     if not others and now > 0 and abs(now - budget) <= min_resize:

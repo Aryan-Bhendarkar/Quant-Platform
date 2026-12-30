@@ -486,9 +486,11 @@ class _Sizing:
             known = book.instrument(symbol)
             return (known.sector or None) if known else None
 
-        # ETFs are in no sector and count against none
-        held = {s: v for s, v in book.value.items() if s != book.safe and book.is_share(s)}
-        stocks = [s for s in self.buys if s != book.safe and book.is_share(s)]
+        # The allowed ETFs are in no sector and count against none. Only the config says which they
+        # are: a share mislabelled "etf" still counts in its sector.
+        etfs = book.config.instruments.allowed_etfs
+        held = {s: v for s, v in book.value.items() if s not in etfs}
+        stocks = [s for s in self.buys if s not in etfs]
         unknown = [s for s in stocks if sector(s) is None]
 
         def used(*sectors: str | None) -> Decimal:

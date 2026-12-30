@@ -7,6 +7,7 @@ import json
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,7 @@ from qp.features.compute import compute_features
 from qp.features.store import FeatureView
 from qp.validation import backtest as bt
 from qp.validation import gates, ledger, tearsheet, trials
+from qp.validation import validate as validation
 from qp.validation.benchmark import BenchmarkError, load_tri
 from qp.validation.costs import CostsConfig, charges, tax
 from qp.validation.validate import validate
@@ -436,22 +438,23 @@ def test_the_sleeve_is_held_at_its_capital_share(
     assert all(0 < b <= 0.4 + 1e-12 for s, b in budgets if s == ON)
 
 
-def test_the_index_etf_is_sized_to_the_volatility_target() -> None:
+def test_the_index_etf_is_sized_to_the_volatility_target(monkeypatch: pytest.MonkeyPatch) -> None:
     # about 60% a year: 15% / 60% = a quarter of the book, under the 40% share
     days = _sessions(date(2006, 1, 2), 900)
     rng = np.random.default_rng(5)
     close = 100 * np.exp(np.cumsum(rng.normal(0.003, 0.038, len(days))))
     prices = pl.concat([_bars(ON, days, close), _bars(OFF, days, np.full(len(days), 1000.0))])
     wild = bt.market_data(prices, FeatureView(compute_features(prices, days)), days)
-    run = bt.backtest("index_trend_filter", wild, coverage=Coverage.FULL, experiment="t")
-    bought = [f for f in run.fills if f.side == "buy" and f.symbol == ON]
-    assert bought
-    equity = dict(run.equity)
-    at = {d: i for i, (d, _) in enumerate(run.equity)}
-    first = bought[0]
-    before = run.equity[at[first.date] - 1][1] if at[first.date] else float(run.capital)
-    assert float(first.turnover) / before < 0.33
-    assert equity
+    real, budgets = bt.switch_target, []
+
+    def spy(current: Any, chosen: str, **kwargs: Any) -> Any:
+        if chosen == ON:
+            budgets.append(kwargs["budget"])
+        return real(current, chosen, **kwargs)
+
+    monkeypatch.setattr(bt, "switch_target", spy)
+    bt.backtest("index_trend_filter", wild, coverage=Coverage.FULL, experiment="t")
+    assert budgets and max(budgets) < 0.33  # the share alone would be 0.40
 
 
 @pytest.mark.parametrize(("missing", "refused"), [(1, False), (2, True)])
@@ -658,6 +661,17 @@ def test_golden_backtest(data: bt.MarketData) -> None:
     assert float(run.tax_paid) == got(GOLDEN["tax_paid"])
 
 
-# Changed by P1-12 fixes 5 and 6 (was 67 fills, 94535.0373, 1023.69): the sleeve now holds its 40%
+# Changed by P1-12 fix 6 (was 67 fills, 94535.0373, 1023.69): the sleeve now holds its 40%
 # capital share and no more, the rest in cash, so it trades less money and loses less in the fall.
 GOLDEN = {"fills": 60, "final_equity": 97857.2135, "tax_paid": 605.85}
+
+
+@pytest.mark.parametrize(("drawdown", "status"), [(0.30, gates.FAIL), (0.20, gates.PASS)])
+def test_the_index_drawdown_is_scaled_by_the_capital_share(drawdown: float, status: str) -> None:
+    # Sharpe is lower, so only the drawdown can pass: it must beat 40% x 0.6 = 24%, not 40%
+    judged = SimpleNamespace(
+        metrics=SimpleNamespace(sharpe=0.1, max_drawdown=drawdown),
+        bench=SimpleNamespace(sharpe=0.5, max_drawdown=0.40),
+        share=0.6,
+    )
+    assert validation._Judged._benchmark_gate(judged).status == status  # type: ignore[arg-type]

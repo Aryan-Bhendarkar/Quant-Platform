@@ -886,3 +886,13 @@ def test_approved_orders_never_break_a_money_limit(
         assert not added or added + 30000 * len(set(names) & set(holdings)) <= equity * D("0.3")
     assert not passed or sum(value.values()) <= equity / 4 - used
     assert sum(total_cost(v.order.symbol, v.quantity, v.order.limit_price) for v in passed) <= cash
+
+
+def test_a_held_share_wrongly_labelled_an_etf_still_counts_in_its_sector() -> None:
+    same = ["S00", "S05", "S10"]  # sector0, 30% of the book between them
+    wrong = instruments() | {s: Instrument("etf", "sector0", D("0.40")) for s in same}
+    holdings = {s: Position(100, D(90)) for s in STOCKS if int(s[1:]) % 5} | {
+        s: Position(1000, D(90)) for s in same
+    }
+    the_state = state(holdings=holdings, cash=D(540000), instruments=wrong)
+    assert "max_sector_weight" in one(check([buy("S15", 900)], the_state)).reasons

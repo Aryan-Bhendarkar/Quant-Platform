@@ -475,3 +475,13 @@ def test_the_capital_shares_are_read_from_the_config() -> None:
     assert load_strategy_config("nifty200_momentum").capital_share == 0.60
     assert load_strategy_config("index_trend_filter").capital_share == 0.40
     assert load_strategy_config("regime_detector").capital_share is None
+
+
+def test_a_boolean_capital_share_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "strategies.yaml"
+    path.write_text(
+        "strategies:\n  x:\n    role: [sleeve]\n    params: {}\n    capital_share: true\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(StrategyConfigError):
+        load_strategy_config("x", path)

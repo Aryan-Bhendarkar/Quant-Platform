@@ -122,6 +122,8 @@ def load_strategy_config(name: str, path: Path | None = None) -> StrategyConfig:
         params = dict(entry["params"])
         rebalance = entry.get("rebalance")
         share = entry.get("capital_share")
+        if isinstance(share, bool):
+            raise ValueError("capital_share is a number, not true or false")
         share = None if share is None else float(share)
     except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
         raise StrategyConfigError(f"{source}: no usable entry for {name} ({error!r})") from error
