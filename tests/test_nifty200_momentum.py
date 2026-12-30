@@ -19,7 +19,13 @@ from hypothesis import strategies as st
 
 from qp.features.compute import FEATURE_VERSION, compute_features, known_after
 from qp.features.store import AsOfError, FeatureView
-from qp.strategies.base import SIGNAL_SCHEMA, NoViewReason, Strategy, StrategyConfigError
+from qp.strategies.base import (
+    SIGNAL_SCHEMA,
+    NoViewReason,
+    Strategy,
+    StrategyConfigError,
+    load_strategy_config,
+)
 from qp.strategies.nifty200_momentum import Nifty200Momentum, Turnover, turnover
 
 START = date(2020, 1, 1)
@@ -463,3 +469,9 @@ def test_a_momentum_view_carries_no_reason(
     assert result.signals.equals(strategy.generate(AT, list(DRIFTS), view))
     assert not result.signals.is_empty()
     assert not caplog.records
+
+
+def test_the_capital_shares_are_read_from_the_config() -> None:
+    assert load_strategy_config("nifty200_momentum").capital_share == 0.60
+    assert load_strategy_config("index_trend_filter").capital_share == 0.40
+    assert load_strategy_config("regime_detector").capital_share is None

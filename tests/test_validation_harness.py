@@ -16,7 +16,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from qp.coverage import Coverage, SurvivorOnlyError
-from qp.decision.sleeve import switch_target
+from qp.decision.sleeve import reached, switch_target
 from qp.features.compute import compute_features
 from qp.features.store import FeatureView
 from qp.validation import backtest as bt
@@ -382,9 +382,17 @@ def test_the_momentum_backtest_passes_dated_sector_labels_to_construct(
         return real(asof, *args, **kwargs)
 
     monkeypatch.setattr(bt, "construct", spy)
+    real_budget: list[float] = []
+
+    def budget_spy(asof: Any, *args: Any, **kwargs: Any) -> Any:
+        real_budget.append(kwargs["budget"])
+        return spy(asof, *args, **kwargs)
+
+    monkeypatch.setattr(bt, "construct", budget_spy)
     bt.backtest(
         "nifty200_momentum", make_momentum(sectors=labels), coverage=Coverage.FULL, experiment="t"
     )
+    assert set(real_budget) == {0.6}  # fix 6
     assert given
     assert all(sectors[s] is not None for _, sectors in given for s in sectors if s.startswith("S"))
 
@@ -393,6 +401,57 @@ def test_a_momentum_backtest_without_sector_labels_is_refused() -> None:
     data = dataclasses.replace(make_momentum(300), sectors=None)
     with pytest.raises(bt.BacktestError, match="sector"):
         bt.backtest("nifty200_momentum", data, coverage=Coverage.FULL, experiment="t")
+
+
+def test_switch_target_sells_down_to_a_smaller_budget_within_the_turnover_limit() -> None:
+    assert switch_target({ON: 0.40}, ON, max_turnover=0.25, budget=0.30) == {
+        ON: pytest.approx(0.30)
+    }
+    assert switch_target({ON: 0.60}, ON, max_turnover=0.25, budget=0.20) == {
+        ON: pytest.approx(0.35)
+    }
+    assert not reached({ON: 0.35}, ON, budget=0.20)
+    assert reached({ON: 0.20}, ON, budget=0.20)
+
+
+def test_the_drawdown_gate_is_scaled_by_the_capital_share(report: tearsheet.Report) -> None:
+    # fix 6: the trend sleeve has 40%, so 35% becomes 14%
+    (gate,) = [g for g in report.gates if g.name == "max_drawdown"]
+    assert "at most 14%" in gate.detail
+
+
+def test_the_sleeve_is_held_at_its_capital_share(
+    data: bt.MarketData, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = bt.switch_target
+    budgets: list[tuple[str, float]] = []
+
+    def spy(current: Any, chosen: str, **kwargs: Any) -> dict[str, float]:
+        budgets.append((chosen, kwargs["budget"]))
+        return real(current, chosen, **kwargs)
+
+    monkeypatch.setattr(bt, "switch_target", spy)
+    bt.backtest("index_trend_filter", data, coverage=Coverage.FULL, experiment="t")
+    assert {round(b, 6) for s, b in budgets if s == OFF} == {0.4}
+    assert all(0 < b <= 0.4 + 1e-12 for s, b in budgets if s == ON)
+
+
+def test_the_index_etf_is_sized_to_the_volatility_target() -> None:
+    # about 60% a year: 15% / 60% = a quarter of the book, under the 40% share
+    days = _sessions(date(2006, 1, 2), 900)
+    rng = np.random.default_rng(5)
+    close = 100 * np.exp(np.cumsum(rng.normal(0.003, 0.038, len(days))))
+    prices = pl.concat([_bars(ON, days, close), _bars(OFF, days, np.full(len(days), 1000.0))])
+    wild = bt.market_data(prices, FeatureView(compute_features(prices, days)), days)
+    run = bt.backtest("index_trend_filter", wild, coverage=Coverage.FULL, experiment="t")
+    bought = [f for f in run.fills if f.side == "buy" and f.symbol == ON]
+    assert bought
+    equity = dict(run.equity)
+    at = {d: i for i, (d, _) in enumerate(run.equity)}
+    first = bought[0]
+    before = run.equity[at[first.date] - 1][1] if at[first.date] else float(run.capital)
+    assert float(first.turnover) / before < 0.33
+    assert equity
 
 
 @pytest.mark.parametrize(("missing", "refused"), [(1, False), (2, True)])
@@ -599,4 +658,6 @@ def test_golden_backtest(data: bt.MarketData) -> None:
     assert float(run.tax_paid) == got(GOLDEN["tax_paid"])
 
 
-GOLDEN = {"fills": 67, "final_equity": 94535.0373, "tax_paid": 1023.69}
+# Changed by P1-12 fixes 5 and 6 (was 67 fills, 94535.0373, 1023.69): the sleeve now holds its 40%
+# capital share and no more, the rest in cash, so it trades less money and loses less in the fall.
+GOLDEN = {"fills": 60, "final_equity": 97857.2135, "tax_paid": 605.85}

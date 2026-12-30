@@ -43,12 +43,18 @@ import yaml
 
 from qp.coverage import Coverage, require_full
 from qp.decision.limits import limit_fill
-from qp.decision.portfolio import RISK_LIMITS_FILE, Holding, PortfolioConfig, construct
+from qp.decision.portfolio import (
+    RISK_LIMITS_FILE,
+    Holding,
+    PortfolioConfig,
+    construct,
+    ewma_covariance,
+)
 from qp.decision.sleeve import reached, switch_target
 from qp.decision.stops import average_true_range, disaster_stop_price, stop_fill_price
 from qp.features.compute import known_after
 from qp.features.store import FeatureView
-from qp.strategies.base import SIGNAL_SCHEMA
+from qp.strategies.base import SIGNAL_SCHEMA, load_strategy_config
 from qp.strategies.index_trend_filter import IndexTrendFilter
 from qp.strategies.nifty200_momentum import Nifty200Momentum
 from qp.validation import costs
@@ -559,6 +565,7 @@ class _Decider:
         self.strategy, self.data, self.book = strategy, data, book
         self.basket = strategy.name in _BASKETS
         self.config = PortfolioConfig.load()
+        self.share = capital_share(strategy.name)
         self.signals: pl.DataFrame | None = None  # still being worked
         self.has_viewed = False
 
@@ -627,14 +634,35 @@ class _Decider:
             chosen = self.signals.filter(pl.col("score") == 1.0)["symbol"].to_list()
             if not chosen:  # no view: keep what is held
                 return dict(current), False
+            budget = self._etf_budget(chosen[0], day)
+            if budget is None:  # no volatility estimate: keep what is held
+                return dict(current), True
             target = switch_target(
                 current,
                 chosen[0],
                 max_turnover=self.config.max_turnover,
+                budget=budget,
                 min_resize=self.config.min_resize_weight,
             )
-            return target, not reached(target, chosen[0], min_resize=self.config.min_resize_weight)
+            return target, not reached(
+                target, chosen[0], budget=budget, min_resize=self.config.min_resize_weight
+            )
         return self._basket_target(day, following, current)
+
+    def _etf_budget(self, chosen: str, day: date) -> float | None:
+        """The sleeve's weight in `chosen`: its capital share, less if `chosen` alone would put
+        the portfolio over the volatility target (fix 5). The safe ETF is not sized down."""
+        if chosen == self.config.safe_etf:
+            return self.share
+        sessions = self.data.sessions
+        first = sessions[max(0, bisect_right(sessions, day) - _WINDOW)]
+        prices = self.data.prices.filter(
+            pl.col("key") == chosen, pl.col("date").is_between(first, day)
+        ).select(pl.col("key").alias("symbol"), "date", "adj_close")
+        names, cov = ewma_covariance(prices, [chosen], known_after(day), self.config)
+        if not names or not cov[0, 0] > 0:
+            return None
+        return min(self.share, self.config.target_vol / math.sqrt(cov[0, 0]))
 
     def _sectors(self, keys: list[str], day: date) -> dict[str, str | None]:
         """Each name's sector as labelled for `day`."""
@@ -678,11 +706,20 @@ class _Decider:
             holdings,
             last_session=day,
             delisted=self.data.delisted(day),
+            budget=self.share,
             config=self.config,
         )
         for warning in portfolio.warnings:
             self.book.run.notes[f"construct:{warning.split(':')[0]}"] += 1
         return portfolio.weights, "turnover_limited" in portfolio.warnings
+
+
+def capital_share(name: str) -> float:
+    """The sleeve's share of the portfolio (`config/strategies.yaml`); the rest stays in cash."""
+    share = load_strategy_config(name).capital_share
+    if share is None:
+        raise BacktestError(f"{name} has no capital_share in config/strategies.yaml")
+    return share
 
 
 def _check_coverage(data: MarketData, name: str, experiment: str) -> None:

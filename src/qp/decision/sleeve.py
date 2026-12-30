@@ -26,8 +26,10 @@ def switch_target(
     `chosen`. Never more than `budget` in total and never negative: no leverage, no short."""
     others = {s: w for s, w in current.items() if s != chosen and w > _DUST}
     now = current.get(chosen, 0.0)
-    if not others and now > 0 and now >= budget - min_resize:
+    if not others and now > 0 and abs(now - budget) <= min_resize:
         return {chosen: now}
+    if not others and now > budget:  # the budget shrank: sell down to it
+        return {chosen: max(budget, now - max_turnover)}
     selling = sum(others.values())
     sold = min(selling, max_turnover)
     left = 0.0 if selling <= max_turnover + _DUST else 1 - sold / selling
@@ -38,7 +40,9 @@ def switch_target(
     return out
 
 
-def reached(weights: Mapping[str, float], chosen: str, *, min_resize: float = 0.005) -> bool:
-    """Whether nothing more has to be traded to hold `chosen`."""
+def reached(
+    weights: Mapping[str, float], chosen: str, *, budget: float = 1.0, min_resize: float = 0.005
+) -> bool:
+    """Whether nothing more has to be traded to hold `budget` of `chosen`."""
     others = sum(w for s, w in weights.items() if s != chosen)
-    return others <= _DUST and weights.get(chosen, 0.0) >= 1 - min_resize
+    return others <= _DUST and abs(weights.get(chosen, 0.0) - budget) <= min_resize

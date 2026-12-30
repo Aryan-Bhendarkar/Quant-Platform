@@ -89,7 +89,7 @@ def market(last: date = LAST, trade: date = TRADE, **changes: Any) -> MarketCont
     )
     instruments = {s: Instrument("share", f"sector{i % 5}") for i, s in enumerate(STOCKS)}
     instruments[SAFE] = Instrument("etf", None)
-    instruments[INDEX] = Instrument("etf", "index")
+    instruments[INDEX] = Instrument("etf", None, D("0.40"))
     base = MarketContext(
         trade_date=trade,
         last_session=last,

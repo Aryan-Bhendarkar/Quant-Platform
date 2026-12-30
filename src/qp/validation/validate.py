@@ -122,6 +122,9 @@ class _Judged:
         **run_args: Any,
     ) -> None:
         gate = rules["backtest_gate"]
+        # the idle cash of a sleeve makes its drawdown smaller: the limit and the index's
+        # drawdown are scaled with it (fix 6)
+        self.share = bt.capital_share(name)
         self.run = bt.backtest(name, data, **run_args)
         self.metrics = gates.metrics(self.run.equity)
         start = self.metrics.start
@@ -170,6 +173,7 @@ class _Judged:
         ]
         worst = min((v["sharpe"] for v in self.perturbation), default=None)
         floor = float(gate["perturbed_sharpe_min"])
+        allowed = round(float(gate["max_drawdown_max"]) * self.share, 10)
         out = [
             gates.check("data_coverage", True, f"coverage stamp: {run.coverage.value}"),
             gates.check(
@@ -198,8 +202,9 @@ class _Judged:
             ),
             gates.check(
                 "max_drawdown",
-                own.max_drawdown <= float(gate["max_drawdown_max"]),
-                f"{own.max_drawdown:.1%}, at most {float(gate['max_drawdown_max']):.0%}",
+                own.max_drawdown <= allowed,
+                f"{own.max_drawdown:.1%}, at most {allowed:.0%} "
+                f"({float(gate['max_drawdown_max']):.0%} x {self.share:g} capital share)",
                 rate_dependent=True,
             ),
             self._benchmark_gate(),
@@ -248,11 +253,13 @@ class _Judged:
         if self.bench is None:
             return gates.check("benchmark", False, self.bench_note, rate_dependent=True)
         own, bench = self.metrics, self.bench
+        index_drawdown = bench.max_drawdown * self.share
         return gates.check(
             "benchmark",
-            own.sharpe > bench.sharpe or own.max_drawdown < bench.max_drawdown,
+            own.sharpe > bench.sharpe or own.max_drawdown < index_drawdown,
             f"Sharpe {own.sharpe:.2f} vs {bench.sharpe:.2f}, max drawdown "
-            f"{own.max_drawdown:.1%} vs {bench.max_drawdown:.1%} (Nifty 50 TRI, either one)",
+            f"{own.max_drawdown:.1%} vs {index_drawdown:.1%} (Nifty 50 TRI x {self.share:g} "
+            "capital share, either one)",
             rate_dependent=True,
         )
 

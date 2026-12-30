@@ -60,7 +60,7 @@ def covariance(vol: float = 0.20, correlation: float = 0.3) -> Covariance:
 def instruments() -> dict[str, Instrument]:
     out = {s: Instrument("share", f"sector{i % 5}") for i, s in enumerate([*STOCKS, "NEW", "NEW2"])}
     out[SAFE] = Instrument("etf", None)
-    out[INDEX] = Instrument("etf", "index")
+    out[INDEX] = Instrument("etf", None, D("0.40"))
     return out
 
 
@@ -387,8 +387,10 @@ def test_the_safe_etf_is_exempt_from_the_stock_cap() -> None:
     assert one(check([buy(SAFE, 2000)], the_state)).quantity == 2000
 
 
-def test_the_index_etf_is_held_to_the_stock_cap() -> None:
-    assert one(check([buy(INDEX, 2000)], held(BOOK))).quantity == 1000
+def test_the_index_etf_is_not_held_to_the_stock_cap() -> None:
+    # fix 1: 20% of equity goes through; only the cash (less charges) limits it here
+    verdict = one(check([buy(INDEX, 2000)], held(BOOK)))
+    assert verdict.quantity == 1999 and verdict.reasons == ("no_leverage",)
 
 
 # --- sector -------------------------------------------------------------------------------------
@@ -442,9 +444,31 @@ def test_an_unlabelled_buy_and_a_labelled_buy_share_the_sector_room() -> None:
     assert 0 < approved_qty(result, "NEW") + approved_qty(result, "NEW2") <= 1000
 
 
-def test_an_etf_without_a_sector_is_still_refused() -> None:
+def test_the_index_etf_needs_no_sector_and_is_capped_at_its_sleeves_share() -> None:
+    # fix 1: not the 10% stock cap; 40% of Rs 10 lakh is 4000 units at Rs 100
+    result = check([buy(INDEX, 5000)], state(turnover_used=D(0), equity_peak=D("1000000")))
+    assert approved_qty(result, INDEX) == 2500  # the 25% turnover limit binds first
+    held_index = held([INDEX], quantity=3000)
+    result = check([buy(INDEX, 2000)], held_index)
+    assert approved_qty(result, INDEX) == 1000
+    assert "max_sleeve_weight" in reasons(result, INDEX)
+
+
+def test_an_etf_with_no_sleeve_share_is_refused() -> None:
     known = instruments() | {INDEX: Instrument("etf", None)}
-    assert_buy_rejected(buy(INDEX), held(BOOK, instruments=known), "unknown_sector")
+    assert_buy_rejected(buy(INDEX), state(instruments=known), "no_sleeve_cap")
+
+
+def test_the_safe_etf_stays_uncapped() -> None:
+    result = check([buy(SAFE, 2400)], held([SAFE], quantity=6000))
+    assert approved_qty(result, SAFE) == 2400
+
+
+def test_etfs_are_left_out_of_the_sector_sums() -> None:
+    # 30% in the index ETF leaves every sector's room untouched, for a name with no label too
+    holdings = {s: Position(100, D(90)) for s in STOCKS[:15]} | {INDEX: Position(3000, D(90))}
+    the_state = state(holdings=holdings, cash=D(550000), instruments=unlabelled("NEW"))
+    assert approved_qty(check([buy("NEW", 900)], the_state), "NEW") == 900
 
 
 def test_an_unlabelled_holding_can_be_sold() -> None:
