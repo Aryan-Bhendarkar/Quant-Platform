@@ -60,8 +60,9 @@ its own data folder.
    for tracking. Both are logged.
 4. **Unlabelled shares.** Gate and portfolio construction both count them against every sector.
    Momentum validation does not run if any month's liquid universe is under 95% labelled. The NSE
-   list of 2026-12-30 alone gave 56-99%; dated rows for 313 companies no longer in it (sources in
-   `sector-override-sources.csv`) bring every month of 2005-2024 to 100%. Those 313 labels come
+   list of 2026-12-30 alone gave monthly coverage of 54% to 99.5%; dated rows for 313 securities it
+   does not label (companies that left it, plus some older tickers; sources in
+   `sector-override-sources.csv`) bring every month of 2005-2024 to 100%. Those labels come
    from secondary sources, mostly read as search summaries, not from NSE.
 5. **Volatility target.** The same 15% target in the gate and the ETF sleeve backtest.
 6. **Capital share.** Backtest, paper and live use the same `capital_share`. With 40% idle, the

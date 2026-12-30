@@ -39,12 +39,12 @@ BANKPUNJAB,Financial Services,2000-01-01,,Bank of Punjab Limited,https://en.wiki
 BANKRAJAS,Financial Services,2000-01-01,,The Bank of Rajasthan Limited,https://en.wikipedia.org/wiki/Bank_of_Rajasthan,Private bank
 BBTC,Fast Moving Consumer Goods,2000-01-01,,The Bombay Burmah Trading Corporation Limited,https://www.business-standard.com/article/companies/after-reshuffling-brass-wadias-rejig-business-111101000087_1.html,Consolidated revenue mainly Britannia food; also tea
 BCG,Information Technology,2000-01-01,,Brightcom Group Limited,https://www.screener.in/company/BCG/consolidated/,Doubtful: ad-tech; screener classes it as IT services
-BFUTILITIE,Construction,2000-01-01,,BF Utilities Limited,https://www.screener.in/company/BFUTILITIE/consolidated/,Doubtful: wind power standalone; consolidated revenue mainly NICE toll road/infrastructure
+BFUTILITIE,Services,2000-01-01,,BF Utilities Limited,https://www.screener.in/company/BFUTILITIE/,toll road revenue dominates
 BGRENERGY,Construction,2000-01-01,,BGR Energy Systems Limited,https://gem.wiki/BGR_Energy_Systems,Power EPC contractor
 BHARATFIN,Financial Services,2000-01-01,,Bharat Financial Inclusion (SKS Microfinance),https://en.wikipedia.org/wiki/Bharat_Financial_Inclusion,NBFC-MFI
 BHARTISHIP,Capital Goods,2000-01-01,,Bharati Defence and Infrastructure Limited,https://en.wikipedia.org/wiki/Bharati_Defence_And_Infrastructure_Limited,Shipbuilding
 BHUSANSTL,Metals & Mining,2000-01-01,,Bhushan Steel / Tata Steel BSL,https://en.wikipedia.org/wiki/Tata_Steel_BSL,
-BILT,Forest Materials,2000-01-01,,Ballarpur Industries Limited,https://Www.wikipedia.org/wiki/BILT,Writing and printing paper
+BILT,Forest Materials,2000-01-01,,Ballarpur Industries Limited,https://en.wikipedia.org/wiki/Ballarpur_Industries,Writing and printing paper
 BINDALAGRO,Realty,2000-01-01,,Oswal Greentech Limited (Oswal Chemicals & Fertilizers),https://businesstoday.in/magazine/trends/story/just-wondering-128204-2008-10-02,"Doubtful: fertiliser plants sold 2005-06 (Shahjahanpur 18-Jan-2006, before first_month); then real estate"
 BLISSGVS,Healthcare,2000-01-01,,Bliss GVS Pharma Limited,https://en.wikipedia.com/wiki/Bliss_GVS_Pharma,
 BOMDYEING,Textiles,2000-01-01,,Bombay Dyeing & Mfg Company Limited,https://www.businesstoday.in/specials/century-old-companies/story/bombay-dyeing-among-100-year-old-companies-22776-2011-06-27,Textiles and polyester; real estate segment later
@@ -115,9 +115,10 @@ GTLINFRA,Telecommunication,2000-01-01,,GTL Infrastructure Limited,https://en.wik
 GTOFFSHORE,Oil Gas & Consumable Fuels,2000-01-01,,GOL Offshore Limited,https://en.wikipedia.org/wiki/Great_Offshore_Limited,Doubtful: offshore oilfield services (could be Services)
 GUJFLUORO,Chemicals,2000-01-01,,GFL Limited,https://en.wikipedia.org/wiki/Gujarat_Fluorochemicals,Refrigerants and PTFE
 GUJGASLTD,Oil Gas & Consumable Fuels,2000-01-01,,Gujarat Gas (now Gujarat Energy) Limited,https://en.wikipedia.org/wiki/Gujarat_Gas,City gas distribution
-GUJNRECOKE,Metals & Mining,2000-01-01,,Gujarat NRE Coke Limited,https://in.marketscreener.com/quote/stock/GUJARAT-NRE-COKE-LIMITED-9059523/,Doubtful: met coke maker (could be Oil Gas & Consumable Fuels)
+GUJNRECOKE,Oil Gas & Consumable Fuels,2000-01-01,,Gujarat NRE Coke Limited,https://www.screener.in/company/GUJNRECOKE/,"coking coal and coke, as the coal names"
 GUJRATGAS,Oil Gas & Consumable Fuels,2000-01-01,,Gujarat Gas Company Limited,https://gujaratgas.com/about-us/the-company/,City gas distribution
-GVKPIL,Power,2000-01-01,,GVK Power & Infrastructure Limited,https://www.screener.in/company/GVKPIL/,"Power, airports and roads; followed screener classification"
+GVKPIL,Power,2000-01-01,2013-05-15,GVK Power & Infrastructure Limited,https://www.millenniumpost.in/gvk-power-q4-loss-rises-to-rs171-cr-from-rs21-cr-27776,airports overtook power in FY2013 (airport figure from a search summary)
+GVKPIL,Services,2013-05-16,,GVK Power & Infrastructure Limited,https://www.business-standard.com/article/companies/gvk-power-infra-widens-to-rs-171-crore-in-q4-113051500522_1.html,airports overtook power in FY2013 (airport figure from a search summary)
 HANUNG,Textiles,2000-01-01,,Hanung Toys and Textiles Limited,https://business-standard.com/article/management/bedtime-story-107101001061_1.html,Doubtful: soft toys and home textiles
 HCL-INSYS,Information Technology,2000-01-01,,HCL Infosystems Limited,https://www.business-standard.com/article/companies/hcl-infosystems-to-expand-its-services-business-108091100069_1.html,IT hardware and system integration; large distribution business
 HDFC,Financial Services,2000-01-01,,Housing Development Finance Corporation Limited,https://www.wikiwand.com/en/articles/Housing_Development_Finance_Corporation,Housing finance; merged into HDFC Bank 2023
@@ -136,8 +137,8 @@ ICRA,Financial Services,2000-01-01,,ICRA Limited,https://en.wikipedia.org/wiki/I
 ICSA,Information Technology,2000-01-01,,ICSA (India) Limited,https://www.business-standard.com/article/companies/icsa-india-enters-scada-business-109093000127_1.html,Doubtful: embedded software plus power-utility infrastructure contracts
 IDFC,Financial Services,2000-01-01,,IDFC Limited,https://www.wikipedia.org/wiki/IDFC,Infrastructure lender and later financial holding company
 INDIABULLS,Financial Services,2000-01-01,,Indiabulls Financial Services Limited,https://business-standard.com/article/finance/indiabulls-financial-services-completes-reverse-merger-113030900010_1.html,NBFC
-INFIBEAM,Consumer Services,2000-01-01,2017-03-31,Infibeam (now AvenuesAI) Limited,https://www.avenuesai.com/wp-content/uploads/2021/02/PressRelease-AmalgamationwithCCAvenue-13.07.2017.pdf,Doubtful: e-commerce before CCAvenue amalgamation
-INFIBEAM,Financial Services,2017-04-01,,Infibeam (now AvenuesAI) Limited,https://www.screener.in/company/CCAVENUE/consolidated/,Doubtful: fintech/payments from CCAvenue merger appointed date 2017-04-01
+INFIBEAM,Consumer Services,2000-01-01,2017-07-13,Infibeam (now AvenuesAI) Limited,https://www.avenuesai.com/wp-content/uploads/2021/02/PressRelease-AmalgamationwithCCAvenue-13.07.2017.pdf,"split at board approval of the CCAvenue amalgamation, 2017-07-13"
+INFIBEAM,Financial Services,2017-07-14,,Infibeam (now AvenuesAI) Limited,https://www.screener.in/company/CCAVENUE/consolidated/,"split at board approval of the CCAvenue amalgamation, 2017-07-13"
 INGVYSYABK,Financial Services,2000-01-01,,ING Vysya Bank Limited,https://www.Wikipedia.com/wiki/ING_Vysya_Bank,
 INOXLEISUR,Media Entertainment & Publication,2000-01-01,,INOX Leisure Limited,https://www.marketscreener.com/INOX-LEISURE-LTD-9059611/,Multiplex operator
 INVSTSMART,Financial Services,2000-01-01,,HSBC InvestDirect (India) Limited,https://www.business-standard.com/article/markets/il-fs-investsmart-renamed-as-hsbc-investdirect-109081400067_1.html,
@@ -177,8 +178,8 @@ MATRIXLABS,Healthcare,2000-01-01,,Matrix Laboratories Limited,https://investor.m
 MAYTASINFR,Construction,2000-01-01,,IL&FS Engineering and Construction Company Limited,https://stockanalysis.com/quote/nse/IL&FSENGG/company,
 MCLEODRUSS,Fast Moving Consumer Goods,2000-01-01,,Mcleod Russel India Limited,https://en.wikipedia.org/wiki/McLeod_Russel,
 MEGH,Chemicals,2000-01-01,,Meghmani Organics Limited,https://www.screener.in/company/MEGH,
-MEP,Construction,2000-01-01,,MEP Infrastructure Developers Limited,https://uk.investing.com/equities/mep-infrastructure-develop-company-profile?cid=953139,Toll collection and road construction; could be Services
-MIC,Consumer Durables,2000-01-01,,MIC Electronics Limited,https://stockanalysis.com/quote/nse/MICEL/company,Doubtful: LED displays and lighting (could be Capital Goods)
+MEP,Services,2000-01-01,,MEP Infrastructure Developers Limited,https://www.screener.in/company/MEP/,toll operator
+MIC,Capital Goods,2000-01-01,,MIC Electronics Limited,https://www.screener.in/company/MICEL/,industrial products
 MID-DAY,Media Entertainment & Publication,2000-01-01,,Mid-Day Multimedia Limited,https://www.afaqs.com/news/media/27004_jagran-prakashan-buys-out-mid-day,
 MINDTREE,Information Technology,2000-01-01,,MindTree Limited,https://EN.wikipedia.com/wiki/Mindtree,
 MIRZATAN,Consumer Durables,2000-01-01,,Mirza International Limited,https://angelone.in/research/mirza-international-ltd-research-report-01-09-2016,Leather footwear
@@ -191,8 +192,8 @@ MUKANDLTD,Metals & Mining,2000-01-01,,Mukand Limited,https://en.wikipedia.org/wi
 MYSORECEM,Construction Materials,2000-01-01,,HeidelbergCement India Limited,https://en.wikipedia.org/wiki/Mysore_Cements_Limited,Cement
 NAGARFERT,Chemicals,2000-01-01,,Nagarjuna Fertilizer & Chemicals Limited,https://www.investing.com/equities/nagarjuna-fertilizers-and-chemicals?cid=985291,Urea fertiliser
 NDTV,Media Entertainment & Publication,2000-01-01,,New Delhi Television Limited,https://wikipedia.com/wiki/NDTV,
-NICOLASPIR,Healthcare,2000-01-01,2022-08-17,Piramal Enterprises Limited,https://www.business-standard.com/article/companies/abbott-buys-piramal-healthcare-biz-for-3-72-bn-110052100122_1.html,Pharma; also built financial services after 2010 Abbott sale
-NICOLASPIR,Financial Services,2022-08-18,,Piramal Enterprises Limited,https://www.business-standard.com/article/news-cm/piramal-enterprises-trades-ex-demerger-122083000437_1.html,From pharma demerger effective 18 Aug 2022
+NICOLASPIR,Healthcare,2000-01-01,2018-05-28,Piramal Enterprises Limited,https://www.businesstoday.in/current/corporate/financial-services-become-ajay-piramal-main-business/story/277908.html,financial services became the larger business (FY2018 results)
+NICOLASPIR,Financial Services,2018-05-29,,Piramal Enterprises Limited,https://www.businesstoday.in/current/corporate/financial-services-become-ajay-piramal-main-business/story/277908.html,financial services became the larger business (FY2018 results)
 NIITLTD,Consumer Services,2000-01-01,,NIIT Limited,https://en.Wikipedia.com/wiki/NIIT,Doubtful: training/education; NSE classes education under Consumer Services
 NILKAMAL,Consumer Durables,2000-01-01,,Nilkamal Limited,https://screener.in/company/NILKAMAL/consolidated,Doubtful: moulded furniture and material handling plastics
 NIPPONDENR,Metals & Mining,2000-01-01,,Nippon Denro Ispat (later Ispat Industries),https://en.wikipedia.org/wiki/Ispat_Steel,Steel; ticker matched to the name by inference
@@ -286,7 +287,7 @@ TATASPONGE,Metals & Mining,2000-01-01,,Tata Steel Long Products Limited,https://
 TBZ,Consumer Durables,2000-01-01,,Tribhovandas Bhimji Zaveri Limited,https://www.business-standard.com/markets/ipo/tribhovandas-bhimji-zaveri-ltd-ipo-19638,Jewellery
 TELEDATAIN,Information Technology,2000-01-01,,Teledata Informatics Limited,https://www.business-standard.com/article/technology/teledata-informatics-plans-split-105122101090_1.html,Marine and education software
 THEBYKE,Consumer Services,2000-01-01,,The Byke Hospitality Ltd,https://fyers.in/stocks/the-byke-hospitality-ltd,Hotels
-TINPLATE,Metals & Mining,2000-01-01,,The Tinplate Company of India Limited,https://www.tata.com/newsroom/heritage/tinplate-co-india-tata-steel,
+TINPLATE,Capital Goods,2000-01-01,,The Tinplate Company of India Limited,https://www.screener.in/company/TINPLATE/,packaging
 TNPL,Forest Materials,2000-01-01,,Tamil Nadu Newsprint & Papers Limited,https://en.wikipedia.com/wiki/Tamil_Nadu_Newsprint_and_Papers,Newsprint and paper
 TRIVENI,Fast Moving Consumer Goods,2000-01-01,,Triveni Engineering & Industries Limited,https://en.wikipedia.org/wiki/Triveni_Engineering_%26_Industries,Sugar main business; also turbines and gears
 TULIP,Telecommunication,2000-01-01,,Tulip Telecom Limited,https://www.indiainfoline.com/company/tulip-telecom-ltd/summary,

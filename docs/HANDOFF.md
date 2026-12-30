@@ -65,7 +65,7 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
-- 2026-12-30 (evening): dated sector rows for 313 companies no longer in NSE's list; coverage is
+- 2026-12-30 (evening): dated sector rows for 313 securities NSE's list does not label; coverage is
   100% for every month of 2005-2024. Live money is off the table for now (owner); live size is
   undecided. The owner started the owner-mode session for P1-12.
 - 2026-12-30 (later): imported the real Nifty Total Market list (750 symbols, fetched once through
