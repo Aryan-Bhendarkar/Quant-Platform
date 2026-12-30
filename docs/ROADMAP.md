@@ -145,6 +145,16 @@ Nifty 50 TRI, max drawdown, the number of trials behind the chosen strategy, eve
 line, and the holdout result opened once. The verifier signs the report. Anything the data cannot
 support is marked unverified in the report.
 
+## M11: Research paper (see docs/END-GOAL.md)
+
+Starts only after the current build order (rules rewrite, steps 1 to 8) and never changes or slows
+the trading pipeline. Paper trials go in a separate paper ledger (P, owner mode).
+- R-1: survivor-only switch, a research-only mode, and the agent run on both data sets.
+- R-2: planted-edge harness, a research-only mode, and the gate's detection rate.
+
+**Done-check:** a test proves the live path cannot enable either mode; the platform's trial count is
+unchanged by a paper run; an arXiv draft reports every result with its trial count.
+
 ## Standing work (any milestone)
 
 - Keep `docs/STATUS.md`, `docs/HANDOFF.md` and the ticket index current at the end of every run.
