@@ -59,9 +59,10 @@ its own data folder.
    current equity as the peak (the gate gets no off switch). The run with them is reported and used
    for tracking. Both are logged.
 4. **Unlabelled shares.** Gate and portfolio construction both count them against every sector.
-   Momentum validation does not run if any month's liquid universe is under 95% labelled. With the
-   real Nifty Total Market list of 2026-12-30, yearly coverage is 56-89% for 2005-2019, 92% in 2020
-   and 95-99% for 2021-2024, so this is not yet met.
+   Momentum validation does not run if any month's liquid universe is under 95% labelled. The NSE
+   list of 2026-12-30 alone gave 56-99%; dated rows for 313 companies no longer in it (sources in
+   `sector-override-sources.csv`) bring every month of 2005-2024 to 100%. Those 313 labels come
+   from secondary sources, mostly read as search summaries, not from NSE.
 5. **Volatility target.** The same 15% target in the gate and the ETF sleeve backtest.
 6. **Capital share.** Backtest, paper and live use the same `capital_share`. With 40% idle, the
    35% drawdown gate becomes 21% (35% x 0.60), and the index drawdown it is compared with is scaled
@@ -131,8 +132,9 @@ dearer):
   6 names missing and a third of the sleeve idle.
 - **Before any live money:** a backtest at the live amount passes the same gates, then a paper run at
   that amount of at least one month with one rebalance, ending reconciled.
-- **Set the live starting amount before the freeze.** It is in protected config, so changing it
-  later voids the pass.
+- **Live size is undecided and not needed now** (Aryan, 2026-12-30: focus on paper money). Freeze
+  with the paper settings. It must be set before any live stage; it is in protected config, so
+  setting it voids the pass and needs a new validation.
 
 ## Group 3: research honesty (keep)
 
@@ -149,7 +151,7 @@ beside it, for the index too.
 - A restart with a written reason in the log does not count against `manual_overrides_allowed: 0`.
   Only the restart is exempt: a manual halt, other than the kill-switch drill, still counts, because
   it sells the book (our reading of the decision, not Aryan's words).
-- Still open: the live starting amount.
+- Live money is not being planned for now. The live starting amount is undecided.
 
 ## Build order
 
