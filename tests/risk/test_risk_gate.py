@@ -93,6 +93,7 @@ def state(**changes: Any) -> GateState:
         atr={s: 2.0 for s in ALL},
         covariance=covariance(),
         costs=COSTS,
+        build=None,
     )
     return replace(base, **changes)
 
@@ -896,3 +897,45 @@ def test_a_held_share_wrongly_labelled_an_etf_still_counts_in_its_sector() -> No
     }
     the_state = state(holdings=holdings, cash=D(540000), instruments=wrong)
     assert "max_sector_weight" in one(check([buy("S15", 900)], the_state)).reasons
+
+
+# --- the build plan (rules rewrite, fix 2) ------------------------------------------------------
+
+
+def plan_of(symbols: list[str], quantity: int, *, waive: bool = False) -> gate.Build:
+    return gate.Build({s: quantity for s in symbols}, waive)
+
+
+def test_buying_up_to_the_plan_is_not_averaging_down() -> None:
+    # held 500 at a cost of 90 (the helper), the close is 80: a top-up averages down.
+    # A peak of 1 keeps the drawdown ladder out of it.
+    quotes = {s: Quote(D(80), LAST) for s in ALL}
+    order = buy("S00", 100, limit_price=D(80))
+    assert (
+        "no_averaging_down"
+        in one(check([order], held(BOOK, quotes=quotes, equity_peak=D(1)))).reasons
+    )
+    within = held(BOOK, quotes=quotes, equity_peak=D(1), build=plan_of(["S00"], 600))
+    assert one(check([order], within)).quantity == 100
+    over = held(BOOK, quotes=quotes, equity_peak=D(1), build=plan_of(["S00"], 599))
+    assert "no_averaging_down" in one(check([order], over)).reasons
+
+
+def test_planned_names_count_toward_the_fifteen() -> None:
+    first = [buy(s, 100) for s in STOCKS[:3]]
+    assert not check(first, state()).approved
+    planned = state(build=plan_of(STOCKS[:15], 100))
+    assert len(check(first, planned).approved) == 3
+    empty = state(build=plan_of(STOCKS[:15], 0))  # a planned quantity of 0 does not count
+    assert not check(first, empty).approved
+
+
+def test_the_turnover_limit_is_waived_only_for_planned_buys_of_a_waiving_plan() -> None:
+    orders = starter(300)  # 45% of equity
+    assert sum(v.quantity for v in check(orders, state()).trimmed) * 100 <= 250_000
+    waived = state(build=plan_of(STOCKS[:15], 300, waive=True))
+    assert len(check(orders, waived).approved) == 15
+    kept = state(build=plan_of(STOCKS[:15], 300, waive=False))
+    assert not check(orders, kept).approved
+    beyond = state(build=plan_of(STOCKS[:15], 200, waive=True))  # asked for more than planned
+    assert not check(orders, beyond).approved

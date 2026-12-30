@@ -183,12 +183,12 @@ def test_every_run_is_logged_with_its_trials_and_earlier_rows_stand(
     assert done[0]["passed"] == "false"
     assert float(done[0]["sharpe_wf"]) == pytest.approx(first.data["metrics"].sharpe, abs=1e-6)
     # the base, four perturbations, and the same five again at the higher brokerage
-    assert ledger.trials_in(rows) == 20
-    assert second.data["deflated_sharpe"]["trials"] == 20
-    assert first.data["deflated_sharpe"]["trials"] == 10
+    assert ledger.trials_in(rows) == 22
+    assert second.data["deflated_sharpe"]["trials"] == 22
+    assert first.data["deflated_sharpe"]["trials"] == 11
     assert float(done[1]["dsr"]) == pytest.approx(second.data["deflated_sharpe"]["dsr"], abs=1e-6)
     gate = next(g for g in second.gates if g.name == "deflated_sharpe")
-    assert "20 trials" in gate.detail and gate.stressed is not None
+    assert "22 trials" in gate.detail and gate.stressed is not None
     assert second.data["run_id"] == ids[1]
     assert 0 <= second.data["pbo"]["probability"] <= 1
     assert "deflated_sharpe" in tearsheet.render(second)
@@ -198,7 +198,7 @@ def test_every_run_is_logged_with_its_trials_and_earlier_rows_stand(
     for run in runs:
         assert run.info.status == "FINISHED"  # type: ignore[attr-defined]
         assert run.data.tags["coverage"] == "full"  # type: ignore[attr-defined]
-        assert run.data.tags["trials"] == "10"  # type: ignore[attr-defined]
+        assert run.data.tags["trials"] == "11"  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("stamp", ["survivor_only", "", None])
@@ -251,18 +251,18 @@ def test_a_crash_during_the_runs_is_logged(
     log = _log(tmp_path)
     real, calls = bt._simulate, []
 
-    def failing(*args: object) -> None:
+    def failing(*args: object, **kwargs: object) -> None:
         calls.append(1)
         if len(calls) == fail_at:
             raise KeyboardInterrupt
-        real(*args)  # type: ignore[arg-type]
+        real(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(bt, "_simulate", failing)
     with pytest.raises(KeyboardInterrupt):
         validate("index_trend_filter", data, coverage=Coverage.FULL, benchmark=None, log=log)
     rows = ledger.read(log.ledger)
     assert [r["status"] for r in rows] == ["started", "crashed"]
-    assert ledger.trials_in(rows) == 5  # what it set out to run
+    assert ledger.trials_in(rows) == 6  # what it set out to run
     assert (rows[1]["sharpe_wf"] != "") == (fail_at > 1)
     assert [r.info.status for r in _runs(log)] == ["FAILED"]  # type: ignore[attr-defined]
 
@@ -290,14 +290,14 @@ def test_a_process_killed_outright_has_already_counted(
     log = _log(tmp_path)
     seen: list[int] = []
 
-    def look(*_: object) -> None:
+    def look(*_: object, **__: object) -> None:
         seen.append(log.trial_count())
         raise SystemExit(9)
 
     monkeypatch.setattr(bt, "_simulate", look)
     with pytest.raises(SystemExit):
         validate("index_trend_filter", data, coverage=Coverage.FULL, benchmark=None, log=log)
-    assert seen == [5]
+    assert seen == [6]
 
 
 def test_runs_known_only_to_mlflow_still_count(tmp_path: Path) -> None:

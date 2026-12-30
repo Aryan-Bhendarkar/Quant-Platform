@@ -276,7 +276,7 @@ def _run(name: str, data_dir: Path, coverage: Coverage) -> tuple[BacktestRun, pl
         delisted=_delisted(data_dir),
         sectors=labels,
     )
-    run = bt.backtest(name, data, coverage=coverage, experiment=f"holdout {name}")
+    run = bt.backtest(name, data, coverage=coverage, experiment=f"holdout {name}", ladder=False)
     return run, load_tri(data_dir)
 
 

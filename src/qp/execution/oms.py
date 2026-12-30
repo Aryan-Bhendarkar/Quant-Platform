@@ -3,6 +3,9 @@
 A halt, however it was raised, cancels every resting strategy order before anything else is sent or
 filled; the exits (kill orders) go on being sent, with their own bounded number of errors per run.
 
+A rebalance is a build plan (`qp.decision.plan`): `set_plan` once, then `work_plan` every evening
+until the plan is filled or lapses. A halt drops it; a stop fill takes its name out.
+
 Evening: `submit` (recover, verify closes, gate, record, send). After the session: `settle`
 (fills, DP charge, reconciliation, equity and drawdown, disaster stops). `kill` carries out the
 kill switch. Every order passes `qp.risk.gate.check`; kills go through `KillSwitch.trip`. A
@@ -13,6 +16,7 @@ The OMS assumes one writer (the daily run).
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -21,6 +25,14 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
+from qp.decision.plan import (
+    FIRST_BUILD,
+    REBALANCE,
+    RESTART,
+    BuildPlan,
+    limit_sells,
+    waives_turnover,
+)
 from qp.execution.fills import cost_rates, limit_price
 from qp.execution.journal import Journal, OrderRecord
 from qp.execution.ledger import Ledger, day_settlement, replay
@@ -158,9 +170,92 @@ class Oms:
         ]
         return max([self.initial_cash, *verified])
 
+    # -- the build plan ---------------------------------------------------------------------
+
+    def plan(self) -> BuildPlan | None:
+        raw = self.journal.get("plan")
+        return BuildPlan(**json.loads(raw)) if raw else None
+
+    def _save_plan(self, plan: BuildPlan | None) -> None:
+        raw = ""
+        if plan is not None:
+            raw = json.dumps(
+                {
+                    "targets": dict(plan.targets),
+                    "kind": plan.kind,
+                    "sessions_left": plan.sessions_left,
+                }
+            )
+        self.journal.put("plan", raw)
+
+    def set_plan(self, targets: Mapping[str, int]) -> None:
+        """The quantities to hold after this rebalance; it replaces any open plan. Ignored while
+        halted. A restart is the first plan after a halt that sold the book."""
+        if self.switch.status().halted:
+            self.alert("no build plan while the kill switch is halted")
+            return
+        if self.journal.get("liquidated"):
+            kind = RESTART
+        elif any(kind == "fill" for kind, _ in self.journal.events()):
+            kind = REBALANCE
+        else:
+            kind = FIRST_BUILD
+        with self.journal.transaction():
+            self._save_plan(BuildPlan(dict(targets), kind))
+            self.journal.put("plan_worked", "")
+            self.journal.put("liquidated", "")
+
+    def _waives(self, plan: BuildPlan, held: Mapping[str, int]) -> bool:
+        return waives_turnover(
+            plan.kind,
+            plan.targets,
+            held,
+            etfs=self.config.instruments.allowed_etfs,
+            min_names=self.config.position.min_holdings_momentum_sleeve,
+        )
+
+    def _lapse(self, plan: BuildPlan) -> None:
+        unfilled = plan.unfilled(self.positions())
+        self._save_plan(None)
+        if unfilled:
+            self.alert(f"plan lapsed: unfilled {unfilled}")
+
+    def work_plan(self, market: MarketContext) -> list[OrderRecord]:
+        """This evening's orders towards the plan, sells first. Running it twice for one trade date
+        sends nothing new and counts one session."""
+        plan = self.plan()
+        if plan is None:
+            return self.submit([], market)
+        worked = str(market.trade_date)
+        first_run = self.journal.get("plan_worked") != worked
+        if plan.expired and first_run:
+            self._lapse(plan)
+            return self.submit([], market)
+        held = self.positions()
+        orders = plan.orders(held)
+        if not orders:
+            self._save_plan(None)
+        elif not self._waives(plan, held):
+            prices = {s: float(q.close) for s, q in market.quotes.items()}
+            worth = sum(prices.get(s, 0.0) * q for s, q in held.items())
+            orders = limit_sells(
+                orders,
+                prices,
+                equity=float(self.cash()) + worth,
+                limit=float(self.config.portfolio.max_daily_turnover_fraction),
+            )
+        intents = [Intent(s, "buy" if q > 0 else "sell", abs(q)) for s, q in orders]
+        records = self.submit(intents, market)
+        if first_run and (plan := self.plan()) is not None:  # a halt in `submit` drops it
+            with self.journal.transaction():
+                self._save_plan(plan.worked())
+                self.journal.put("plan_worked", worked)
+        return records
+
     # -- the kill switch --------------------------------------------------------------------
 
     def _cancel_strategy_orders(self) -> None:
+        self._save_plan(None)  # every halt comes through here, and a halt ends the plan
         for order in self.journal.orders():
             if order.status not in WORKING or order.origin == gate.KILL_ORIGIN:
                 continue
@@ -228,6 +323,8 @@ class Oms:
             [gate.Order(o.symbol, o.side, o.quantity, o.limit_price) for o in working],
         )
         self.alert(plan.alert)
+        if plan.sell:
+            self.journal.put("liquidated", "1")
         intents = [Intent(s, "sell", q, gate.KILL_ORIGIN) for s, q in plan.sell.items()]
         quote = market.quotes.get(plan.buy)
         if quote is not None:
@@ -253,6 +350,8 @@ class Oms:
             Decimal(0),
         )
         usable = {s: q for s, q in market.quotes.items() if self._unverified(market, s) is None}
+        plan, held = self.plan(), book.positions()
+        build = None if plan is None else gate.Build(plan.targets, self._waives(plan, held))
         return gate.GateState(
             config=self.config,
             now=self.clock(),
@@ -282,6 +381,7 @@ class Oms:
             atr=market.atr,
             covariance=market.covariance,
             costs=self.costs,
+            build=build,
         )
 
     def _unverified(self, market: MarketContext, symbol: str) -> str | None:
@@ -499,6 +599,11 @@ class Oms:
             self.journal.add_event("fill", fill_to(fill))
         ratios = {s: data.bars[s].ratio for s in split}
         self._record_orders(day, execution, stops, ratios)
+        if (plan := self.plan()) is not None:
+            for symbol, ratio in ratios.items():
+                plan = plan.split(symbol, ratio)
+            stopped = (f.symbol for f in execution.fills if f.client_id.startswith("gtt-"))
+            self._save_plan(plan.without(*stopped))  # not bought back before the next rebalance
         settlement = day_settlement(execution.fills, day, self.costs)
         if settlement.total:
             self.journal.add_event("dp", {"amount": str(settlement.total)})
@@ -646,6 +751,9 @@ class Oms:
     def _after(self, report: SessionReport) -> None:
         for note in report.notes:
             self.alert(note)
+        plan = self.plan()
+        if plan and plan.expired and self.journal.get("plan_worked") == str(report.session):
+            self._lapse(plan)
         if report.unverified:
             self.alert(f"UNVERIFIED {report.session}: {'; '.join(report.unverified)}")
         if report.mismatches:

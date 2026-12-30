@@ -248,6 +248,7 @@ def test_a_qualified_pass_does_not_exit_with_the_usage_error_code() -> None:
 
 def test_the_tear_sheet_says_which_live_rules_are_not_applied() -> None:
     text = " ".join(tearsheet._LIMITS)
-    for words in ("drawdown ladder", "15%", "20%", "volatility target", "averaging down"):
+    # the ladder, the volatility target and no averaging down are applied now (P1-12 fixes 2-5)
+    for words in ("drawdown ladder", "kill switch", "Surveillance history", "no price today"):
         assert words in text
     assert "limit-price band" not in text

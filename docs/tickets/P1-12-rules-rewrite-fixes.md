@@ -27,9 +27,10 @@ only, so check each fix against the code first and record any disagreement inste
       default through `backtest`
 - [x] PR A, sectors: pass dated sector labels into the backtest (today it passes none, so the gate
       would reject every share buy) and fix 4 (unlabelled shares and the 95% label check). The check reads the months a run can use, before the holdout
-- [ ] PR B, rules that cannot all be true: fixes 1 to 3 (ETF caps, 5-session build plan, the gate
+- [x] PR B, rules that cannot all be true: fixes 1 to 3 (ETF caps, 5-session build plan, the gate
       inside the backtest), then fixes 5 and 6 (15% volatility target, one `capital_share` and the
-      21% drawdown gate)
+      21% drawdown gate). Done as two pull requests: 5, 6 and 1 first, then 2 and 3. Nothing calls
+      `Oms.set_plan` yet (the daily run is build order step 3).
 - [ ] PR C, ladder and halts: fixes 7 to 9, and the practice restart rule in the limits table
 - [ ] PR D, orders and holdings: fixes 10 to 13
 - [ ] PR E, first start and tracking: fix 14. Fix 15 and the restart rule have no code yet (nothing

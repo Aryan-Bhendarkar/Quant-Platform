@@ -22,6 +22,7 @@ from exec_helpers import (
     bar,
     buys,
     checked,
+    evening,
     market,
     session,
     started_switch,
@@ -469,3 +470,60 @@ def test_a_new_order_system_starts_with_the_paper_capital(tmp_path: Path) -> Non
         previous_session=lambda day: day - timedelta(days=1),
     )
     assert oms.initial_cash == CONFIG.capital.paper() == D(1_000_000)
+
+
+# --- the build plan in paper (rules rewrite, fix 2) ----------------------------------------------
+
+
+def test_a_first_build_is_bought_in_one_session_past_the_turnover_limit(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.set_plan({s: 300 for s in STOCKS[:16]})  # 48% of the account
+    results = book.oms.work_plan(market())
+    assert {r.status for r in results} == {"open"}
+    assert sum(r.quantity for r in results) == 16 * 300
+
+
+def test_working_the_plan_twice_in_one_evening_sends_nothing_new(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.set_plan({s: 100 for s in STOCKS[:16]})
+    first = book.oms.work_plan(market())
+    again = book.oms.work_plan(market())
+    assert [r.client_id for r in again] == [r.client_id for r in first]
+    plan = book.oms.plan()
+    assert plan is not None and plan.sessions_left == 4
+
+
+def test_a_later_plan_is_a_rebalance_held_to_the_turnover_limit(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.set_plan({s: 300 for s in STOCKS[:16]})  # 48% of the account held
+    book.oms.work_plan(market())
+    book.oms.settle(session(), atr=ATR)
+    last, trade = book.next_day()
+    book.oms.set_plan({s: 0 for s in STOCKS[:16]})
+    book.oms.set_plan({s: 0 for s in STOCKS[:16]})  # the second replaces the first
+    plan = book.oms.plan()
+    assert plan is not None and plan.kind == "rebalance"
+    results = book.oms.work_plan(market(last, trade))
+    sold = sum(r.quantity for r in results if r.side == "sell")
+    assert 0 < sold * 100 <= 250_100  # 25% of the account, of 4,800 shares held
+
+
+def test_a_halt_drops_the_plan(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.set_plan({s: 100 for s in STOCKS[:16]})
+    book.oms.kill("manual", "test", market())
+    assert book.oms.plan() is None
+
+
+def test_an_unfilled_plan_lapses_with_an_alert(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.set_plan({"S00": 100})  # one name: the 15-name rule refuses it every time
+    day = LAST
+    for _ in range(6):
+        trade = day + timedelta(days=1)
+        book.clock.now = evening(day)
+        book.oms.work_plan(market(day, trade))
+        book.oms.settle(session(trade), atr=ATR)
+        day = trade
+    assert book.oms.plan() is None
+    assert any("plan lapsed" in a for a in book.alerts)

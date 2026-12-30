@@ -111,6 +111,14 @@ class Covariance:
     matrix: tuple[tuple[float, ...], ...]
 
 
+@dataclass(frozen=True)
+class Build:
+    """The open build plan (`qp.decision.plan`), as far as the gate needs it."""
+
+    targets: Mapping[str, int]  # shares to hold of each name
+    waive_turnover: bool  # a first build, a restart, or a book under the minimum of names
+
+
 @dataclass(frozen=True, kw_only=True)
 class GateState:
     """Everything a decision rests on. No field has a default: unknown is passed as `None`."""
@@ -141,6 +149,7 @@ class GateState:
     atr: Mapping[str, float] | None
     covariance: Covariance | None
     costs: CostsConfig | None
+    build: Build | None  # `None` if no plan is open
 
 
 @dataclass(frozen=True)
@@ -306,6 +315,16 @@ class _Book:
             if _count(p.quantity) and p.quantity > gone.get(s, 0) + sells.get(s, 0)
         } | {o.symbol for o in self.open_buys}
 
+    def planned(self, order: Order) -> bool:
+        """Whether `order` only brings the holding up to what the build plan asks for."""
+        build = self.state.build
+        if build is None:
+            return False
+        position = (self.state.holdings or {}).get(order.symbol)
+        held = position.quantity if position else 0
+        target = build.targets.get(order.symbol, 0)
+        return _count(target) and _count(held) and held + order.quantity <= target
+
     def instrument(self, symbol: str) -> Instrument | None:
         return (self.state.instruments or {}).get(symbol)
 
@@ -400,7 +419,8 @@ def _risk_buy_reasons(order: Order, book: _Book, rows: Mapping[str, int] | None)
     state, symbol = book.state, order.symbol
     out = []
     position = (state.holdings or {}).get(symbol)
-    if position is not None and position.quantity:
+    # buying up to the build plan is not averaging down
+    if position is not None and position.quantity and not book.planned(order):
         close = _fresh_close(state, symbol)
         cost = position.avg_cost
         if not _money(cost) or (
@@ -513,7 +533,9 @@ class _Sizing:
             assert state.turnover_used is not None and state.equity_peak is not None
             limit = config.portfolio.max_daily_turnover_fraction * book.equity
             room = limit - state.turnover_used - book.traded
-            self.share_out(everything, room, "max_daily_turnover")
+            waived = state.build is not None and state.build.waive_turnover
+            limited = [s for s in everything if not (waived and book.planned(self.buys[s]))]
+            self.share_out(limited, room, "max_daily_turnover")
             if ladder_rung(book.equity, state.equity_peak, config) == "halve_exposure":
                 risky = sum((v for s, v in book.value.items() if s != book.safe), _ZERO)
                 members = [s for s in everything if s != book.safe]
@@ -606,6 +628,9 @@ def _size(
     shares = {s for s in buys if book.is_share(s)}
     held = {s for s in book.names if book.is_share(s)} | {s for s in shares if sizing.quantity[s]}
     least = book.config.position.min_holdings_momentum_sleeve
+    if book.state.build is not None:  # the names still to be bought count too
+        targets = book.state.build.targets
+        held |= {s for s, q in targets.items() if _count(q) and q and book.is_share(s)}
     if len(held) >= least or not any(sizing.quantity[s] for s in shares):
         return sizing
     rest = _Sizing(book, {s: o for s, o in buys.items() if s not in shares}, halted)
