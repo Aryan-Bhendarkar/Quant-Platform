@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,7 @@ import pytest
 from exec_helpers import (
     ALL,
     CASH,
+    CONFIG,
     COSTS,
     LAST,
     SAFE,
@@ -23,6 +24,7 @@ from exec_helpers import (
     checked,
     market,
     session,
+    started_switch,
 )
 
 from qp.execution.oms import Oms
@@ -452,3 +454,18 @@ def test_an_order_on_a_split_day_keeps_its_shares_and_rescales_its_limit(tmp_pat
     assert book.oms.positions()["S00"] == 100
     order = next(o for o in book.oms.orders() if o.symbol == "S00")
     assert order.shortfall_bps == D(15)  # against the close in the new shares
+
+
+def test_a_new_order_system_starts_with_the_paper_capital(tmp_path: Path) -> None:
+    oms = Oms(
+        tmp_path / "state.duckdb",
+        PaperAdapter(tmp_path / "broker.json", CASH, COSTS),
+        started_switch(tmp_path / "kill"),
+        CONFIG,
+        COSTS,
+        mode="paper",
+        algo_tag="qp-test",
+        alert=lambda _message: None,
+        previous_session=lambda day: day - timedelta(days=1),
+    )
+    assert oms.initial_cash == CONFIG.capital.paper() == D(1_000_000)

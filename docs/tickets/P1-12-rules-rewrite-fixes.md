@@ -1,7 +1,7 @@
 # P1-12: Build the rules rewrite (fixes 1 to 15)
 
 - Phase: 1
-- Status: todo
+- Status: in progress
 - Depends on: P1-05, P1-08, P1-09
 - protected: owner-mode
 - Spec: docs/research/rules-rewrite-2026-12-29.md (the fix numbers below are its numbers)
@@ -19,11 +19,12 @@ only, so check each fix against the code first and record any disagreement inste
 
 ## Acceptance criteria
 
-- [ ] PR 0, paper capital: protected `capital.paper_capital_inr: 1000000` (config and `Capital`
+- [x] PR 0, paper capital: protected `capital.paper_capital_inr: 1000000` (config and `Capital`
       model), used as the default by backtest, validate, holdout, the tracking rerun and the paper
       order system and broker starting cash; `--capital` help updated. Tests: a default
       `qp validate` pass unlocks the holdout; the holdout run uses that capital; the live ceiling
-      is unchanged
+      is unchanged. Note: no tracking rerun exists in code yet (P2-06); it will get the same
+      default through `backtest`
 - [ ] PR A, sectors: pass dated sector labels into the backtest (today it passes none, so the gate
       would reject every share buy) and fix 4 (unlabelled shares and the 95% label check)
 - [ ] PR B, rules that cannot all be true: fixes 1 to 3 (ETF caps, 5-session build plan, the gate

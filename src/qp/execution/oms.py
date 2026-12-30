@@ -94,7 +94,7 @@ class Oms:
         *,
         mode: str,
         algo_tag: str,
-        initial_cash: Decimal,
+        initial_cash: Decimal | None = None,
         alert: Callable[[str], None],
         previous_session: Callable[[date], date],
         clock: Callable[[], datetime] = _now,
@@ -116,8 +116,9 @@ class Oms:
         self.journal = Journal(journal)
         stored = self.journal.get("initial_cash")
         if stored is None:
-            self.journal.put("initial_cash", str(initial_cash))
-        self.initial_cash = Decimal(stored) if stored else initial_cash
+            stored = str(config.capital.paper() if initial_cash is None else initial_cash)
+            self.journal.put("initial_cash", stored)
+        self.initial_cash = Decimal(stored)
         self._sent: list[datetime] = []
         self._stopped = ""
 

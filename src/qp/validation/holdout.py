@@ -322,7 +322,7 @@ def _look(
     trial.sharpe_wf, trial.max_dd = metrics["sharpe"], metrics["max_drawdown"]
     trial.finish(
         f"{_STATUS}_completed",
-        notes=f"holdout {result.first} to {result.last}; "
+        notes=f"holdout {result.first} to {result.last} at capital {run.capital}; "
         + (note or f"Nifty 50 TRI {result.benchmark}"),
         metrics={"cagr": metrics["cagr"], "total_return": metrics["total_return"]},
         sheet=json.loads(json.dumps(asdict(result), default=str)),

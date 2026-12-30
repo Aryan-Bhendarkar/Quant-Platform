@@ -688,7 +688,7 @@ def backtest(
         raise BacktestError(f"unknown strategy {name!r}; known: {sorted(STRATEGIES)}")
     if capital is None:
         limits = yaml.safe_load(RISK_LIMITS_FILE.read_text(encoding="utf-8"))
-        capital = Decimal(str(limits["capital"]["max_live_capital_inr"]))
+        capital = Decimal(str(limits["capital"]["paper_capital_inr"]))
     run = BacktestRun(name, Coverage(coverage), experiment, capital)
     _simulate(run, data, strategy or STRATEGIES[name](), config or costs.CostsConfig.load())
     return run

@@ -988,7 +988,7 @@ def _delisted(data_dir: Path) -> Any:
 def validate_strategy(
     strategy: Annotated[str, typer.Argument(help="Strategy name in config/strategies.yaml.")],
     capital: Annotated[
-        int, typer.Option(help="Starting rupees (default: capital.max_live_capital_inr).")
+        int, typer.Option(help="Starting rupees (default: capital.paper_capital_inr).")
     ] = 0,
     out: Annotated[str, typer.Option(help="Folder for tearsheet.json and tearsheet.html.")] = "",
 ) -> None:

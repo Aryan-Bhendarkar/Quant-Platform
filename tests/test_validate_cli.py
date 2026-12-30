@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -98,6 +100,10 @@ def test_a_full_store_writes_a_tear_sheet_and_fails_the_gate(
     assert "FAIL  benchmark" in output and "not held" in output
     assert (tmp_path / "out" / "tearsheet.json").is_file()
     assert (tmp_path / "out" / "tearsheet.html").is_file()
+    # a default run is recorded as such, which the holdout requires, at the paper capital
+    assert json.loads(rows[-1]["params_json"])["capital"] == "default"
+    sheet = json.loads((tmp_path / "out" / "tearsheet.json").read_text(encoding="utf-8"))
+    assert Decimal(str(sheet["capital"])) == Decimal(1_000_000)
 
 
 def _no_actions(monkeypatch: pytest.MonkeyPatch) -> None:

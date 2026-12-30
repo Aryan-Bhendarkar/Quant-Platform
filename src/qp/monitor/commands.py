@@ -160,7 +160,7 @@ def register(app: typer.Typer, validate: Callable[..., None]) -> None:
     def backtest(
         strategy: Annotated[str, typer.Argument(help="Strategy name in config/strategies.yaml.")],
         capital: Annotated[
-            int, typer.Option(help="Starting rupees (default: capital.max_live_capital_inr).")
+            int, typer.Option(help="Starting rupees (default: capital.paper_capital_inr).")
         ] = 0,
         out: Annotated[str, typer.Option(help="Folder for the tear sheet.")] = "",
     ) -> None:
