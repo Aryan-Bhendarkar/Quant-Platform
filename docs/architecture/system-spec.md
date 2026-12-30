@@ -129,7 +129,7 @@ and 08:30. A missed day delays a rebalance by one day; the next run catches up.
 
 ## 9. Strategy lifecycle
 
-Idea → Research → **Validation gate** → **Paper gate** → **Live gate (₹25k)** → Live (max ₹1 lakh)
+Idea → Research → **Validation gate** → **Paper gate** → **Live gate (small start, amount open)** → Live (max ₹1 lakh)
 → Retired → Post-mortem → Idea. Any failed gate returns to Research. ML models add shadow mode
 (3 months beside the live model) before promotion.
 
