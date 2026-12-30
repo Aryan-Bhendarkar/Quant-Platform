@@ -36,10 +36,13 @@ only, so check each fix against the code first and record any disagreement inste
       drawdown and manual halts sell); the second-kill review applies to the gate and live switch,
       not the practice one; the backtest never restarts from a lifetime halt, as nobody signs. The
       practice stage that uses `KillSwitch(practice=True)` is build order step 4.
-- [ ] PR D, orders and holdings: fixes 10 to 13. Split in two, as PR B was. Fixes 10, 12 and 13
-      are done; fix 11 follows. No exchange-band data source exists yet, so a forced sell uses 5% and
-      retries at 2%. The decision engine's hard exits are not wired into the OMS; `FORCED_ORIGIN` is
-      what they should use.
+- [x] PR D, orders and holdings: fixes 10 to 13. Split in two, as PR B was. No exchange-band data
+      source exists yet, so a forced sell uses 5% and retries at 2%. The decision engine's hard exits
+      are not wired into the OMS; `FORCED_ORIGIN` is what they should use. Fix 11 readings: "the
+      book" in the 20% test is total equity at last prices; under stress nothing on the drawdown
+      ladder fires or lifts; a demerger is not yet told apart (only merged securities are).
+      Whoever wires the daily run must supply `SessionData.merged` and `MarketContext.ex_dates` and
+      `bands`, and must treat "not loaded" as unknown.
 - [ ] PR E, first start and tracking: fix 14. Fix 15 and the restart rule have no code yet (nothing
       reads `paper_gate`): record both beside those keys in `config/validation.yaml` and add their
       enforcement to P2-06 in `docs/tickets/README.md`

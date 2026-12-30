@@ -97,6 +97,7 @@ class SessionData:
     session: date
     bars: Mapping[str, DayBar]
     check: CloseCheck
+    merged: frozenset[str]  # holdings known to be merging or demerged
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -704,3 +704,12 @@ def test_two_series_on_one_day_confirm_nothing(tmp_path: Path) -> None:
 
     report = check_closes(api(tmp_path, two), held, SESSION)
     assert report.unverified == ["AAA"] and not report.confirmed and not report.mismatches
+
+
+def test_a_symbol_with_two_rows_and_no_eq_is_not_verified(tmp_path: Path) -> None:
+    file = bhavcopy(tmp_path / "files", SESSION, ["AAA"])
+    text = file.read_text(encoding="utf-8").replace(",EQ,", ",BE,")
+    header, row = text.strip().split("\n")
+    file.write_text("\n".join([header, row, row.replace(",BE,", ",BZ,")]) + "\n", encoding="utf-8")
+    import_file(file, tmp_path)
+    assert not close_verification(tmp_path, SESSION, ["AAA"]).verified

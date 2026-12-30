@@ -30,7 +30,7 @@ from exec_helpers import (
 )
 
 from qp.execution.journal import OrderRecord
-from qp.execution.oms import Oms
+from qp.execution.oms import Oms, SessionReport
 from qp.execution.paper import PaperAdapter
 from qp.execution.types import (
     AdapterRejected,
@@ -904,3 +904,51 @@ def test_an_ex_date_learned_later_cancels_the_resting_order(tmp_path: Path) -> N
 def test_a_band_of_zero_or_less_is_unknown(tmp_path: Path) -> None:
     _, orders = rung_evening(tmp_path, bands={s: D("-0.01") for s in STOCKS})
     assert {o.limit_price for o in orders} == {D(82) * D("0.95")}
+
+
+# --- holdings with no usable price (rules rewrite, fix 11) ---------------------------------------
+
+
+def stuck_day(tmp_path: Path, missing: int = 1, **changes: Any) -> tuple[Book, SessionReport, date]:
+    book = Book(tmp_path)
+    big(book)
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    gone = STOCKS[:missing]
+    bars = {s: bar(s, "100", "100") for s in ALL if s not in gone}
+    report = book.oms.settle(replace(session(day), bars=bars, **changes), atr=ATR)
+    return book, report, day
+
+
+def test_an_unpriced_holding_is_marked_down_35_percent(tmp_path: Path) -> None:
+    book, report, _ = stuck_day(tmp_path)
+    full = book.oms.cash() + sum(q * 100 for q in book.oms.positions().values())
+    assert report.equity == full - 550 * 35
+    assert not report.stressed
+
+
+def test_a_merged_holding_keeps_its_last_price(tmp_path: Path) -> None:
+    book, report, _ = stuck_day(tmp_path, merged=frozenset({STOCKS[0]}))
+    assert report.equity == book.oms.cash() + sum(q * 100 for q in book.oms.positions().values())
+
+
+def test_two_unpriced_names_do_not_fire_the_drawdown_ladder(tmp_path: Path) -> None:
+    book, report, _ = stuck_day(tmp_path, missing=2)
+    assert report.stressed
+    assert report.equity == book.oms.cash() + sum(q * 100 for q in book.oms.positions().values())
+    assert not book.kill.status().halted
+    assert any("stop buys" in a for a in book.alerts)
+
+
+def test_a_kill_exit_uses_the_last_verified_close(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    book.oms.settle(session(day), atr={s: 10.0 for s in ALL})
+    quotes = {s: Quote(D(120), day) for s in ALL}
+    check = checked(day, [s for s in ALL if s != STOCKS[0]])
+    doubtful = market(day, day + timedelta(days=1), quotes=quotes, check=check)
+    orders = book.oms.kill("manual", "drill", doubtful)
+    first = next(o for o in orders if o.symbol == STOCKS[0])
+    assert first.status == "open" and first.limit_price == D(95)

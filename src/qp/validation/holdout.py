@@ -274,6 +274,7 @@ def _run(name: str, data_dir: Path, coverage: Coverage) -> tuple[BacktestRun, pl
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
+        merged=_delisted(data_dir, "merged"),
         ex_dates=ex_dates(actions, spells),
         sectors=labels,
     )

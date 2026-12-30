@@ -899,11 +899,15 @@ def close_verification(
         distrust = "the session is suspect: NSE showed a different close"
     found = report.get("confirmed")
     confirmed: dict[str, Any] = found if isinstance(found, dict) else {}
+    stored = stored_closes(rows, read_broker_prices(data_dir), session)["symbol"]
+    doubled = set(stored.filter(stored.is_duplicated()))
     asked = sorted(set(held) if symbols is None else set(symbols))
     unverified: dict[str, str] = {}
     for symbol in asked:
         agreed = _number(confirmed.get(symbol))
-        if symbol not in held:
+        if symbol in doubled:
+            unverified[symbol] = "two stored closes: which one is held is not known"
+        elif symbol not in held:
             unverified[symbol] = "no stored EQ close"
         elif distrust:
             unverified[symbol] = distrust

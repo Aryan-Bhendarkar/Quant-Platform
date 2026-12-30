@@ -134,7 +134,7 @@ def session(
 ) -> SessionData:
     every = {s: bar(s) for s in ALL}
     every.update(bars or {})
-    return SessionData(day, every, check or checked(day, ALL))
+    return SessionData(day, every, check or checked(day, ALL), frozenset())
 
 
 def buys(symbols: list[str], quantity: int = 100) -> list[Intent]:

@@ -964,12 +964,13 @@ def _market_data(data_dir: Path, name: str) -> Any:
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
+        merged=_delisted(data_dir, "merged"),
         ex_dates=ex_dates(actions, history if history.height else None),
         sectors=labels,
     )
 
 
-def _delisted(data_dir: Path) -> Any:
+def _delisted(data_dir: Path, *statuses: str) -> Any:
     """`day` to the securities known on that day to be delisted or merged."""
     folder = data_dir / "reference" / "security_master"
     if not (folder / "securities.parquet").is_file():
@@ -986,7 +987,7 @@ def _delisted(data_dir: Path) -> Any:
 
     def on(day: date) -> frozenset[str]:
         known = security_master.securities_as_of(master, day)
-        gone = known.filter(pl.col("status").is_in(["delisted", "merged"]))
+        gone = known.filter(pl.col("status").is_in(list(statuses or ("delisted", "merged"))))
         return frozenset(gone["security_id"].to_list())
 
     return on

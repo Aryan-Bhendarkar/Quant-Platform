@@ -158,6 +158,9 @@ class GateState:
     build: Build | None  # `None` if no plan is open
     running_share: Decimal  # the running sleeves' total `capital_share`
     rung_active: bool  # the -15% rung has latched and not yet lifted
+    # holdings with no usable quote: (last price, for the caps; marked price, for equity)
+    stuck: Mapping[str, tuple[Decimal, Decimal]]
+    stressed: bool  # too much of the book is unpriced for an unknown reason (`qp.risk.marks`)
 
 
 @dataclass(frozen=True)
@@ -305,16 +308,21 @@ class _Book:
         self.cash = state.cash if _money(state.cash, zero=True) else None
         self.value: dict[str, Decimal] = {}  # held and open buys, at close and limit
         self.priced = True
+        cut = _ZERO  # what the marks take off the last prices of stuck names
         for symbol, position in holdings.items():
             close = _fresh_close(state, symbol)
-            if close is None or not _count(position.quantity):
+            mark = close
+            if close is None and symbol in state.stuck:
+                close, mark = state.stuck[symbol]
+            if close is None or mark is None or not _count(position.quantity):
                 self.priced = False
             elif position.quantity:
                 self.value[symbol] = close * position.quantity
+                cut += (close - mark) * position.quantity
         self.equity = (
             None
             if self.cash is None or not self.priced
-            else self.cash + sum(self.value.values(), _ZERO)
+            else self.cash + sum(self.value.values(), _ZERO) - cut
         )
         self.open_buys = [o for o in open_orders if o.side == "buy"]
         for order in self.open_buys:
@@ -427,6 +435,8 @@ def _buy_reasons(
         return out  # the move to the safe ETF: only cash and the capital ceiling size it
     if book.equity is None:
         out.append("unpriced_holding")
+    if state.stressed:
+        out.append("unpriced_book")
     if not _money(state.equity_peak):
         out.append("unknown_drawdown")
     if not _money(state.turnover_used, zero=True):

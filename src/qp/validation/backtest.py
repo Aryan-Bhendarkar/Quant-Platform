@@ -72,6 +72,7 @@ from qp.features.store import FeatureView
 from qp.risk import config as risk_config
 from qp.risk import gate
 from qp.risk.killswitch import LIFETIME_DRAWDOWN, KillStatus
+from qp.risk.marks import MERGED, UNKNOWN, Stuck, mark_price, stressed
 from qp.strategies.base import SIGNAL_SCHEMA, load_strategy_config
 from qp.strategies.index_trend_filter import IndexTrendFilter
 from qp.strategies.nifty200_momentum import Nifty200Momentum
@@ -152,6 +153,7 @@ class MarketData:
     keys: dict[tuple[str, date], str]
     sectors: SectorLookup | None = None
     ex_dates: frozenset[tuple[str, date]] = frozenset()  # (symbol, ex-date)
+    merged: Callable[[date], frozenset[str]] = lambda _day: frozenset()  # keys known merged
 
 
 def _refuse(last: object, what: str) -> None:
@@ -169,6 +171,7 @@ def market_data(
     universe: pl.DataFrame | None = None,
     delisted: Callable[[date], frozenset[str]] | None = None,
     ex_dates: frozenset[tuple[str, date]] = frozenset(),
+    merged: Callable[[date], frozenset[str]] | None = None,
     sectors: SectorLookup | None = None,
 ) -> MarketData:
     """`prices`: date, symbol, series, open, high, low, close, adj_close, adj_factor, turnover and
@@ -176,7 +179,8 @@ def market_data(
     `universe`: asof, as_of, symbol, coverage and optionally security_id. `delisted(day)`: the
     keys known on `day` to be delisted or merged.
     `ex_dates`: (key, ex-date) of every corporate action; no order trades that key that day
-    (disaster stops still can).
+    (disaster stops still can). `merged(day)`: the keys known on `day` to be merged, which keep
+    their last price when they stop trading.
     `sectors`: needed by a basket strategy.
     Raises `HoldoutLeakError` rather than filter."""
     _refuse(prices["date"].max(), "prices")
@@ -216,6 +220,7 @@ def market_data(
         keys=keys,
         sectors=sectors,
         ex_dates=ex_dates,
+        merged=merged or (lambda _day: frozenset()),
     )
 
 
@@ -270,6 +275,7 @@ class _Position:
     close: float
     seen: date
     stop: float | None = None
+    missed: int = 0  # sessions in a row with no bar
 
     @property
     def qty(self) -> int:
@@ -330,6 +336,8 @@ class _Book:
         self.liability = _ZERO
         self.slip, self.floor = cost_rates()
         self._sold_today: set[str] = set()
+        self.stuck: dict[str, tuple[Decimal, Decimal]] = {}  # (last price, marked price)
+        self.stressed = False
         self._day: date | None = None
         limits = yaml.safe_load(RISK_LIMITS_FILE.read_text(encoding="utf-8"))
         self.band = float(limits["orders"]["max_price_deviation_from_last_close"])
@@ -544,11 +552,29 @@ class _Book:
         for key, position in list(self.held.items()):
             bar = self.data.bars[key].get(day)
             if bar is not None:
-                position.close, position.seen = bar.close, day
+                position.close, position.seen, position.missed = bar.close, day, 0
                 if self.stops_on and any(lot.day == day for lot in position.lots):
                     self._set_stop(key, position, bar, day)
-            elif day - position.seen > MAX_STALE and key in self.data.delisted(day):
-                self.write_off(key)
+            else:
+                position.missed += 1
+                gone = self.data.delisted(day) - self.data.merged(day)
+                if day - position.seen > MAX_STALE and key in gone:
+                    self.write_off(key)
+        self._mark_stuck(day)
+
+    def _mark_stuck(self, day: date) -> None:
+        """Price the holdings with no bar today (rules rewrite, fix 11)."""
+        merged = self.data.merged(day)
+        stuck = {
+            key: Stuck(p.qty, _money(p.close), MERGED if key in merged else UNKNOWN, p.missed)
+            for key, p in self.held.items()
+            if p.missed
+        }
+        full = self.cash - self.liability + sum((p.value for p in self.held.values()), _ZERO)
+        self.stressed = stressed(stuck, equity=full)
+        self.stuck = {
+            key: (v.last, v.last if self.stressed else mark_price(v)) for key, v in stuck.items()
+        }
 
     def atr(self, key: str, day: date) -> float | None:
         """Average true range up to `day`, in that day's price basis; None if it has none."""
@@ -585,6 +611,14 @@ class _Book:
 
     def equity(self) -> Decimal:
         held = sum((p.value for p in self.held.values()), _ZERO)
+        held -= sum(
+            (
+                (full - mark) * self.held[k].qty
+                for k, (full, mark) in self.stuck.items()
+                if k in self.held
+            ),
+            _ZERO,
+        )
         return self.cash + held - self.liability
 
     def liquidate(self, day: date) -> None:
@@ -593,7 +627,10 @@ class _Book:
             if day in self.data.bars[key]:
                 self.sell(key, position.qty, day, self.data.bars[key][day].close, "final")
             elif day - position.seen > MAX_STALE:
-                self.write_off(key)
+                if key in self.data.merged(day):  # a merger pays: taken at the last price
+                    self.cash += self.held.pop(key).value
+                else:
+                    self.write_off(key)
         self.assess_tax(_fy(day))
         paid = min(self.liability, max(self.cash, _ZERO))
         self.cash -= paid
@@ -672,7 +709,8 @@ class _Decider:
         """Decided on the close of `day` for the open of `following`."""
         self.today = day
         equity = self.book.equity()
-        restarted = self._halting(equity, index)
+        # marks that cannot be trusted raise and lift nothing
+        restarted = not self.book.stressed and self._halting(equity, index)
         if self.halted_at is not None:
             return self._kill_orders(day, following)
         if restarted or self.due(day, following):
@@ -688,7 +726,8 @@ class _Decider:
                 self.plan = None  # a new rebalance replaces the plan
             if self.signals is not None and self.rung and 1 - equity / self.peak < gate.RUNG_LIFT:
                 self.rung = ""
-        if self.ladder and not self.rung and self._halves(equity):
+        calm = not self.book.stressed
+        if self.ladder and calm and not self.rung and self._halves(equity):
             self.rung, self.plan = "selling", None
             self.book.run.notes["rung_sell_down"] += 1
         if self.signals is not None and equity > 0:
@@ -732,12 +771,15 @@ class _Decider:
         held = {k: p.qty for k, p in self.book.held.items()}
         day = self.today
         prices = {k: bar.close for k in held if (bar := self.data.bars[k].get(day))}
+        cap, safe = self.share / 2, self.limits.kill_switch.safe_etf
+        full = sum(float(v[0]) * held[k] for k, v in self.book.stuck.items() if k in held)
+        room = max(cap * float(self.book.equity()) - full, 0.0)  # stuck names count in full
         sells = rung_sells(
-            held,
+            {k: q for k, q in held.items() if k in prices},
             prices,
-            equity=float(self.book.equity()),
-            cap=self.share / 2,
-            safe=self.limits.kill_switch.safe_etf,
+            equity=room / cap if cap > 0 else 0.0,
+            cap=cap,
+            safe=safe,
         )
         return [(k, -q) for k, q in sells.items()]
 
@@ -878,7 +920,8 @@ class _Decider:
             position = book.held.get(key)
             if bar is None:  # held, no price today: counted at its last close (fix 11 will cut it)
                 book.run.notes["held_unpriced"] += 1
-            quotes[symbol] = gate.Quote(_money(bar.close if bar else book.held[key].close), day)
+            if bar is not None:
+                quotes[symbol] = gate.Quote(_money(bar.close), day)
             if symbol in etfs:
                 cap = None if symbol == safe else Decimal(str(self.share))
                 instruments[symbol] = gate.Instrument("etf", None, cap)
@@ -910,7 +953,14 @@ class _Decider:
             if symbols[k] in shares and self.data.bars[k][day].series in _BARRED_SERIES
         )
         cash = max(book.cash - book.liability, _ZERO)
-        worth = cash + sum((quotes[s].close * p.quantity for s, p in holdings.items()), _ZERO)
+        stuck = {symbols[k]: v for k, v in book.stuck.items() if k in symbols}
+        worth = cash + sum(
+            (
+                (stuck[s][1] if s in stuck else quotes[s].close) * p.quantity
+                for s, p in holdings.items()
+            ),
+            _ZERO,
+        )
         halted = reason == "kill"
         state = gate.GateState(
             config=self.limits,
@@ -942,6 +992,8 @@ class _Decider:
             costs=book.config,
             running_share=Decimal(str(self.share)),
             rung_active=self.ladder and bool(self.rung),
+            stuck=stuck,
+            stressed=book.stressed,
             build=None
             if build is None
             else gate.Build({symbols[k]: q for k, q in build[0].items() if k in symbols}, build[1]),

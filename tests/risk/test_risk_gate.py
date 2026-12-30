@@ -96,6 +96,8 @@ def state(**changes: Any) -> GateState:
         build=None,
         running_share=D(1),
         rung_active=False,
+        stuck={},
+        stressed=False,
     )
     return replace(base, **changes)
 
@@ -985,3 +987,26 @@ def test_only_a_forced_exit_may_be_five_percent_below_the_close(
 
 def test_a_forced_buy_gets_no_wider_band() -> None:
     assert not check([buy("S00", 10, limit_price=D(105), origin="forced")], state()).approved
+
+
+# --- holdings with no usable price (rules rewrite, fix 11) ---------------------------------------
+
+
+def stuck_book(**changes: Any) -> GateState:
+    """16 names of Rs 50,000; S00 has no quote today and is marked at Rs 65."""
+    base = held(BOOK)
+    assert base.quotes is not None
+    quotes = {s: q for s, q in base.quotes.items() if s != "S00"}
+    return replace(base, **{"quotes": quotes, "stuck": {"S00": (D(100), D(65))}, **changes})
+
+
+def test_other_names_keep_trading_around_a_stuck_one() -> None:
+    assert check([buy("NEW")], stuck_book()).approved
+
+
+def test_a_stuck_holding_the_gate_is_not_told_about_still_stops_buys() -> None:
+    assert_buy_rejected(buy("NEW"), stuck_book(stuck={}), "unpriced_holding")
+
+
+def test_a_stressed_book_buys_nothing() -> None:
+    assert_buy_rejected(buy("NEW"), stuck_book(stressed=True), "unpriced_book")

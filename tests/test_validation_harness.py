@@ -897,3 +897,26 @@ def test_a_tax_bill_sells_nothing_on_its_ex_date(all_in: None) -> None:
     book.start_day(day)
     assert not book.pay_tax(day) and not [f for f in run.fills if f.side == "sell"]
     assert book.liability == Decimal(5_000)
+
+
+@pytest.mark.parametrize(
+    ("shares", "merged", "cut", "stressed"),
+    [(100, False, 0.35, False), (100, True, 0.0, False), (5_000, False, 0.0, True)],
+)
+def test_the_backtest_marks_a_held_name_with_no_bar(
+    shares: int, merged: bool, cut: float, stressed: bool
+) -> None:
+    """A small unknown holding is cut 35%; a merged one is not; over 20% of the book is stress."""
+    data = _slide_data(0.0, no_bar=_slide_data(0.0).sessions[600])
+    if merged:
+        data = replace(data, merged=lambda _day: frozenset({ON}))
+    day = data.sessions[600]
+    run = bt.BacktestRun("index_trend_filter", Coverage.FULL, "t", Decimal(1_000_000))
+    book = bt._Book(run, data, CostsConfig.load())
+    book.buy(ON, shares, data.sessions[599], "test")
+    held = book.held[ON]
+    before = book.cash + held.value
+    book.start_day(day)
+    book.mark(day)
+    assert book.stressed is stressed
+    assert float(before - book.equity()) == pytest.approx(cut * float(held.value))
