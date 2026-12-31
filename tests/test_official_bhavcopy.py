@@ -355,3 +355,10 @@ def test_one_bad_file_does_not_stop_the_older_retries(tmp_path: Path) -> None:
     note = recheck(tmp_path, Archive())
     assert has_day(tmp_path, DAY)
     assert note is not None and "2026-12-08" in note
+
+
+def test_a_retry_stops_asking_when_nse_cannot_be_reached(tmp_path: Path) -> None:
+    archive = Archive(error=urllib.error.URLError("down"))
+    note = recheck(tmp_path, archive)
+    assert len(archive.calls) == 1
+    assert note is not None and "2026-12-07" in note and "2026-12-08" in note

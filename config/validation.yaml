@@ -27,9 +27,14 @@ paper_gate:
   min_months: 6
   min_rebalances: 6
   max_annual_tracking_gap: 0.02     # paper vs backtest re-run on the same dates
+  # Rules rewrite, fix 15: compare both sides before tax; show after-tax beside it. Not enforced
+  # yet: nothing reads paper_gate (P2-06).
   max_unreconciled_days_last_30: 0
   kill_switch_tested: true
   manual_overrides_allowed: 0
+  # Rules rewrite, restart rule: a restart with a written reason in the log is not a manual
+  # override. Only the restart is exempt: a manual halt, other than the kill-switch drill, counts.
+  # Not enforced yet (P2-06).
 
 live_gate:
   min_months: 3

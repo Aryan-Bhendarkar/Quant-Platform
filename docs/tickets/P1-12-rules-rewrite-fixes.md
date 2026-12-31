@@ -47,9 +47,11 @@ only, so check each fix against the code first and record any disagreement inste
       prices alert and are retried; after 5 sessions nothing is bought or sold, with no halt. The
       daily run must supply `MarketContext.unchecked_sessions` (`pipelines.paper`), and a covariance
       in which a stuck name keeps its last volatility (the backtest's `with_stuck`).
-- [ ] PR E, first start and tracking: fix 14. Fix 15 and the restart rule have no code yet (nothing
+- [x] PR E, first start and tracking: fix 14. Fix 15 and the restart rule have no code yet (nothing
       reads `paper_gate`): record both beside those keys in `config/validation.yaml` and add their
-      enforcement to P2-06 in `docs/tickets/README.md`
+      enforcement to P2-06 in `docs/tickets/README.md`. Done as `KillSwitch.first_start(human, journal)`.
+      It trusts the caller to name the journal the order system will keep. No command calls it yet:
+      the practice stage (build order step 4) does.
 - [ ] PR F, fences: add `src/qp/decision/limits.py` and `stops.py` to the protected list (hook,
       CODEOWNERS, tests); apply `docs/proposals/2026-12-30-advisor-scoring.md`
 - [ ] `scripts\windows\check.ps1` passes on every pull request

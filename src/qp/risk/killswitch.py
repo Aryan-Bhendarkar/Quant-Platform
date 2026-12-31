@@ -6,13 +6,17 @@ handle on the state file (Windows refuses to replace one) cannot lose a halt. An
 file, or one that cannot be read, is HALTED. A trip that could not write the state raises
 `KillSwitchError`: the caller must stop and alert.
 
-The only way to a running state is `restart`, which alone removes markers. It needs a named human,
-a post-mortem that cites the halt id and names every trigger of the halt, and a paper pass: a JSON
-file `{"result": "pass", "halt_id": ..., "completed_at": <ISO time with zone, after the latest
-trip>, "triggers": [every trigger of the halt], "reconciled": true}`. A second kill within
-`REVIEW_WINDOW`, and a lifetime halt, also need a signed review: a file that cites the halt id and
-has a line `Signed: <the human>`. Code cannot prove a human wrote them; it can only refuse to start
-without them, and records their hashes.
+A new folder is HALTED too. `first_start` runs it once: a named person, over no journal events,
+orders or sessions, no halt marker and no state file (rules rewrite, fix 14). Run it before any
+order system is built.
+
+After a halt the only way to a running state is `restart`, which alone removes markers. It needs a
+named human, a post-mortem that cites the halt id and names every trigger of the halt, and a paper
+pass: a JSON file `{"result": "pass", "halt_id": ..., "completed_at": <ISO time with zone, after
+the latest trip>, "triggers": [every trigger of the halt], "reconciled": true}`. A second kill
+within `REVIEW_WINDOW`, and a lifetime halt, also need a signed review: a file that cites the halt
+id and has a line `Signed: <the human>`. Code cannot prove a human wrote them; it can only refuse to
+start without them, and records their hashes.
 
 A switch made with `practice=True` (its own folder, never the gate's or live's) is restarted by
 `restart_practice`: a person and a one-line reason. The state file records which kind made the
@@ -34,6 +38,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import duckdb
 from filelock import FileLock
 
 from qp.risk.config import TRIGGERS, RiskConfig
@@ -44,6 +49,9 @@ if TYPE_CHECKING:
 STATE_FILE = "kill_switch.json"
 LOCK_TIMEOUT = 30
 MARKER = ".marker"
+FIRST_START = "first_start"
+# the journal's tables (`qp.execution.journal`): a row in any of them is a history
+JOURNAL_HISTORY = ("oms_events", "oms_orders", "oms_sessions")
 # waits between tries to replace or remove a file another process still has open
 RETRY_SECONDS = (0.05, 0.1, 0.2, 0.4)
 
@@ -167,8 +175,10 @@ def _check_aware(now: datetime) -> None:
 
 
 def _current(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The events of the halt in force: those after the last restart."""
-    start = max((i + 1 for i, e in enumerate(events) if e["kind"] == "restart"), default=0)
+    """The events of the halt in force: those after the last restart or the first start."""
+    start = max(
+        (i + 1 for i, e in enumerate(events) if e["kind"] in ("restart", FIRST_START)), default=0
+    )
     return events[start:]
 
 
@@ -187,6 +197,8 @@ def _first_trip(halt: list[dict[str, Any]], restart: dict[str, Any]) -> datetime
 def _past(events: list[dict[str, Any]]) -> list[Restart]:
     out, start = [], 0
     for index, event in enumerate(events):
+        if event["kind"] == FIRST_START:
+            start = index + 1
         if event["kind"] != "restart":
             continue
         halt = events[start:index]
@@ -258,6 +270,9 @@ def _valid(state: Any, practice: bool) -> bool:
                 for e in current
             )
         last = state["events"][-1]
+        if last["kind"] == FIRST_START:  # only as the whole history: anywhere else it hides one
+            human = last["human"]
+            return len(state["events"]) == 1 and isinstance(human, str) and bool(human)
         keys: tuple[str, ...] = ("human", "post_mortem_sha256", "paper_pass_sha256")
         if practice and state.get("practice") is True and "reason_practice" in last:
             keys = ("human", "reason_practice")
@@ -266,6 +281,21 @@ def _valid(state: Any, practice: bool) -> bool:
         )
     except (KeyError, IndexError, TypeError, ValueError):
         return False
+
+
+def _check_no_history(journal: Path) -> None:
+    """Refuse a first start over a journal that holds, or may hold, anything."""
+    if not journal.exists():
+        return
+    try:
+        with duckdb.connect(str(journal), read_only=True) as con:
+            held = {str(row[0]) for row in con.execute("show tables").fetchall()}
+            for table in JOURNAL_HISTORY:
+                query = f"select 1 from {table} limit 1"  # noqa: S608 - a name from our own list
+                if table in held and con.execute(query).fetchone():
+                    raise RestartRefused(f"the journal already has rows in {table}")
+    except duckdb.Error as error:
+        raise RestartRefused(f"the journal cannot be read: {error}") from error
 
 
 def _read_document(name: str, path: Path, halt_id: str) -> bytes:
@@ -451,6 +481,37 @@ class KillSwitch:
             self._record([(trigger, ", ".join(fired)) for trigger in new], now)
         return self.status()
 
+    def first_start(self, human: str, journal: Path, *, now: datetime) -> None:
+        """Run a switch that has never been used (rules rewrite, fix 14). `journal` is the file
+        the order system will keep."""
+        if not human.strip():
+            raise RestartRefused("a first start needs a named human")
+
+        def start() -> None:
+            left = (self.path, *(self.path.with_suffix(s) for s in (".seen", ".corrupt")))
+            if any(path.exists() for path in left):
+                raise RestartRefused("this switch was already started or halted")
+            if (markers := self._markers()) is None or markers:
+                raise RestartRefused("a halt marker is present, or the folder cannot be listed")
+            _check_no_history(journal)
+            event = {
+                "kind": FIRST_START,
+                "at": now.isoformat(),
+                "reason": "",
+                "human": human.strip(),
+            }
+            self._write(
+                {
+                    "version": 1,
+                    "halted": False,
+                    "halt_id": uuid.uuid4().hex,
+                    "practice": self.practice,
+                    "events": [event],
+                }
+            )
+
+        self._locked(now, start)
+
     def restart(
         self,
         human: str,
@@ -492,7 +553,7 @@ class KillSwitch:
             with self._lock():
                 action()
         except OSError as error:
-            raise KillSwitchError(f"restart failed, still halted: {error}") from error
+            raise KillSwitchError(f"start or restart failed, still halted: {error}") from error
 
     def _halt_in_force(self, now: datetime) -> tuple[dict[str, Any], list[str]]:
         """The halted state, with any marker it did not yet hold, and the markers. Refuses a

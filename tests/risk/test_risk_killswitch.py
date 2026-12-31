@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from filelock import FileLock
 
+from qp.execution.journal import Journal, OrderRecord
 from qp.risk import killswitch
 from qp.risk.config import parse
 from qp.risk.gate import Order, Position
@@ -710,3 +711,117 @@ def test_a_gate_switch_reads_a_practice_folder_as_halted_and_leaves_it_practice(
     KillSwitch(tmp_path).trip("manual", "qp kill", now=LATER)
     practice.restart_practice("Aryan", "drill over", now=LATER)
     assert not practice.status().halted
+
+
+# -- first start (rules rewrite, fix 14) --------------------------------------------------------
+
+
+def _journal(folder: Path, table: str | None = None) -> Path:
+    """A journal as an order system leaves it, with one row in `table` if given."""
+    path = folder / "state.duckdb"
+    journal = Journal(path)
+    journal.put("initial_cash", "1000000")
+    if table == "events":
+        journal.add_event("fill", {})
+    elif table == "sessions":
+        journal.save_session(date(2026, 12, 1), {})
+    elif table == "orders":
+        journal.save_order(
+            OrderRecord(
+                "c", date(2026, 12, 1), "S", "buy", "strategy", 1, Decimal(1), None, "t", "open"
+            )
+        )
+    journal.close()
+    return path
+
+
+@pytest.mark.parametrize("journal", ["absent", "empty"])
+def test_a_first_start_runs_a_new_switch_and_is_recorded(tmp_path: Path, journal: str) -> None:
+    switch = KillSwitch(tmp_path / "kill")
+    assert switch.status().halted
+    path = _journal(tmp_path) if journal == "empty" else tmp_path / "none.duckdb"
+    switch.first_start("Aryan", path, now=NOW)
+    status = switch.status()
+    assert not status.halted and status.halt_id
+    assert not switch.restarts()  # it resets no peak
+    state = json.loads(switch.path.read_text(encoding="utf-8"))
+    assert [(e["kind"], e["human"]) for e in state["events"]] == [("first_start", "Aryan")]
+
+
+@pytest.mark.parametrize("table", ["events", "orders", "sessions", "unreadable"])
+def test_a_first_start_is_refused_over_a_history(tmp_path: Path, table: str) -> None:
+    switch = KillSwitch(tmp_path / "kill")
+    if table == "unreadable":
+        path = tmp_path / "state.duckdb"
+        path.write_bytes(b"not a database")
+    else:
+        path = _journal(tmp_path, table)
+    with pytest.raises(RestartRefused, match="journal"):
+        switch.first_start("Aryan", path, now=NOW)
+    assert switch.status().halted and not switch.path.exists()
+
+
+@pytest.mark.parametrize("left", ["kill_switch.json", "kill_switch.seen", "kill_switch.corrupt"])
+def test_a_first_start_is_refused_over_a_state_file(tmp_path: Path, left: str) -> None:
+    (tmp_path / left).write_text("{}", encoding="utf-8")
+    with pytest.raises(RestartRefused, match="already"):
+        KillSwitch(tmp_path).first_start("Aryan", tmp_path / "none.duckdb", now=NOW)
+    assert KillSwitch(tmp_path).status().halted
+
+
+def test_a_first_start_clears_no_halt(tmp_path: Path) -> None:
+    switch = KillSwitch(tmp_path)
+    (tmp_path / "halt--manual--1--x.marker").touch()
+    with pytest.raises(RestartRefused, match="marker"):
+        switch.first_start("Aryan", tmp_path / "none.duckdb", now=NOW)
+    assert switch.status().halted
+
+
+def test_a_first_start_needs_a_person_and_happens_once(tmp_path: Path) -> None:
+    switch = KillSwitch(tmp_path)
+    with pytest.raises(RestartRefused, match="named"):
+        switch.first_start("  ", tmp_path / "none.duckdb", now=NOW)
+    switch.first_start("Aryan", tmp_path / "none.duckdb", now=NOW)
+    with pytest.raises(RestartRefused, match="already"):
+        switch.first_start("Aryan", tmp_path / "none.duckdb", now=NOW)
+
+
+def test_a_halt_after_a_first_start_is_a_first_kill(tmp_path: Path) -> None:
+    """The first start is not part of the halt: it does not date it."""
+    switch = KillSwitch(tmp_path)
+    switch.first_start("Aryan", tmp_path / "none.duckdb", now=NOW - timedelta(days=400))
+    switch.trip("manual", "x", now=NOW)
+    status = switch.status()
+    assert status.halted and status.triggers == {"manual"}
+    report, result = tmp_path / "post.md", tmp_path / "pass.json"
+    report.write_text(f"{status.halt_id} manual", encoding="utf-8")
+    result.write_text(
+        json.dumps(
+            {
+                "result": "pass",
+                "halt_id": status.halt_id,
+                "completed_at": (NOW + timedelta(hours=1)).isoformat(),
+                "triggers": ["manual"],
+                "reconciled": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    switch.restart("Aryan", report, result, now=NOW + timedelta(hours=2))
+    (past,) = switch.restarts()
+    assert past.halted_at == NOW and not past.reviewed
+
+
+def test_a_first_start_in_the_middle_of_a_history_is_not_trusted(tmp_path: Path) -> None:
+    switch = KillSwitch(tmp_path)
+    switch.first_start("Aryan", tmp_path / "none.duckdb", now=NOW)
+    state = json.loads(switch.path.read_text(encoding="utf-8"))
+    state["events"] *= 2
+    switch.path.write_text(json.dumps(state), encoding="utf-8")
+    assert switch.status().halted
+
+
+def test_a_practice_first_start_stays_practice(tmp_path: Path) -> None:
+    KillSwitch(tmp_path, practice=True).first_start("Aryan", tmp_path / "none.duckdb", now=NOW)
+    assert not KillSwitch(tmp_path, practice=True).status().halted
+    assert KillSwitch(tmp_path).status().halted
