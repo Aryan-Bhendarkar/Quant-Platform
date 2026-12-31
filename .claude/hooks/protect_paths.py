@@ -31,6 +31,9 @@ PROTECTED_PREFIXES = (
 PROTECTED_FILES = (
     "docs/research/trial_ledger.csv",
     ".claude/settings.json",
+    # the position limits and the disaster stop: rules as much as `qp.risk` is
+    "src/qp/decision/limits.py",
+    "src/qp/decision/stops.py",
 )
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 SHELL_TOOLS = {"Bash", "PowerShell"}

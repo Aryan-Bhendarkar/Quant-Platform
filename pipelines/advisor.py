@@ -2,9 +2,8 @@
 
 It writes what it would buy or avoid and what to research next, and keeps every pick with its
 date. It places no orders and feeds no strategy. It reads no prices: `score` is a pure function,
-and feeding it live prices needs the owner-mode change in
-docs/proposals/2026-12-30-advisor-scoring.md. Its scores describe 2025-and-later prices, so they
-are for the owner, not for research.
+and `pipelines.advisor_score` feeds it live ones. Its scores describe 2025-and-later prices, so
+they are for the owner, not for research.
 
 The model knows the past, so only forward results mean anything: a pick is entered at the open of
 the first session after the day it was made.

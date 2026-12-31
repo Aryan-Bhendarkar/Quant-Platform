@@ -42,6 +42,8 @@ UNCAPPED = (
     "src/qp/data/universe_membership.py",
     "pipelines/daily.py",
     "pipelines/steps.py",
+    # Scores the advisor's picks on live prices (proposal 2026-12-30); hands out no price or return.
+    "pipelines/advisor_score.py",
     # News ingestion (ADR 0018): imports data helpers (calendar, nse_web), reads no prices.
     "src/qp/data/announcements.py",
     "src/qp/data/regulator_feeds.py",

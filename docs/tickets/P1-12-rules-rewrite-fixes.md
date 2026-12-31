@@ -53,7 +53,7 @@ only, so check each fix against the code first and record any disagreement inste
       It trusts the caller to name the journal the order system will keep, so build order step 4 must
       take the switch folder and the journal path from the same source as the `Oms`, never from typed
       input. No command calls it yet. A first write that fails uses up the start (it fails safe).
-- [ ] PR F, fences: add `src/qp/decision/limits.py` and `stops.py` to the protected list (hook,
+- [x] PR F, fences: add `src/qp/decision/limits.py` and `stops.py` to the protected list (hook,
       CODEOWNERS, tests); apply `docs/proposals/2026-12-30-advisor-scoring.md`
 - [ ] `scripts\windows\check.ps1` passes on every pull request
 

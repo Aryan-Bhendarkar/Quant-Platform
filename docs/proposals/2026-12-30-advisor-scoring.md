@@ -17,3 +17,5 @@ may read them, so without this change the picks are logged and never scored.
 so the research agent must not be given `reports/advisor/` (see the self-improving plan).
 
 **Until then** nothing is lost: every pick and its date is stored, and scores can be computed later.
+
+**Applied** in P1-12 PR F (owner mode).

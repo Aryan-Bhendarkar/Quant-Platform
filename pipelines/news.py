@@ -16,7 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from pipelines import advisor
+from pipelines import advisor, advisor_score
 from qp.data import announcements, nse_web, regulator_feeds
 from qp.data.calendar import IST
 from qp.llm import claude, news
@@ -174,6 +174,9 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
             too_late=age() > LATEST_ADVICE_SECONDS, runner=runner,
         )  # fmt: skip
 
+    def scoring(_: announcements.NewsStore, __: float) -> str:
+        return advisor_score.run(data_dir)
+
     def job(*, only_if_stale: bool = False) -> str:
         deadline = clock() + BUDGET_SECONDS
         troubles: list[str] = []
@@ -191,7 +194,7 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
                     *((name, feed(name)) for name in regulator_feeds.FEEDS),
                     ("read", read),
                     ("research", research),
-                    *((("advisor", opinion),) if advise else ()),
+                    *((("advisor", opinion), ("advisor_score", scoring)) if advise else ()),
                 )
                 for name, part in steps:
                     try:

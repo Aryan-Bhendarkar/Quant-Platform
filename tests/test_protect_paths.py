@@ -33,6 +33,8 @@ def run_hook(event: dict[str, object], owner: bool = False) -> int:
     "path",
     [
         "src/qp/risk/gate.py",
+        "src/qp/decision/limits.py",
+        "src/qp/decision/stops.py",
         "src/qp/validation/costs.py",
         "config/risk_limits.yaml",
         "docs/research/trial_ledger.csv",
@@ -130,3 +132,17 @@ def test_blocks_risky_powershell(command: str) -> None:
 )
 def test_allows_normal_powershell(command: str) -> None:
     assert run_hook({"tool_name": "PowerShell", "tool_input": {"command": command}}) == 0
+
+
+def test_the_rest_of_the_decision_engine_is_not_protected() -> None:
+    path = str(ROOT / "src/qp/decision/portfolio.py")
+    assert run_hook({"tool_name": "Write", "tool_input": {"file_path": path}}) == 0
+
+
+@pytest.mark.parametrize("name", ["limits", "stops"])
+def test_the_shell_and_the_code_owners_cover_the_two_rule_files(name: str) -> None:
+    path = f"src/qp/decision/{name}.py"
+    event = {"tool_name": "Bash", "tool_input": {"command": f"rm {path}"}}
+    assert run_hook(event) == BLOCKED
+    owners = (ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8").split()
+    assert f"/{path}" in owners
