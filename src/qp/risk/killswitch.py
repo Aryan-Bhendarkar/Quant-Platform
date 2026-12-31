@@ -51,7 +51,7 @@ LOCK_TIMEOUT = 30
 MARKER = ".marker"
 FIRST_START = "first_start"
 # the journal's tables (`qp.execution.journal`): a row in any of them is a history
-JOURNAL_HISTORY = ("oms_events", "oms_orders", "oms_sessions")
+JOURNAL_HISTORY = ("oms_events", "oms_orders", "oms_sessions", "oms_stops")
 # waits between tries to replace or remove a file another process still has open
 RETRY_SECONDS = (0.05, 0.1, 0.2, 0.4)
 
@@ -286,6 +286,8 @@ def _valid(state: Any, practice: bool) -> bool:
 def _check_no_history(journal: Path) -> None:
     """Refuse a first start over a journal that holds, or may hold, anything."""
     if not journal.exists():
+        if journal.with_name(journal.name + ".wal").exists():
+            raise RestartRefused("the journal is gone but its write-ahead log is not")
         return
     try:
         with duckdb.connect(str(journal), read_only=True) as con:
@@ -294,6 +296,9 @@ def _check_no_history(journal: Path) -> None:
                 query = f"select 1 from {table} limit 1"  # noqa: S608 - a name from our own list
                 if table in held and con.execute(query).fetchone():
                     raise RestartRefused(f"the journal already has rows in {table}")
+            seen = "select 1 from oms_meta where key = 'restarts_seen'"
+            if "oms_meta" in held and con.execute(seen).fetchone():
+                raise RestartRefused("the journal has seen a restart")
     except duckdb.Error as error:
         raise RestartRefused(f"the journal cannot be read: {error}") from error
 
@@ -499,6 +504,9 @@ class KillSwitch:
                 "at": now.isoformat(),
                 "reason": "",
                 "human": human.strip(),
+                # a wrong path reads as no history, so the record says which was looked at
+                "journal": str(journal.resolve()),
+                "journal_existed": journal.exists(),
             }
             self._write(
                 {

@@ -501,8 +501,11 @@ def test_restart_when_not_halted_is_refused(tmp_path: Path) -> None:
 
 def test_there_is_no_other_way_to_clear() -> None:
     public = {name for name in vars(KillSwitch) if not name.startswith("_")}
-    # `restart_practice` refuses unless the switch was made for practice; `restarts` only reads
-    assert public == {"status", "trip", "observe", "restart", "restarts", "restart_practice"}
+    # `restart_practice` refuses unless the switch was made for practice; `restarts` only reads;
+    # `first_start` (rules rewrite, fix 14) refuses unless the switch was never used
+    assert public == {
+        "status", "trip", "observe", "restart", "restarts", "restart_practice", "first_start",
+    }  # fmt: skip
 
 
 def test_times_must_be_aware(tmp_path: Path) -> None:
@@ -721,7 +724,11 @@ def _journal(folder: Path, table: str | None = None) -> Path:
     path = folder / "state.duckdb"
     journal = Journal(path)
     journal.put("initial_cash", "1000000")
-    if table == "events":
+    if table == "stops":
+        journal.replace_stops({"S": (1, 1.0, Decimal(1))})
+    elif table == "restarts":
+        journal.put("restarts_seen", "[]")
+    elif table == "events":
         journal.add_event("fill", {})
     elif table == "sessions":
         journal.save_session(date(2026, 12, 1), {})
@@ -748,7 +755,9 @@ def test_a_first_start_runs_a_new_switch_and_is_recorded(tmp_path: Path, journal
     assert [(e["kind"], e["human"]) for e in state["events"]] == [("first_start", "Aryan")]
 
 
-@pytest.mark.parametrize("table", ["events", "orders", "sessions", "unreadable"])
+@pytest.mark.parametrize(
+    "table", ["events", "orders", "sessions", "stops", "restarts", "unreadable"]
+)
 def test_a_first_start_is_refused_over_a_history(tmp_path: Path, table: str) -> None:
     switch = KillSwitch(tmp_path / "kill")
     if table == "unreadable":
@@ -825,3 +834,19 @@ def test_a_practice_first_start_stays_practice(tmp_path: Path) -> None:
     KillSwitch(tmp_path, practice=True).first_start("Aryan", tmp_path / "none.duckdb", now=NOW)
     assert not KillSwitch(tmp_path, practice=True).status().halted
     assert KillSwitch(tmp_path).status().halted
+
+
+def test_a_first_start_is_refused_over_a_lost_journal_s_log(tmp_path: Path) -> None:
+    (tmp_path / "state.duckdb.wal").write_bytes(b"x")
+    switch = KillSwitch(tmp_path / "kill")
+    with pytest.raises(RestartRefused, match="journal"):
+        switch.first_start("Aryan", tmp_path / "state.duckdb", now=NOW)
+    assert switch.status().halted
+
+
+def test_the_first_start_records_which_journal_it_looked_at(tmp_path: Path) -> None:
+    switch = KillSwitch(tmp_path)
+    switch.first_start("Aryan", tmp_path / "none.duckdb", now=NOW)
+    (event,) = json.loads(switch.path.read_text(encoding="utf-8"))["events"]
+    assert event["journal"] == str((tmp_path / "none.duckdb").resolve())
+    assert event["journal_existed"] is False
