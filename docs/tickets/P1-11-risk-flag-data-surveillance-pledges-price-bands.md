@@ -13,7 +13,7 @@ Feed the risk engine the exclusions that prevent avoidable losses.
 ## Acceptance criteria
 
 - [x] Parse daily `REG_IND` files: GSM stage, ASM (short/long term), ESM, the encumbrance >50% mark (no pledge percentage), IBC flags per security, Status != A, point-in-time (`qp.data.risk_flags`; one day held, 2026-12-08)
-- [ ] Price band changes and BE/BZ series flags, point-in-time (BE/BZ/SM/ST/SZ series flags done from REG_IND; price BANDS not held: gap, needs the NSE price-band file)
+- [ ] Price band changes and BE/BZ series flags, point-in-time (BE/BZ/SM/ST/SZ series flags done from REG_IND. Price bands captured by the daily run from 2026-12-31 (`qp.data.price_bands`); no earlier history, and nothing passes them to orders yet)
 - [ ] (GAP: no board-meeting data held; needs NSE forthcoming-board-meetings file) Results calendar (board meetings) to build a 'results within N days' flag
 - [x] Flags exposed to the risk engine as read-only inputs through one entry point, `flagged_symbols`, whose `asof` is the trade date, not the decision date (`flags_at` is for reporting: a symbol absent from it is not proof of clear). It raises `FlagsUnavailable` when unknown: no snapshot, or the previous NSE session's missing; `UnknownSymbols` for a requested symbol absent from the snapshot; `UnknownFlags` for a flag name the snapshot did not carry. The risk rules themselves are a proposal for the protected `risk` module
 - [x] Reading fails closed: every known column, `Status`, `Symbol` and `Series` required; duplicate headers and non-empty filler columns are errors; a blank cell is "unknown" and counts as flagged; `load` rejects rows and snapshots from different builds
