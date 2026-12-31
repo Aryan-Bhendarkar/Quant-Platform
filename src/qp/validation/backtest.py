@@ -643,6 +643,23 @@ class _Book:
 Order = tuple[str, int, str]  # (key, signed quantity, reason)
 
 
+def with_stuck(
+    names: list[str], matrix: list[list[float]], stuck: Mapping[str, float]
+) -> tuple[list[str], list[list[float]]]:
+    """`matrix` with each name in `stuck` (key to variance) moving exactly as the equal-weighted
+    portfolio of the others does, at its own volatility. That is a real return series, so the
+    result stays a covariance matrix; giving it correlation 1 with every name would not."""
+    live = [i for i, k in enumerate(names) if k not in stuck]
+    real = [[matrix[i][j] for j in live] for i in live]
+    with_all = [sum(row) / len(live) for row in real]  # each name against the portfolio
+    spread = math.sqrt(max(sum(with_all) / len(live), 0.0)) if live else 0.0
+    loading = [c / spread if spread > 0 else 0.0 for c in with_all]
+    scale = [math.sqrt(v) for v in stuck.values()]
+    rows = [[*row, *(sd * load for sd in scale)] for row, load in zip(real, loading, strict=True)]
+    rows += [[*(sd * load for load in loading), *(sd * other for other in scale)] for sd in scale]
+    return [*(names[i] for i in live), *stuck], rows
+
+
 class _Decider:
     """Asks the strategy, keeps the build plan and turns it into gated orders for the next open."""
 
@@ -890,19 +907,10 @@ class _Decider:
         self.variance.update(
             {k: rows[i][i] for i, k in enumerate(names) if k not in self.book.stuck}
         )
-        # a stuck holding keeps its last volatility, correlated in full: its missing days would
-        # otherwise take the others' returns and shrink the estimate away
-        names = list(names)
-        for key in (k for k in keys if k in self.book.stuck and k in self.variance):
-            if key not in names:
-                names.append(key)
-                for row in rows:
-                    row.append(0.0)
-                rows.append([0.0] * len(names))
-            at = names.index(key)
-            for i in range(len(names)):
-                other = self.variance[key] if i == at else rows[i][i]
-                rows[at][i] = rows[i][at] = math.sqrt(self.variance[key] * other)
+        # a stuck holding keeps its last volatility: its missing days would otherwise take the
+        # others' returns and shrink the estimate away
+        held = {k: self.variance[k] for k in keys if k in self.book.stuck and k in self.variance}
+        names, rows = with_stuck(list(names), rows, held)
         symbols = tuple(self._symbol(k, day) for k in names)
         return gate.Covariance(day, symbols, tuple(tuple(row) for row in rows))
 

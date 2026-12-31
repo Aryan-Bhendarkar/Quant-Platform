@@ -955,3 +955,25 @@ def test_a_long_stuck_holding_keeps_its_last_volatility_estimate() -> None:
     on = after.symbols.index(ON)
     was = before.symbols.index(ON)
     assert after.matrix[on][on] == pytest.approx(before.matrix[was][was])
+
+
+@given(st.integers(0, 2**32 - 1), st.integers(1, 6), st.integers(1, 3))
+def test_adding_stuck_names_keeps_the_covariance_valid(seed: int, n: int, stuck: int) -> None:
+    """The gate refuses every buy on a matrix that is not positive semi-definite."""
+    rng = np.random.default_rng(seed)
+    returns = rng.normal(0.0, 0.02, (60, n)) + rng.normal(0.0, 0.015, (60, 1))
+    matrix = (returns.T @ returns / 60 * 252).tolist()
+    names = [f"N{i}" for i in range(n)]
+    held = {f"S{i}": 0.3 * (i + 1) for i in range(stuck)}
+    keys, rows = bt.with_stuck(names, matrix, held)
+    assert keys == [*names, *held]
+    assert np.linalg.eigvalsh(np.array(rows)).min() > -1e-9
+    for i, key in enumerate(keys):
+        assert rows[i][i] == pytest.approx(held.get(key, matrix[i][i] if i < n else 0.0))
+    assert all(rows[i][j] >= 0 for i in range(n) for j in range(n, len(keys)) if min(matrix[i]) > 0)
+
+
+def test_a_stuck_name_replaces_its_own_shrunk_estimate() -> None:
+    keys, rows = bt.with_stuck(["A", "S"], [[0.04, 0.0], [0.0, 1e-6]], {"S": 0.09})
+    assert keys == ["A", "S"]
+    assert np.array(rows) == pytest.approx(np.array([[0.04, 0.06], [0.06, 0.09]]))
