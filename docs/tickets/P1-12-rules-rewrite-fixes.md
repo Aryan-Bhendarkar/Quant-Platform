@@ -1,7 +1,7 @@
 # P1-12: Build the rules rewrite (fixes 1 to 15)
 
 - Phase: 1
-- Status: in progress
+- Status: review
 - Depends on: P1-05, P1-08, P1-09
 - protected: owner-mode
 - Spec: docs/research/rules-rewrite-2026-12-29.md (the fix numbers below are its numbers)
@@ -55,7 +55,7 @@ only, so check each fix against the code first and record any disagreement inste
       input. No command calls it yet. A first write that fails uses up the start (it fails safe).
 - [x] PR F, fences: add `src/qp/decision/limits.py` and `stops.py` to the protected list (hook,
       CODEOWNERS, tests); apply `docs/proposals/2026-12-30-advisor-scoring.md`
-- [ ] `scripts\windows\check.ps1` passes on every pull request
+- [x] `scripts\windows\check.ps1` passes on every pull request
 
 ## Not in this ticket
 

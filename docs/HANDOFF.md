@@ -65,6 +65,14 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
+- 2026-12-31: **P1-12 built, waiting on the owner's review and merge** (nine stacked PRs, merge in
+  this order: #65, #68, #69, #70, #71, #72, #74, #75, #76, then this record). Each code PR carries
+  the verifier's and the risk reviewer's sign-off. Owner decision (ADR 0027): unchecked closing
+  prices alert and are retried, with no halt; after 5 trading days buys stop and nothing is sold.
+  **Before January's NSE files are filed:** fix how the advisor scorer dates its action coverage
+  (#76, known limits), and file the 2026 and 2027 corporate-actions files together. **For build
+  order step 4:** call `KillSwitch.first_start` with paths taken from the same source as the `Oms`,
+  and supply `unchecked_sessions`, `merged`, `ex_dates` and `bands` to the order system.
 - 2026-12-30 (later): imported the real Nifty Total Market list (750 symbols, fetched once through
   `nse_web`). Sector coverage is 56-89% for 2005-2019, 92% in 2020, 95-99% for 2021-2024; the rules
   need 95%, and 313 of 705 companies in the universe have no label. Owner decisions: paper at
