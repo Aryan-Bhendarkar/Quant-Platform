@@ -27,6 +27,9 @@ PROTECTED_PREFIXES = (
     "src/qp/validation/",
     "config/",
     ".claude/hooks/",
+    # a package of the same name would be imported instead of the protected file
+    "src/qp/decision/limits/",
+    "src/qp/decision/stops/",
 )
 PROTECTED_FILES = (
     "docs/research/trial_ledger.csv",
@@ -44,6 +47,10 @@ SHELL_WRITE_PATTERN = re.compile(
     r"\b(sc|ac|ri|del|erase|ren|ni|copy|move)\b)",
     re.IGNORECASE,
 )
+# the folder itself, a glob in it, or one of the two rule files named after a `cd` into it
+DECISION_PATTERN = re.compile(
+    r"src/qp/decision(/?($|[\s'\";|&)])|/\S*\*|.*\b(limits|stops)\.py)", re.DOTALL
+)
 ENV_FILE_PATTERN = re.compile(r"(^|[\s/'\"=])\.env(\.[\w.-]+)?($|[\s'\";|&)])")
 
 
@@ -58,6 +65,8 @@ def relative(path: str, root: str) -> str:
     r = root.replace("\\", "/").rstrip("/").lower() + "/"
     if p.startswith(r):
         p = p[len(r):]
+    # Windows opens `x.py.`, `x.py ` and `x.py::$DATA` as `x.py`
+    p = re.sub(r"(?<=[^./ ])[ .]+$", "", p.split("::$")[0])
     p = str(PurePosixPath(p))
     while p.startswith("./"):
         p = p[2:]
@@ -98,6 +107,8 @@ def check_shell(command: str) -> None:
     for target in targets:
         if target.rstrip("/") in command:
             block(f"shell command may write to protected path '{target}'")
+    if DECISION_PATTERN.search(command):
+        block("shell command may write to the protected files in src/qp/decision")
 
 
 def main() -> None:

@@ -152,9 +152,9 @@ def _absolute(node: ast.ImportFrom, path: str) -> str:
 
 
 def _guarded(module: str) -> bool:
-    # pipelines.paper reads recent closes, so research code may not name it either
+    # these pipelines read recent prices, so research code may not name them either
     return (
-        module in ("qp.data", "pipelines.paper")
+        module in ("qp.data", "pipelines.paper", "pipelines.news", "pipelines.advisor_score")
         or module.startswith("qp.data.")
         or module in ALLOWED
     )
@@ -193,6 +193,7 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
             found.append("__import__")
         elif isinstance(node, ast.Constant) and node.value in (
             "prices_daily",
+            "scores.csv",  # the advisor's returns on holdout prices: for the owner only
             "QP_CONFIG_DIR",
             "PYTEST_CURRENT_TEST",
         ):
@@ -253,6 +254,12 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "from pipelines.paper import close_check",
         "from pipelines import paper",
         "import pipelines.paper as paper",
+        "from pipelines import advisor_score",
+        "from pipelines.advisor_score import run",
+        "import pipelines.advisor_score as scoring",
+        "from pipelines import news",
+        "from pipelines.news import news_job",
+        'open(folder / "scores.csv")',
     ],
 )
 def test_the_bypass_check_catches(source: str) -> None:

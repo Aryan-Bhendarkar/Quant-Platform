@@ -53,7 +53,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 - P2-03 FastAPI service, started on demand, reading state.duckdb read-only
 - P2-04 Web app: Command Center, Signals & Decisions, Risk Console, Tear Sheet first; then the other 9 screens
 - P2-05 Telegram: daily summary and alerts pushed by the run (a /kill listener comes with the server)
-- P2-06 Drift monitor: paper vs backtest re-run, implementation shortfall, cost drift, prediction drift. Must also enforce `paper_gate` (`config/validation.yaml`): the 2% tracking test before tax with after-tax beside it (rules rewrite, fix 15), and the override count in which a logged restart is exempt but a manual halt is not
+- P2-06 Drift monitor: paper vs backtest re-run, implementation shortfall, cost drift, prediction drift. Must also enforce `paper_gate` (`config/validation.yaml`): the 2% tracking test before tax with after-tax beside it (rules rewrite, fix 15), and the override count in which a logged restart and the kill-switch drill are exempt but any other manual halt is not (that exemption list is our reading, not yet confirmed by the owner)
 - P2-07 healthchecks.io missed-run alert and weekly backup of data and state to Windows
 - P2-08 Weekly research loop running headless (scripts/research/weekly_research.sh)
 - P2-09 Mode agent: tray icon + `qp mode` + Telegram /eco /normal; detects Away/Present/Eco (power, session, market hours); starts in < 1 s, ~0 RAM

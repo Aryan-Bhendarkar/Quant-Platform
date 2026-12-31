@@ -3,38 +3,48 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+import os
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import polars as pl
 import pytest
 
 from pipelines import advisor, advisor_score
+from pipelines.news import news_job
 from qp.data import corporate_actions
+from qp.data.calendar import IST
 from qp.data.store import SCHEMA
+from qp.llm import claude
+from qp.validation.holdout import HoldoutError
 
 DAYS = [date(2026, 12, 14) + timedelta(days=i) for i in range(4)]  # Mon..Thu
 
 
-def store(data: Path, paths: dict[str, list[float]]) -> None:
+def store(data: Path, paths: dict[str, list[float]], series: str = "EQ") -> None:
     """A price store with one flat bar a day: open = close."""
     rows = [(s, d, p) for s, path in paths.items() for d, p in zip(DAYS, path, strict=True)]
     frame = pl.DataFrame({n: pl.Series(n, [None] * len(rows), t) for n, t in SCHEMA.items()})
     frame = frame.with_columns(
         pl.Series("date", [d for _, d, _ in rows], pl.Date),
         pl.Series("symbol", [s for s, _, _ in rows], pl.String),
-        pl.lit("EQ").alias("series"),
+        pl.lit(series).alias("series"),
         *(pl.Series(n, [p for *_, p in rows], pl.Float64).alias(n) for n in
           ("open", "high", "low", "close")),
         pl.lit(1000, SCHEMA["volume"]).alias("volume"),
     )  # fmt: skip
     target = data / "prices_daily" / "year=2026" / "prices.parquet"
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():  # a second series goes in the same file
+        frame = pl.concat([pl.read_parquet(target), frame])
     frame.write_parquet(target)
 
 
-def actions(data: Path, *splits: tuple[str, date, float]) -> None:
+def actions(
+    data: Path, *splits: tuple[str, date, float], built: date = DAYS[-1], demerger: str = ""
+) -> None:
     rows = [
         {
             **dict.fromkeys(corporate_actions.ACTION_SCHEMA),
@@ -43,8 +53,18 @@ def actions(data: Path, *splits: tuple[str, date, float]) -> None:
         }
         for s, d, f in splits
     ]  # fmt: skip
+    if demerger:
+        rows.append(
+            {
+                **dict.fromkeys(corporate_actions.ACTION_SCHEMA),
+                "symbol": demerger, "series": "EQ", "kind": corporate_actions.DEMERGER,
+                "ex_date": DAYS[2], "status": corporate_actions.LISTED, "as_of": DAYS[0],
+            }
+        )  # fmt: skip
     frame = pl.DataFrame(rows, schema=corporate_actions.ACTION_SCHEMA)
-    corporate_actions.write_actions(frame, data)
+    file = corporate_actions.write_actions(frame, data)
+    stamp = datetime(built.year, built.month, built.day, 20, tzinfo=IST).timestamp()
+    os.utime(file, (stamp, stamp))
 
 
 def picked(data: Path, day: date = DAYS[0], **pick: Any) -> None:
@@ -93,3 +113,115 @@ def test_missing_actions_stop_the_scoring(tmp_path: Path) -> None:
     with pytest.raises(corporate_actions.ActionsError):
         advisor_score.run(tmp_path)
     assert not (advisor.folder(tmp_path) / "scores.csv").exists()
+
+
+def statuses(data: Path) -> list[str]:
+    return [row["status"] for row in scores(data)]
+
+
+def test_a_demerger_is_not_scored_as_a_fall(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
+    actions(tmp_path, demerger="AAA")
+    picked(tmp_path)
+    advisor_score.run(tmp_path)
+    assert statuses(tmp_path) == ["corporate_action"]
+    assert scores(tmp_path)[0]["score"] is None
+
+
+def test_a_window_newer_than_the_actions_table_is_not_scored(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
+    actions(tmp_path, built=DAYS[1])
+    picked(tmp_path)
+    assert advisor_score.run(tmp_path) == "0 pick(s) scored; 1 awaiting `qp data actions`"
+    assert statuses(tmp_path) == ["actions_out_of_date"]
+
+
+def test_an_actions_table_of_an_older_format_stops_the_scoring(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [10.0] * 4, **FLAT})
+    (tmp_path / "reference").mkdir()
+    pl.DataFrame(schema=corporate_actions.ACTION_SCHEMA).write_parquet(
+        tmp_path / "reference" / corporate_actions.TABLE_NAME
+    )
+    picked(tmp_path)
+    with pytest.raises(corporate_actions.ActionsError):
+        advisor_score.run(tmp_path)
+
+
+def test_other_series_are_not_mixed_in(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 110.0, 110.0], **FLAT})
+    store(tmp_path, {"AAA": [1.0, 1.0, 1.0, 1.0]}, series="BL")
+    actions(tmp_path)
+    picked(tmp_path)
+    advisor_score.run(tmp_path)
+    assert scores(tmp_path)[0]["pick_return"] == pytest.approx(0.10)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"picks": None},
+        {"symbols": None},
+        {"symbols": [1, 2]},
+        {"picks": [{"symbol": "AAA", "stance": "buy", "confidence": 0.5}]},
+        {"picks": [{"symbol": "AAA", "stance": "buy", "horizon_sessions": 0, "confidence": 1}]},
+    ],
+)
+def test_a_badly_shaped_report_is_named_not_fatal(tmp_path: Path, body: dict[str, Any]) -> None:
+    store(tmp_path, {"AAA": [10.0] * 4, **FLAT})
+    actions(tmp_path)
+    picked(tmp_path)
+    good = {"date": "2026-12-13", "symbols": ["AAA"], "picks": []}
+    path = advisor.folder(tmp_path) / "2026-12-13.json"
+    path.write_text(json.dumps(good | body), encoding="utf-8")
+    assert advisor_score.run(tmp_path) == "1 pick(s) scored; 1 unreadable report(s)"
+
+
+def test_a_zero_price_is_a_missing_price(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 0.0, 100.0, 100.0], **FLAT})
+    actions(tmp_path)
+    picked(tmp_path)
+    advisor_score.run(tmp_path)
+    assert statuses(tmp_path) == ["missing_price"]
+
+
+@pytest.mark.leakage
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from pipelines import advisor_score\nadvisor_score.run(data)",
+        "from pipelines.news import news_job\n"
+        "news_job(data, latest=None, symbols=None, advise=True)",
+    ],
+)
+def test_research_code_cannot_have_the_picks_scored(tmp_path: Path, source: str) -> None:
+    code = compile(source, str(tmp_path / "research" / "look.py"), "exec")
+    with pytest.raises(HoldoutError):
+        exec(code, {"data": tmp_path})  # noqa: S102
+
+
+def test_the_news_job_scores_the_picks_and_records_only_a_count(tmp_path: Path) -> None:
+    def no_model(*_: Any, **__: Any) -> Any:
+        raise claude.ClaudeError("off")
+
+    class NoFilings:
+        def get_json(self, url: str) -> list[dict[str, Any]]:
+            return []
+
+    store(tmp_path, {"AAA": [90.0, 100.0, 110.0, 110.0], **FLAT})
+    actions(tmp_path)
+    picked(tmp_path)
+    news_job(
+        tmp_path,
+        latest=lambda: DAYS[-1],
+        symbols=lambda _: ["AAA", "BBB", "CCC"],
+        transport=NoFilings,
+        now=lambda: datetime(2026, 12, 18, 7, 30, tzinfo=IST),
+        runner=no_model,
+        feed_get=lambda _: b'<?xml version="1.0"?><rss version="2.0"><channel/></rss>',
+        advise=True,
+    )()
+    assert statuses(tmp_path) == ["scored"]
+    with duckdb.connect(str(tmp_path / "state.duckdb"), read_only=True) as con:
+        rows = [str(row) for row in con.execute("select * from news_runs").fetchall()]
+    (line,) = [row for row in rows if "advisor_score" in row]
+    assert "advisor_score: 1 pick(s) scored" in line

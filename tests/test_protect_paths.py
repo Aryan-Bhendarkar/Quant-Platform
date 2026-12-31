@@ -146,3 +146,37 @@ def test_the_shell_and_the_code_owners_cover_the_two_rule_files(name: str) -> No
     assert run_hook(event) == BLOCKED
     owners = (ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8").split()
     assert f"/{path}" in owners
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/qp/decision/limits/__init__.py",  # a package would shadow limits.py
+        "src/qp/decision/stops/__init__.py",
+        "src/qp/decision/limits.py.",
+        "src/qp/decision/limits.py ",
+        "src/qp/decision/stops.py::$DATA",
+    ],
+)
+def test_the_two_rule_files_cannot_be_reached_sideways(path: str) -> None:
+    event = {"tool_name": "Write", "tool_input": {"file_path": str(ROOT / path)}}
+    assert run_hook(event) == BLOCKED
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd src/qp/decision && rm limits.py",
+        "rm src/qp/decision/*.py",
+        "rm -rf src/qp/decision",
+        "git restore src/qp/decision/",
+        "git checkout main -- src/qp/decision",
+    ],
+)
+def test_a_command_on_the_decision_folder_is_blocked(command: str) -> None:
+    assert run_hook({"tool_name": "Bash", "tool_input": {"command": command}}) == BLOCKED
+
+
+def test_a_command_on_another_decision_file_is_allowed() -> None:
+    command = "cp src/qp/decision/portfolio.py /tmp/x.py"
+    assert run_hook({"tool_name": "Bash", "tool_input": {"command": command}}) == 0

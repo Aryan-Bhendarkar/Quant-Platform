@@ -20,6 +20,7 @@ from pipelines import advisor, advisor_score
 from qp.data import announcements, nse_web, regulator_feeds
 from qp.data.calendar import IST
 from qp.llm import claude, news
+from qp.validation.guard import require_operational
 
 log = logging.getLogger("qp.daily")
 
@@ -54,6 +55,8 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     advise: bool = False,
     run_age: Callable[[], float] | None = None,
 ) -> Callable[..., str]:
+    if advise:  # advising also scores the picks on recent prices (CLAUDE.md rule 5)
+        require_operational("news_job")
     built = time.monotonic()  # the job is built as the daily run starts
     age = run_age or (lambda: time.monotonic() - built)
 
