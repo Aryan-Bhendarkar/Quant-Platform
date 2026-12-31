@@ -1,7 +1,7 @@
 """NSE's daily price band list (P1-11 gap): parsed strictly, fetched once, read point-in-time."""
 
 import hashlib
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -70,6 +70,14 @@ def test_a_short_file_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         price_bands.read(write(tmp_path / "f.csv", HEADER + BODY))
 
 
+def held(data_dir: Path, day: date, band: str, got: datetime) -> None:
+    price_bands.fetch(Fake(HEADER + f"AAA,EQ,A,{band},-\n"), data_dir, day, now=got)
+
+
+def evening(day: date) -> datetime:
+    return datetime(day.year, day.month, day.day, 14, 0, tzinfo=UTC)  # 19:30 IST
+
+
 def test_a_session_is_asked_for_once(tmp_path: Path) -> None:
     fake = Fake(HEADER + BODY)
     first = price_bands.fetch(fake, tmp_path, date(2026, 12, 30))
@@ -85,10 +93,18 @@ def test_a_bad_download_is_not_cached(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("sec_list_*"))
 
 
-def test_load_never_reads_a_later_or_stale_file(tmp_path: Path) -> None:
-    for day, band in ((date(2026, 12, 23), "10"), (date(2026, 12, 30), "5")):
-        price_bands.fetch(Fake(HEADER + f"AAA,EQ,A,{band},-\n"), tmp_path, day)
-    assert price_bands.load(tmp_path, date(2026, 12, 29)) == {"AAA": Decimal("0.10")}
-    assert price_bands.load(tmp_path, date(2026, 12, 31)) == {"AAA": Decimal("0.05")}
-    assert price_bands.load(tmp_path, date(2026, 12, 22)) == {}
+def test_a_list_is_usable_only_after_its_day_and_the_day_we_got_it(tmp_path: Path) -> None:
+    held(tmp_path, date(2026, 12, 23), "10", evening(date(2026, 12, 23)))
+    held(tmp_path, date(2026, 12, 29), "5", evening(date(2026, 12, 31)))  # fetched late
+    ten, five = {"AAA": Decimal("0.10")}, {"AAA": Decimal("0.05")}
+    assert price_bands.load(tmp_path, date(2026, 12, 23)) == {}
+    assert price_bands.load(tmp_path, date(2026, 12, 24)) == ten
+    assert price_bands.load(tmp_path, date(2026, 12, 30)) == ten
+    assert price_bands.load(tmp_path, date(2026, 12, 31)) == {}  # 8 days old, the other too new
+    assert price_bands.load(tmp_path, date(2027, 1, 1)) == five
     assert price_bands.load(tmp_path, date(2027, 2, 1)) == {}
+
+
+def test_a_file_with_no_record_of_when_we_got_it_is_not_used(tmp_path: Path) -> None:
+    write(tmp_path / "raw" / "nse" / "sec_list_23122026.csv", HEADER + BODY)
+    assert price_bands.load(tmp_path, date(2026, 12, 24)) == {}

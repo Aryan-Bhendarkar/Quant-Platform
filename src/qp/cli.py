@@ -820,7 +820,7 @@ def daily(
             latest=lambda: latest,
             symbols=lambda day: daily_symbols(Path(data_dir), allowed_etfs(), on_or_before=day),
             advise=True,
-            bands=True,
+            previous_session=calendar.previous_session,
         ),
     )
     outcome = run_daily(context)

@@ -1,23 +1,26 @@
 """NSE's daily price band list (the gap left open in P1-11).
 
 `sec_list_DDMMYYYY.csv` gives each security's band in per cent, or "No Band" (stocks with
-derivatives, whose dynamic band this file does not state). Only main-board series with a numeric
-band are returned: an absent name means "unknown", and order pricing treats it as such.
+derivatives, whose dynamic band this file does not state, and most ETFs). Only main-board series
+with a numeric band are returned: an absent name means "unknown", and order pricing treats it as
+such.
 
-Which session a file first applies to is unverified, so `load` uses the newest file dated on or
-before the day asked about, and nothing older than `MAX_AGE_DAYS`. History starts with the first
-file captured: there are no earlier bands.
+Which session a file first applies to is unverified, so `load` gives a file to a day only if
+both the file's date and the day we downloaded it are earlier, the rule `risk_flags` uses: a
+replay then sees what the live run saw. Nothing older than `MAX_AGE_DAYS` is used. History starts
+with the first file captured: there are no earlier bands.
 """
 
 import csv
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from io import StringIO
 from pathlib import Path
 from typing import Final
 
 from qp.data import nse_web
+from qp.data.calendar import IST
 from qp.data.third_party import Transport
 
 URL: Final = "https://nsearchives.nseindia.com/content/equities/{name}"
@@ -66,7 +69,7 @@ def read(path: Path) -> dict[str, Decimal]:
     return out
 
 
-def fetch(transport: Transport, data_dir: Path, day: date) -> Path:
+def fetch(transport: Transport, data_dir: Path, day: date, *, now: datetime | None = None) -> Path:
     """The list dated `day`, from the cache or one paced request (ADR 0017). A file that does
     not read is not kept."""
     name = NAME.format(day=day)
@@ -74,15 +77,35 @@ def fetch(transport: Transport, data_dir: Path, day: date) -> Path:
     def check(partial: Path) -> None:
         read(partial)
 
-    return nse_web.fetch(transport, URL.format(name=name), data_dir, name=name, check=check)
+    url = URL.format(name=name)
+    return nse_web.fetch(transport, url, data_dir, name=name, now=now, check=check)
+
+
+def _retrieved(data_dir: Path) -> dict[str, date]:
+    """File name to the IST day it was first downloaded, from the download manifest."""
+    path = nse_web.manifest_path(data_dir)
+    if not path.exists():
+        return {}
+    days: dict[str, date] = {}
+    try:
+        with path.open(encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if _FILE.fullmatch(row["path"]):
+                    got = datetime.fromisoformat(row["retrieved_at"]).astimezone(IST).date()
+                    days[row["path"]] = min(got, days.get(row["path"], got))
+    except (OSError, ValueError, TypeError, KeyError, csv.Error) as error:
+        raise PriceBandError(f"{path.name} is unreadable: {error}") from error
+    return days
 
 
 def load(data_dir: Path, day: date) -> dict[str, Decimal]:
-    """The bands to use on `day`; empty if no recent enough list is held."""
-    held: list[tuple[date, Path]] = []
-    for path in nse_web.raw_dir(data_dir).glob("sec_list_*.csv"):
-        if match := _FILE.fullmatch(path.name):
-            found = date(int(match[3]), int(match[2]), int(match[1]))
-            if day - timedelta(days=MAX_AGE_DAYS) <= found <= day:
-                held.append((found, path))
-    return read(max(held)[1]) if held else {}
+    """The bands usable on `day`; empty if no recent enough list was held before it."""
+    held: list[tuple[date, str]] = []
+    for name, got in _retrieved(data_dir).items():
+        match = _FILE.fullmatch(name)
+        assert match is not None  # `_retrieved` keeps only these
+        listed = date(int(match[3]), int(match[2]), int(match[1]))
+        usable = max(listed, got) < day and listed >= day - timedelta(days=MAX_AGE_DAYS)
+        if usable and nse_web.cached(data_dir, name):
+            held.append((listed, name))
+    return read(nse_web.raw_dir(data_dir) / max(held)[1]) if held else {}
