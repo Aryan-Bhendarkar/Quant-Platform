@@ -9,7 +9,7 @@ from collections.abc import Collection, Sequence
 from datetime import date
 from pathlib import Path
 
-from qp.data.nse_mcp import NO_CLOSE, close_verification
+from qp.data.nse_mcp import close_verification
 from qp.execution.types import CloseCheck
 from qp.validation.guard import require_operational
 
@@ -33,8 +33,7 @@ def unchecked_sessions(data_dir: Path, sessions: Sequence[date], held: Collectio
     for session in reversed(sessions):
         if not held:
             break
-        found = close_verification(data_dir, session, held).unverified
-        traded = [s for s, why in found.items() if why != NO_CLOSE]
+        traded = close_verification(data_dir, session, held).traded_unverified
         if not traded and close_verification(data_dir, session).asked:
             break
         count += 1

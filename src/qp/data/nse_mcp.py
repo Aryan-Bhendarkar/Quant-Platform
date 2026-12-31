@@ -872,6 +872,11 @@ class CloseVerification:
         """True only if something was asked about and every one of them is verified."""
         return self.asked > 0 and not self.unverified
 
+    @property
+    def traded_unverified(self) -> tuple[str, ...]:
+        """Those with a stored close that is not verified: a name with no close did not trade."""
+        return tuple(s for s, why in self.unverified.items() if why != NO_CLOSE)
+
 
 def close_verification(
     data_dir: Path, session: date, symbols: Collection[str] | None = None
