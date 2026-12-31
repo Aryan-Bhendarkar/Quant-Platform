@@ -1,6 +1,7 @@
 """P0-17: collecting filings, reading them with a locked-down Claude, and never failing the run."""
 
 import ast
+import hashlib
 import json
 import subprocess
 import urllib.error
@@ -565,3 +566,22 @@ def test_a_research_note_is_invisible_before_it_was_computed(tmp_path: Path) -> 
         assert (note["session"], note["points"]) == (SESSION, body["points"])
         assert note["computed_at"] == datetime(2026, 12, 12, 2, 0)  # noqa: DTZ001 (naive UTC)
         assert store.research_as_of(computed, "v2") == []
+
+
+def test_the_band_list_of_the_last_session_is_kept_once(tmp_path: Path) -> None:
+    asked: list[str] = []
+
+    class Bands(Feed):
+        def download(self, url: str, destination: Path) -> tuple[str, int]:
+            asked.append(url)
+            row = "S{},EQ,A LIMITED,20,-\n"
+            body = "Symbol,Series,Security Name,Band,Remarks\n" + "".join(
+                row.format(i) for i in range(1200)
+            )
+            destination.write_bytes(body.encode())
+            return hashlib.sha256(body.encode()).hexdigest(), len(body)
+
+    for _ in range(2):
+        run_step(tmp_path, Bands([entry()]), Claude(), bands=True)
+    assert len(asked) == 1
+    assert asked[0].endswith(f"sec_list_{SESSION:%d%m%Y}.csv")

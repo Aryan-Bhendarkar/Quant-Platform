@@ -44,6 +44,8 @@ UNCAPPED = (
     "pipelines/steps.py",
     # News ingestion (ADR 0018): imports data helpers (calendar, nse_web), reads no prices.
     "src/qp/data/announcements.py",
+    # P1-11: downloads NSE's price band list through nse_web; symbols and bands, no prices.
+    "src/qp/data/price_bands.py",
     "src/qp/data/regulator_feeds.py",
     "pipelines/news.py",
     "src/qp/cli.py",

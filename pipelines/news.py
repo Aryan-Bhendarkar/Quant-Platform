@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from pipelines import advisor
-from qp.data import announcements, nse_web, regulator_feeds
+from qp.data import announcements, nse_web, price_bands, regulator_feeds
 from qp.data.calendar import IST
 from qp.llm import claude, news
 
@@ -53,15 +53,30 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     clock: Callable[[], float] = time.monotonic,
     advise: bool = False,
     run_age: Callable[[], float] | None = None,
+    bands: bool = False,
 ) -> Callable[..., str]:
     built = time.monotonic()  # the job is built as the daily run starts
     age = run_age or (lambda: time.monotonic() - built)
 
-    def collect(store: announcements.NewsStore, _: float) -> str:
+    def ask_nse(request: Callable[[], Any]) -> Any:
+        """One NSE website request: never after a refusal, and a new refusal is remembered."""
         if reason := nse_web.block_reason(data_dir, now()):
             raise announcements.AnnouncementError(
                 f"not asked: {reason} (`qp data nse-clear` to retry)"
             )
+        try:
+            return request()
+        except nse_web.NseBlockedError as error:
+            if warning := nse_web.remember_refusal(data_dir, error, now()):
+                raise nse_web.NseBlockedError(f"{warning} Refusal: {error}") from error
+            raise
+
+    def band_list(_: announcements.NewsStore, __: float) -> str:
+        session = latest()
+        path = ask_nse(lambda: price_bands.fetch(transport(), data_dir, session))
+        return f"{len(price_bands.read(path))} price bands of {session}"
+
+    def collect(store: announcements.NewsStore, _: float) -> str:
         end = now().date()
         through = store.collected_through()
         # start a day early: filings can be made after the last collection
@@ -70,14 +85,11 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
             if through is None
             else max(through - timedelta(days=1), end - timedelta(days=LOOKBACK_DAYS))
         )
-        try:
-            rows = announcements.fetch(
+        rows = ask_nse(
+            lambda: announcements.fetch(
                 transport(), start, end, now=now, keep=data_dir / "raw" / "nse" / "announcements"
             )
-        except nse_web.NseBlockedError as error:
-            if warning := nse_web.remember_refusal(data_dir, error, now()):
-                raise nse_web.NseBlockedError(f"{warning} Refusal: {error}") from error
-            raise
+        )
         added = store.add(rows)
         store.mark_collected(end, now())
         return f"{added} new of {len(rows)} filings {start}..{end}"
@@ -188,6 +200,7 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
                     return ""
                 steps = (
                     ("collect", collect),
+                    *((("bands", band_list),) if bands else ()),
                     *((name, feed(name)) for name in regulator_feeds.FEEDS),
                     ("read", read),
                     ("research", research),
