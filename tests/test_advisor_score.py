@@ -42,8 +42,18 @@ def store(data: Path, paths: dict[str, list[float]], series: str = "EQ") -> None
     frame.write_parquet(target)
 
 
+def _dated(file: Path, day: date) -> None:
+    stamp = datetime(day.year, day.month, day.day, 20, tzinfo=IST).timestamp()
+    os.utime(file, (stamp, stamp))
+
+
 def actions(
-    data: Path, *splits: tuple[str, date, float], built: date = DAYS[-1], demerger: str = ""
+    data: Path,
+    *splits: tuple[str, date, float],
+    built: date = DAYS[-1],
+    demerger: str = "",
+    downloaded: date | None = DAYS[-1],
+    until: date = date(2026, 12, 31),
 ) -> None:
     rows = [
         {
@@ -63,8 +73,13 @@ def actions(
         )  # fmt: skip
     frame = pl.DataFrame(rows, schema=corporate_actions.ACTION_SCHEMA)
     file = corporate_actions.write_actions(frame, data)
-    stamp = datetime(built.year, built.month, built.day, 20, tzinfo=IST).timestamp()
-    os.utime(file, (stamp, stamp))
+    _dated(file, built)
+    if downloaded is not None:  # the NSE file the table was built from
+        folder = data.joinpath(*corporate_actions.RAW_FOLDER)
+        folder.mkdir(parents=True, exist_ok=True)
+        raw = folder / f"CF-CA-equities-01-01-2026-to-{until:%d-%m-%Y}.csv"
+        raw.write_text("SYMBOL\n", encoding="utf-8")
+        _dated(raw, downloaded)
 
 
 def picked(data: Path, day: date = DAYS[0], **pick: Any) -> None:
@@ -79,6 +94,7 @@ def scores(data: Path) -> list[dict[str, Any]]:
     return pl.read_csv(advisor.folder(data) / "scores.csv").to_dicts()
 
 
+WAITING = "1 awaiting a newer NSE corporate-actions file, then `qp data actions`"
 FLAT = {"BBB": [10.0] * 4, "CCC": [10.0] * 4}
 
 
@@ -132,7 +148,7 @@ def test_a_window_newer_than_the_actions_table_is_not_scored(tmp_path: Path) -> 
     store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
     actions(tmp_path, built=DAYS[1])
     picked(tmp_path)
-    assert advisor_score.run(tmp_path) == "0 pick(s) scored; 1 awaiting `qp data actions`"
+    assert advisor_score.run(tmp_path) == f"0 pick(s) scored; {WAITING}"
     assert statuses(tmp_path) == ["actions_out_of_date"]
 
 
@@ -225,3 +241,19 @@ def test_the_news_job_scores_the_picks_and_records_only_a_count(tmp_path: Path) 
         rows = [str(row) for row in con.execute("select * from news_runs").fetchall()]
     (line,) = [row for row in rows if "advisor_score" in row]
     assert "advisor_score: 1 pick(s) scored" in line
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"downloaded": DAYS[1]},  # an old file, however newly the table was built from it
+        {"until": DAYS[1]},  # a file that stops before the window does
+        {"downloaded": None},  # no file at all
+    ],
+)
+def test_coverage_is_the_download_not_the_rebuild(tmp_path: Path, files: dict[str, Any]) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
+    actions(tmp_path, built=date(2027, 1, 20), **files)
+    picked(tmp_path)
+    assert advisor_score.run(tmp_path) == f"0 pick(s) scored; {WAITING}"
+    assert statuses(tmp_path) == ["actions_out_of_date"]

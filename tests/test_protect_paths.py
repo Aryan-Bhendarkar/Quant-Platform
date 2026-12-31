@@ -180,3 +180,18 @@ def test_a_command_on_the_decision_folder_is_blocked(command: str) -> None:
 def test_a_command_on_another_decision_file_is_allowed() -> None:
     command = "cp src/qp/decision/portfolio.py /tmp/x.py"
     assert run_hook({"tool_name": "Bash", "tool_input": {"command": command}}) == 0
+
+
+@pytest.mark.parametrize(
+    "tool, path",
+    [
+        ("Write", "docs/x::$a/../../src/qp/risk/gate.py"),
+        ("Write", "docs/x::$a/../../config/risk_limits.yaml"),
+        ("Read", "x::$a/../.env"),
+        ("Write", "src/qp/risk./gate.py"),
+        ("Write", "src/qp/decision /limits.py"),
+    ],
+)
+def test_windows_spellings_do_not_hide_a_protected_path(tool: str, path: str) -> None:
+    for spelled in (path, str(ROOT / path)):
+        assert run_hook({"tool_name": tool, "tool_input": {"file_path": spelled}}) == BLOCKED

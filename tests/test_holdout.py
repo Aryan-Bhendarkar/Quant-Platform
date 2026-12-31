@@ -191,9 +191,17 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
             found.append("allow_holdout")
         elif isinstance(node, ast.Name) and node.id == "__import__":
             found.append("__import__")
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and (
+                # the advisor's returns on holdout prices: for the owner only
+                node.value.endswith("scores.csv") or "reports/advisor" in node.value
+            )
+        ):
+            found.append(node.value)
         elif isinstance(node, ast.Constant) and node.value in (
             "prices_daily",
-            "scores.csv",  # the advisor's returns on holdout prices: for the owner only
             "QP_CONFIG_DIR",
             "PYTEST_CURRENT_TEST",
         ):
@@ -260,6 +268,7 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "from pipelines import news",
         "from pipelines.news import news_job",
         'open(folder / "scores.csv")',
+        'open("reports/advisor/scores.csv")',
     ],
 )
 def test_the_bypass_check_catches(source: str) -> None:

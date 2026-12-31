@@ -5,14 +5,16 @@ The picks are recent, so this reads 2025-and-later prices: it is named in
 The returns go to `reports/advisor/scores.csv`, which is for the owner: research must not read it
 (CLAUDE.md rule 5).
 
-A window is left unscored, and says why, when a demerger falls in it or when it ends after the day
-the corporate-actions table was built: either would score as a loss what was not one.
+A window is left unscored, and says why, when a demerger falls in it or when it ends after the
+last day the downloaded corporate-actions files cover: either would score as a loss what was not
+one.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,19 @@ from qp.data.store import scan_prices
 from qp.validation.guard import require_operational
 
 SCORES = "scores.csv"
+
+
+def _covered_to(data_dir: Path, table: Path) -> date:
+    """The last day whose corporate actions the table can know. The rebuild downloads nothing, so
+    this is how far the newest NSE file goes: the earlier of its download day and the end date in
+    its name, and never past the day the table was built. `date.min` with no file."""
+    covered = date.min
+    for file in data_dir.joinpath(*corporate_actions.RAW_FOLDER).glob("*.csv"):
+        day = datetime.fromtimestamp(file.stat().st_mtime, IST).date()
+        if named := re.search(r"-to-(\d\d-\d\d-\d{4})$", file.stem):
+            day = min(day, datetime.strptime(named[1], "%d-%m-%Y").date())  # noqa: DTZ007
+        covered = max(covered, day)
+    return min(covered, datetime.fromtimestamp(table.stat().st_mtime, IST).date())
 
 
 def _usable(note: Any) -> dict[str, Any]:
@@ -81,7 +96,6 @@ def run(data_dir: Path) -> str:
     found = pl.read_parquet_metadata(table).get(corporate_actions.FORMAT_KEY)
     if found != corporate_actions.TABLE_FORMAT:  # an older one has no demerger rows
         raise corporate_actions.ActionsError(f"{table.name} is out of date: run `qp data actions`")
-    built = datetime.fromtimestamp(table.stat().st_mtime, IST).date()
     history_file = data_dir / "reference" / "security_master" / "symbol_history.parquet"
     history = pl.read_parquet(history_file) if history_file.is_file() else None
     asof = prices["date"].max()
@@ -91,11 +105,13 @@ def run(data_dir: Path) -> str:
     if "price_break" not in adjusted.columns:  # added only where a demerger is due
         adjusted = adjusted.with_columns(pl.lit(False).alias("price_break"))
     adjusted = adjusted.select("symbol", "date", "price_break", open="adj_open", close="adj_close")
-    scored = advisor.score(notes, adjusted, known_to=built)
+    scored = advisor.score(notes, adjusted, known_to=_covered_to(data_dir, table))
     partial = folder / f"{SCORES}.tmp"
     scored.write_csv(partial)
     os.replace(partial, folder / SCORES)
     done = scored.filter(pl.col("status") == "scored").height
     stale = scored.filter(pl.col("status") == "actions_out_of_date").height
-    waiting = f"; {stale} awaiting `qp data actions`" if stale else ""
+    waiting = ""
+    if stale:
+        waiting = f"; {stale} awaiting a newer NSE corporate-actions file, then `qp data actions`"
     return f"{done} pick(s) scored{waiting}{unread}"

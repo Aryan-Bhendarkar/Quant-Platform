@@ -65,8 +65,9 @@ def relative(path: str, root: str) -> str:
     r = root.replace("\\", "/").rstrip("/").lower() + "/"
     if p.startswith(r):
         p = p[len(r):]
-    # Windows opens `x.py.`, `x.py ` and `x.py::$DATA` as `x.py`
-    p = re.sub(r"(?<=[^./ ])[ .]+$", "", p.split("::$")[0])
+    # Windows opens `x.py.`, `x.py ` and `x.py::$DATA` as `x.py`. The stream suffix is only cut at
+    # the end, so a later `..` is still seen.
+    p = re.sub(r"(?<=[^./ ])[ .]+(?=/|$)", "", re.sub(r"::\$[^/]*$", "", p))
     p = str(PurePosixPath(p))
     while p.startswith("./"):
         p = p[2:]
