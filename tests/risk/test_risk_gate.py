@@ -1038,3 +1038,12 @@ def test_a_kill_still_sells_while_prices_are_unchecked() -> None:
     book = held(BOOK, unchecked_sessions=9, kill=halted)
     verdict = one(gate.check([sell("S00", origin=gate.KILL_ORIGIN)], book))
     assert verdict.quantity == 100
+
+
+def test_a_stuck_name_counts_at_its_full_price_against_caps_and_at_its_mark_in_equity() -> None:
+    """Sector0 is S00 (1,800 shares, stuck, last 100, marked 65) and S05, S10, S15. Equity is
+    Rs 937,000, so 30% is 281,100 against 270,000 held at full price: room for 111 shares."""
+    holdings = {s: Position(1800 if s == "S00" else 300, D(90)) for s in BOOK}
+    quotes = {s: Quote(D(100), LAST) for s in ALL if s != "S00"}
+    book = state(holdings=holdings, cash=D("370000"), quotes=quotes, stuck={"S00": (D(100), D(65))})
+    assert one(gate.check([buy("S05", 300)], book)).quantity == 111

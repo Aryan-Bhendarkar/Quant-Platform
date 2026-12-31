@@ -346,3 +346,12 @@ def test_a_retry_never_goes_past_a_refusal(tmp_path: Path) -> None:
     again = Archive()
     assert "nse-clear" in str(recheck(tmp_path, again))
     assert again.calls == []
+
+
+def test_one_bad_file_does_not_stop_the_older_retries(tmp_path: Path) -> None:
+    folder = tmp_path / INBOX
+    folder.mkdir()
+    (folder / "BhavCopy_NSE_CM_0_0_0_20261208_F_0000.csv.zip").write_bytes(b"not a zip" * 400)
+    note = recheck(tmp_path, Archive())
+    assert has_day(tmp_path, DAY)
+    assert note is not None and "2026-12-08" in note

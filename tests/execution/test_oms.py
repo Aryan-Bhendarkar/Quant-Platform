@@ -1032,3 +1032,79 @@ def test_unchecked_prices_alert_before_anything_stops(tmp_path: Path) -> None:
     results = book.oms.submit(buys(STOCKS[:16]), market(unchecked_sessions=1))
     assert {r.status for r in results} == {"open"}
     assert any("unchecked for 1 session" in a for a in book.alerts)
+
+
+# -- fix 11 wiring: each of these fails if the line it covers is removed ------------------------
+
+
+def settle_without(book: Book, missing: list[str], **changes: Any) -> SessionReport:
+    day = next_day(TRADE)
+    book.clock.now = evening(day)
+    bars = {s: bar(s) for s in ALL if s not in missing}
+    return book.oms.settle(replace(session(day), bars=bars, **changes), atr=ATR)
+
+
+@pytest.mark.parametrize(("missing", "stressed"), [(1, False), (2, True)])
+def test_the_gate_is_told_of_stuck_names_and_stress(
+    tmp_path: Path, missing: int, stressed: bool
+) -> None:
+    book = Book(tmp_path)
+    big(book)
+    settle_without(book, STOCKS[:missing])
+    day = next_day(TRADE)
+    quotes = {s: Quote(D(100), day) for s in ALL if s not in STOCKS[:missing]}
+    state = book.oms.gate_state(market(day, next_day(day), quotes=quotes))
+    assert state.stressed is stressed
+    assert sorted(state.stuck) == STOCKS[:missing]
+
+
+def test_an_unverified_close_is_not_what_a_holding_is_worth(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    before = settle_without(book, []).equity
+    third = next_day(next_day(TRADE))
+    book.clock.now = evening(third)
+    bad = checked(third, ALL, {STOCKS[0]: "not confirmed"})
+    after = book.oms.settle(session(third, bars={STOCKS[0]: bar(STOCKS[0], "97")}, check=bad),
+                            atr=ATR)  # fmt: skip
+    assert after.equity == before
+
+
+def test_the_mark_of_an_unverified_name_is_rescaled_for_a_split(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    before = settle_without(book, []).equity
+    third = next_day(next_day(TRADE))
+    book.clock.now = evening(third)
+    bad = checked(third, ALL, {STOCKS[0]: "not confirmed"})
+    split = {STOCKS[0]: bar(STOCKS[0], "50", ratio=D(2))}
+    assert book.oms.settle(session(third, bars=split, check=bad), atr=ATR).equity == before
+
+
+def test_the_sell_down_counts_a_stuck_name_in_full(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    settle_without(book, [])
+    book.oms.journal.put("rung", "selling")
+    day = next_day(TRADE)
+    quotes = {s: Quote(D(100), day) for s in ALL if s != STOCKS[0]}
+    context = market(day, next_day(day), quotes=quotes, running_share=D("0.6"))
+    equity = book.oms.gate_state(context).cash + sum(100 * q for q in book.oms.positions().values())
+    sold = {r.symbol: r.quantity for r in book.oms.work_plan(context)}
+    left = sum(100 * (q - sold.get(s, 0)) for s, q in book.oms.positions().items() if s != SAFE)
+    assert sold and STOCKS[0] not in sold
+    assert left <= D("0.3") * equity
+
+
+@pytest.mark.parametrize("trigger", ["manual", "drawdown_ladder"])
+def test_a_kill_still_sells_the_book_while_prices_are_unchecked(
+    tmp_path: Path, trigger: str
+) -> None:
+    book = Book(tmp_path)
+    big(book)
+    settle_without(book, [])
+    day = next_day(TRADE)
+    context = market(day, next_day(day), unchecked_sessions=9)
+    orders = book.oms.kill(trigger, "x", context)
+    sells = [o for o in orders if o.side == "sell"]
+    assert sells and {o.status for o in sells} == {"open"}

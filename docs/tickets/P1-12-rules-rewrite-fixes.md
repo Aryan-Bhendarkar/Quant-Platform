@@ -45,7 +45,8 @@ only, so check each fix against the code first and record any disagreement inste
       Whoever wires the daily run must supply `SessionData.merged` and `MarketContext.ex_dates` and
       `bands`, and must treat "not loaded" as unknown. Owner decision 2026-12-31 (ADR 0027): unchecked
       prices alert and are retried; after 5 sessions nothing is bought or sold, with no halt. The
-      daily run must supply `MarketContext.unchecked_sessions` (`pipelines.paper`).
+      daily run must supply `MarketContext.unchecked_sessions` (`pipelines.paper`), and a covariance
+      in which a stuck name keeps its last volatility (the backtest's `with_stuck`).
 - [ ] PR E, first start and tracking: fix 14. Fix 15 and the restart rule have no code yet (nothing
       reads `paper_gate`): record both beside those keys in `config/validation.yaml` and add their
       enforcement to P2-06 in `docs/tickets/README.md`

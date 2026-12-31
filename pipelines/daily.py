@@ -12,6 +12,7 @@ from filelock import FileLock, Timeout
 
 from pipelines.state import State
 from pipelines.steps import Step, StepDeferred
+from qp.data import nse_web
 from qp.data.calendar import IST, NseCalendar
 
 LOCK_NAME = "daily.lock"
@@ -83,6 +84,8 @@ def _recheck(context: RunContext, latest: date) -> str:
         return ""
     try:
         note = context.recheck(latest)
+    except nse_web.NseRecordError:  # a refusal that could not be saved: the run must fail
+        raise
     except Exception as error:
         log.warning("price recheck failed: %s", error)
         note = f"price recheck failed: {type(error).__name__}: {error}"

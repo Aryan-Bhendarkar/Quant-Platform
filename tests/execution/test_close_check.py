@@ -106,7 +106,7 @@ def test_research_cannot_reach_recent_closes_through_the_paper_path(
 
 # -- how long the held closes have been unchecked (owner decision 2026-12-31) -------------------
 
-DAYS = [SESSION - timedelta(days=2), SESSION - timedelta(days=1), SESSION]
+DAYS = [SESSION - timedelta(days=n) for n in range(5, -1, -1)]
 
 
 def broker_days(data: Path, days: list[date], symbols: list[str]) -> None:
@@ -130,9 +130,9 @@ def broker_days(data: Path, days: list[date], symbols: list[str]) -> None:
 
 def test_unchecked_sessions_counts_back_to_the_last_checked_one(tmp_path: Path) -> None:
     broker_days(tmp_path, DAYS, ["AAA"])
-    assert unchecked_sessions(tmp_path, DAYS, ["AAA"]) == 3
-    for day in DAYS[:1]:  # the oldest is confirmed by the nightly check
-        put_report(tmp_path, day.isoformat(), status="ok", confirmed={"AAA": 102.4})
+    assert unchecked_sessions(tmp_path, DAYS, ["AAA"]) == 6
+    day = DAYS[3]  # confirmed by the nightly check
+    put_report(tmp_path, day.isoformat(), status="ok", confirmed={"AAA": 102.4})
     assert unchecked_sessions(tmp_path, DAYS, ["AAA"]) == 2
 
 
@@ -145,11 +145,34 @@ def test_a_late_check_of_the_last_session_ends_the_count(tmp_path: Path) -> None
 def test_a_name_that_did_not_trade_is_not_an_unchecked_price(tmp_path: Path) -> None:
     """A suspended stock is fix 11's business, not this count."""
     stored(tmp_path, ["AAA"])
-    assert unchecked_sessions(tmp_path, [SESSION], ["AAA", "GONE"]) == 0
+    assert unchecked_sessions(tmp_path, DAYS, ["AAA", "GONE"]) == 0
 
 
 def test_a_session_with_no_prices_at_all_is_unchecked(tmp_path: Path) -> None:
     stored(tmp_path, ["AAA"])
-    days = [SESSION, SESSION + timedelta(days=1)]
+    days = [*DAYS[1:], SESSION + timedelta(days=1)]
     assert unchecked_sessions(tmp_path, days, ["AAA"]) == 1
     assert unchecked_sessions(tmp_path, days, []) == 0
+
+
+@pytest.mark.parametrize("sessions", [[], DAYS[-4:], DAYS[::-1], [*DAYS, DAYS[-1]]])
+def test_too_few_or_unordered_sessions_are_unknown(tmp_path: Path, sessions: list[date]) -> None:
+    stored(tmp_path, ["AAA"])
+    assert unchecked_sessions(tmp_path, sessions, ["AAA"]) is None
+
+
+def test_a_missing_broker_row_is_not_proof_a_name_did_not_trade(tmp_path: Path) -> None:
+    broker_days(tmp_path, DAYS[:-1], ["AAA"])
+    other = tmp_path / "other"
+    broker_days(other, [SESSION], ["BBB"])
+    rows = pl.concat(
+        [
+            pl.read_parquet(p, hive_partitioning=False)
+            for p in (
+                tmp_path / "prices_broker" / f"year={SESSION.year}" / "prices.parquet",
+                other / "prices_broker" / f"year={SESSION.year}" / "prices.parquet",
+            )
+        ]
+    )
+    rows.write_parquet(tmp_path / "prices_broker" / f"year={SESSION.year}" / "prices.parquet")
+    assert unchecked_sessions(tmp_path, DAYS, ["AAA"]) == 6

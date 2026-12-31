@@ -176,9 +176,17 @@ def recheck(
     name those still missing. A day already held costs no request. A refusal stops it for good
     (ADR 0021): no retry goes round one."""
     missing: list[date] = []
+    broken: list[str] = []
     waiting = sorted(sessions, reverse=True)
     for index, day in enumerate(waiting):
-        outcome = ensure_official(data_dir, day, transport=transport, now=now)
+        try:
+            outcome = ensure_official(data_dir, day, transport=transport, now=now)
+        except nse_web.NseRecordError:
+            raise
+        except Exception as error:  # one bad file must not stop the older days being asked
+            log.warning("official bhavcopy %s failed: %s", day, error)
+            broken.append(f"{day} ({type(error).__name__})")
+            continue
         if outcome == "blocked":
             reason = nse_web.block_reason(data_dir, now())
             return f"official closes: blocked, `qp data nse-clear` to retry ({reason})"[
@@ -190,7 +198,7 @@ def recheck(
         today = day == now().date() and now().time() < FINAL_AFTER
         if outcome == "not_published" and not today:
             missing.append(day)
-    if not missing:
+    if not missing and not broken:
         return None
-    named = ", ".join(str(d) for d in sorted(missing))
+    named = ", ".join([str(d) for d in sorted(missing)] + sorted(broken))
     return f"closing prices not yet checked against the official file: {named}; will retry"

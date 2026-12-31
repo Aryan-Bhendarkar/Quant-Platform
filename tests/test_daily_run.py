@@ -10,6 +10,7 @@ from filelock import FileLock
 
 from pipelines.daily import LOCK_NAME, Outcome, RunContext, run_daily
 from pipelines.steps import Step, StepDeferred
+from qp.data import nse_web
 from qp.data.calendar import IST, NseCalendar
 
 # Made-up calendar. 2030-01-01 is a Tuesday; no holidays.
@@ -326,3 +327,19 @@ def test_a_retry_that_fails_is_alerted_and_never_fails_the_run(tmp_path: Path) -
     )
     assert run_daily(context).status == "success"
     assert any("OSError" in a for a in alerts)
+
+
+def test_an_unsaved_nse_refusal_in_the_retry_fails_the_run(tmp_path: Path) -> None:
+    def recheck(_: date) -> str | None:
+        raise nse_web.NseRecordError("refusal not saved")
+
+    context = RunContext(
+        data_dir=tmp_path,
+        now=at(2),
+        calendar=CALENDAR,
+        steps=[Step("work", Recorder())],
+        max_pending=5,
+        notify=lambda _: None,
+        recheck=recheck,
+    )
+    assert run_daily(context).status == "failed"

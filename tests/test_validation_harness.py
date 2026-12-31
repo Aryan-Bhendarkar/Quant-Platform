@@ -977,3 +977,81 @@ def test_a_stuck_name_replaces_its_own_shrunk_estimate() -> None:
     keys, rows = bt.with_stuck(["A", "S"], [[0.04, 0.0], [0.0, 1e-6]], {"S": 0.09})
     assert keys == ["A", "S"]
     assert np.array(rows) == pytest.approx(np.array([[0.04, 0.06], [0.06, 0.09]]))
+
+
+# -- fix 11 wiring in the backtest: each fails if the line it covers is removed -----------------
+
+
+def _stuck_book(shares: int, *, merged: bool = False) -> tuple[bt._Book, bt._Decider, list[date]]:
+    """A book holding `ON`, which has no bar from session 600."""
+    data = _slide_data(0.0)
+    days = data.sessions
+    for day in days[600:]:
+        del data.bars[ON][day]
+    if merged:
+        data = replace(data, merged=lambda _day: frozenset({ON}))
+    run = bt.BacktestRun("index_trend_filter", Coverage.FULL, "t", Decimal(1_000_000))
+    book = bt._Book(run, data, CostsConfig.load())
+    book.buy(ON, shares, days[599], "test")
+    book.start_day(days[600])
+    book.mark(days[600])
+    decider = bt._Decider(bt.STRATEGIES["index_trend_filter"](), data, book, ladder=True)
+    decider.today = days[600]
+    return book, decider, days
+
+
+def test_a_merged_name_is_never_written_off() -> None:
+    book, _, days = _stuck_book(100, merged=True)
+    book.data = replace(book.data, delisted=lambda _day: frozenset({ON}))
+    book.mark(days[650])
+    assert ON in book.held and not book.run.notes["written_off_no_price"]
+
+
+def test_a_name_first_missing_on_the_last_session_is_marked_there() -> None:
+    data = _slide_data(0.0)
+    day = data.sessions[600]
+    run = bt.BacktestRun("index_trend_filter", Coverage.FULL, "t", Decimal(1_000_000))
+    book = bt._Book(run, data, CostsConfig.load())
+    book.buy(ON, 100, data.sessions[599], "test")
+    del data.bars[ON][day]
+    before = book.cash + book.held[ON].value
+    book.start_day(day)
+    book.liquidate(day)
+    assert float(before - book.equity()) == pytest.approx(0.35 * float(book.held[ON].value))
+
+
+@pytest.mark.parametrize(("stressed", "restarts"), [(True, False), (False, True)])
+def test_marks_under_stress_neither_restart_nor_raise_the_peak(
+    stressed: bool, restarts: bool
+) -> None:
+    book, decider, _ = _stuck_book(100)
+    book.stressed = stressed
+    decider.halted_at, decider.peak = 0, Decimal(1_000_000)
+    assert decider._halting(Decimal(1_100_000), bt.RESTART_SESSIONS) is restarts
+    assert decider.peak == Decimal(1_000_000 if stressed else 1_100_000)
+
+
+def test_the_backtest_gate_is_told_of_stuck_names_and_stress() -> None:
+    for stressed, bought in ((False, True), (True, False)):
+        book, decider, days = _stuck_book(100)
+        book.stressed = stressed
+        orders = decider._gated([(OFF, 10)], days[600], days[601], build=None, reason="t")
+        assert bool(orders) is bought
+
+
+def test_the_backtest_sell_down_counts_a_stuck_name_in_full() -> None:
+    """Equity 1,000, cap 30%: 300 allowed, 200 of it taken by the stuck name at full price."""
+    day = date(2020, 1, 6)
+    book = SimpleNamespace(
+        held={"S": SimpleNamespace(qty=2), "A": SimpleNamespace(qty=5)},
+        stuck={"S": (Decimal(100), Decimal(65))},
+        equity=lambda: Decimal(1000),
+    )
+    decider = SimpleNamespace(
+        book=book,
+        today=day,
+        share=0.6,
+        data=SimpleNamespace(bars={"A": {day: SimpleNamespace(close=100.0)}, "S": {}}),
+        limits=SimpleNamespace(kill_switch=SimpleNamespace(safe_etf="SAFE")),
+    )
+    assert bt._Decider._rung_sells(decider) == [("A", -4)]  # type: ignore[arg-type]

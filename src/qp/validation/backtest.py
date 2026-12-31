@@ -622,6 +622,9 @@ class _Book:
         return self.cash + held - self.liability
 
     def liquidate(self, day: date) -> None:
+        for key, p in self.held.items():  # a name first missing today is marked like any other
+            if day not in self.data.bars[key]:
+                p.missed += 1
         for key in sorted(self.held):
             position = self.held[key]
             if day in self.data.bars[key]:
@@ -633,6 +636,7 @@ class _Book:
                     self.sell(key, position.qty, day, last, "final", bar=bar)
                 else:
                     self.write_off(key)
+        self._mark_stuck(day)
         self.assess_tax(_fy(day))
         paid = min(self.liability, max(self.cash, _ZERO))
         self.cash -= paid
@@ -767,8 +771,9 @@ class _Decider:
 
     def _halting(self, equity: Decimal, index: int) -> bool:
         """Raise or lift the simulated halt. True on the session it restarts."""
-        self.peak = max(self.peak, equity)
-        self.highest = max(self.highest, equity)
+        if not self.book.stressed:  # as paper: marks that are not trusted set no peak
+            self.peak = max(self.peak, equity)
+            self.highest = max(self.highest, equity)
         lifetime = self.ladder and equity <= (1 - LIFETIME_DRAWDOWN) * self.highest
         if lifetime and not self.stopped_for_good:
             self.stopped_for_good = True

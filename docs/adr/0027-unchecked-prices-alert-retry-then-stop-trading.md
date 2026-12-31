@@ -31,6 +31,15 @@ when they are checked.
 - The NSE check not passing 3 sessions in a row now alerts instead of failing the run. A
   confirmed mismatch still fails it: that close was checked and is wrong.
 
+## Limits
+
+- The alert needs Telegram; without it the only record is the log and `state.duckdb`.
+- A run deferred by Eco mode does not retry.
+- Only the last 6 sessions are asked for again. A day already stored from a third party counts as
+  held, so it is not asked for.
+- Missing files add about 15 s each to a run (ADR 0017 pacing).
+- Nothing supplies the count to the paper order system yet (build order step 4).
+
 ## Readings the decision did not cover
 
 - A drawdown or manual halt still sells (fix 9), at the last checked close if need be. The

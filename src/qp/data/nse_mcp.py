@@ -866,6 +866,7 @@ class CloseVerification:
     session: date
     asked: int
     unverified: dict[str, str]  # symbol -> reason
+    official_day: bool = False  # the session's official bhavcopy is stored
 
     @property
     def verified(self) -> bool:
@@ -925,7 +926,7 @@ def close_verification(
             agreed is None or not abs(ours - agreed) <= CLOSE_TOLERANCE
         ):
             unverified[symbol] = "not the official bhavcopy close and not confirmed against NSE"
-    return CloseVerification(session, len(asked), unverified)
+    return CloseVerification(session, len(asked), unverified, bool(official))
 
 
 def write_report(folder: Path, report: CheckReport, status: str, detail: str = "") -> Path:
