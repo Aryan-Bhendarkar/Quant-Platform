@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import polars as pl
 import pytest
 from exec_helpers import CASH, COSTS, Book, D, market
 
-from pipelines.paper import close_check
+from pipelines.paper import close_check, unchecked_sessions
 from qp.data.calendar import IST
+from qp.data.smartapi import BROKER_SCHEMA
 from qp.execution.paper import PaperAdapter
 from qp.execution.types import Intent
 from qp.risk.gate import Instrument, Quote
@@ -100,3 +102,54 @@ def test_research_cannot_reach_recent_closes_through_the_paper_path(
     _recent(tmp_path)
     with pytest.raises(HoldoutError, match="close_check"):
         _run_as(name, "ask(d, s, ['AAA'])", ask=close_check, d=tmp_path, s=SESSION)
+
+
+# -- how long the held closes have been unchecked (owner decision 2026-12-31) -------------------
+
+DAYS = [SESSION - timedelta(days=2), SESSION - timedelta(days=1), SESSION]
+
+
+def broker_days(data: Path, days: list[date], symbols: list[str]) -> None:
+    columns = {name: pl.Series(name, [], t) for name, t in BROKER_SCHEMA.items()}
+    rows = [(d, s) for d in days for s in symbols]
+    frame = (
+        pl.DataFrame(columns)
+        .clear(len(rows))
+        .with_columns(
+            pl.Series("date", [d for d, _ in rows], pl.Date),
+            pl.Series("symbol", [s for _, s in rows], pl.String),
+            pl.lit("EQ").alias("series"),
+            pl.lit(102.4).alias("close"),
+            pl.lit(1500, pl.Int64).alias("volume"),
+        )
+    )
+    target = data / "prices_broker" / f"year={SESSION.year}" / "prices.parquet"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    frame.write_parquet(target)
+
+
+def test_unchecked_sessions_counts_back_to_the_last_checked_one(tmp_path: Path) -> None:
+    broker_days(tmp_path, DAYS, ["AAA"])
+    assert unchecked_sessions(tmp_path, DAYS, ["AAA"]) == 3
+    for day in DAYS[:1]:  # the oldest is confirmed by the nightly check
+        put_report(tmp_path, day.isoformat(), status="ok", confirmed={"AAA": 102.4})
+    assert unchecked_sessions(tmp_path, DAYS, ["AAA"]) == 2
+
+
+def test_a_late_check_of_the_last_session_ends_the_count(tmp_path: Path) -> None:
+    broker_days(tmp_path, DAYS, ["AAA"])
+    put_report(tmp_path, SESSION.isoformat(), status="ok", confirmed={"AAA": 102.4})
+    assert unchecked_sessions(tmp_path, DAYS, ["AAA"]) == 0
+
+
+def test_a_name_that_did_not_trade_is_not_an_unchecked_price(tmp_path: Path) -> None:
+    """A suspended stock is fix 11's business, not this count."""
+    stored(tmp_path, ["AAA"])
+    assert unchecked_sessions(tmp_path, [SESSION], ["AAA", "GONE"]) == 0
+
+
+def test_a_session_with_no_prices_at_all_is_unchecked(tmp_path: Path) -> None:
+    stored(tmp_path, ["AAA"])
+    days = [SESSION, SESSION + timedelta(days=1)]
+    assert unchecked_sessions(tmp_path, days, ["AAA"]) == 1
+    assert unchecked_sessions(tmp_path, days, []) == 0

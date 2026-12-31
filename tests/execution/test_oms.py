@@ -44,6 +44,7 @@ from qp.execution.types import (
 from qp.risk.killswitch import KillSwitch, KillSwitchError
 
 ATR = {s: 2.0 for s in ALL}
+NEXT = date(2026, 12, 29)
 
 
 def outcome(results: list[Any], symbol: str) -> Any:
@@ -990,3 +991,44 @@ def test_a_close_never_verified_is_not_used_for_a_kill_exit(tmp_path: Path) -> N
     orders = book.oms.kill("manual", "drill", market(TRADE, next_day(TRADE), check=check))
     first = next(o for o in orders if o.symbol == STOCKS[0])
     assert first.status == "refused"
+
+
+# -- prices unchecked for too long (owner decision 2026-12-31) ----------------------------------
+
+
+@pytest.mark.parametrize("unchecked", [5, None])
+def test_long_unchecked_prices_stop_trading_without_a_halt(
+    tmp_path: Path, unchecked: int | None
+) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    book.oms.settle(session(), atr=ATR)
+    held_before = book.oms.positions()
+    book.clock.now = evening(TRADE)
+    orders = [*buys(["S17"]), Intent("S00", "sell", 10)]
+    results = book.oms.submit(orders, market(TRADE, NEXT, unchecked_sessions=unchecked))
+    assert [r.reasons for r in results] == [("unchecked_prices",)] * 2
+    assert not book.kill.status().halted
+    assert book.oms.positions() == held_before
+    assert any("no buys and no sells" in a for a in book.alerts)
+
+
+def test_trading_resumes_once_prices_are_checked_again(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    book.oms.settle(session(), atr=ATR)
+    book.clock.now = evening(TRADE)
+    (first,) = book.oms.submit(buys(["S17"]), market(TRADE, NEXT, unchecked_sessions=5))
+    assert first.reasons == ("unchecked_prices",)
+    book.alerts.clear()
+    book.clock.now = evening(TRADE)
+    (result,) = book.oms.submit(buys(["S17"]), market(TRADE, NEXT, unchecked_sessions=0))
+    assert result.status == "open"
+    assert not any("unchecked" in a for a in book.alerts)
+
+
+def test_unchecked_prices_alert_before_anything_stops(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    results = book.oms.submit(buys(STOCKS[:16]), market(unchecked_sessions=1))
+    assert {r.status for r in results} == {"open"}
+    assert any("unchecked for 1 session" in a for a in book.alerts)

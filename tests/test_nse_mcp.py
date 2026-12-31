@@ -343,14 +343,16 @@ def test_a_suspect_session_stays_suspect_until_a_check_passes(tmp_path: Path) ->
 
 
 @pytest.mark.leakage
-def test_three_sessions_without_a_passing_check_fail_the_run(tmp_path: Path) -> None:
+def test_three_sessions_without_a_passing_check_alert_and_do_not_stop_the_run(
+    tmp_path: Path,
+) -> None:
     folder = tmp_path / "checks" / "nse_mcp"
     folder.mkdir(parents=True)
     for day in ("2030-01-01", "2030-01-02"):
         (folder / f"{day}.json").write_text(json.dumps({"status": "skipped"}), encoding="utf-8")
     seed(tmp_path, "102.40")
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        nse_step(tmp_path, Transport({"get_bulk_quote": OSError("down")}))(TODAY)
+    note = nse_step(tmp_path, Transport({"get_bulk_quote": OSError("down")}))(TODAY)
+    assert note is not None and "has not passed for 3 sessions" in note
 
 
 @pytest.mark.leakage

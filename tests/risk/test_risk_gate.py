@@ -77,6 +77,7 @@ def state(**changes: Any) -> GateState:
         last_session=LAST,
         holdings_session=LAST,
         pending_sessions=0,
+        unchecked_sessions=0,
         mode="paper",
         graduated=False,
         kill=RUNNING,
@@ -1010,3 +1011,30 @@ def test_a_stuck_holding_the_gate_is_not_told_about_still_stops_buys() -> None:
 
 def test_a_stressed_book_buys_nothing() -> None:
     assert_buy_rejected(buy("NEW"), stuck_book(stressed=True), "unpriced_book")
+
+
+# -- prices unchecked for too long (owner decision 2026-12-31) ----------------------------------
+
+
+@pytest.mark.parametrize("unchecked", [0, 4])
+def test_four_unchecked_sessions_change_nothing(unchecked: int) -> None:
+    book = held(BOOK, unchecked_sessions=unchecked)
+    result = gate.check([buy("NEW"), sell("S00")], book)
+    assert not result.rejected
+
+
+@pytest.mark.parametrize("unchecked", [5, 30, None, -1])
+def test_after_five_unchecked_sessions_nothing_is_bought_or_sold(unchecked: int | None) -> None:
+    book = held(BOOK, unchecked_sessions=unchecked)
+    orders = [buy("NEW"), sell("S00"), sell("S01", origin=gate.FORCED_ORIGIN)]
+    result = gate.check(orders, book)
+    assert not result.approved and not result.trimmed
+    assert all("unchecked_prices" in v.reasons for v in result.rejected)
+
+
+def test_a_kill_still_sells_while_prices_are_unchecked() -> None:
+    """A drawdown or manual halt is its own rule: the backstop is not one."""
+    halted = KillStatus(True, "manual: x", "h", triggers=frozenset({"manual"}))
+    book = held(BOOK, unchecked_sessions=9, kill=halted)
+    verdict = one(gate.check([sell("S00", origin=gate.KILL_ORIGIN)], book))
+    assert verdict.quantity == 100

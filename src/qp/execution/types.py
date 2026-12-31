@@ -107,6 +107,9 @@ class MarketContext:
     trade_date: date
     last_session: date
     pending_sessions: int | None
+    # sessions up to `last_session` in a row with a held close still unchecked, as known now
+    # (`pipelines.paper.unchecked_sessions`); None is unknown, and nothing is traded
+    unchecked_sessions: int | None
     quotes: Mapping[str, Quote]
     instruments: Mapping[str, Instrument]
     flags: FlagCheck | None

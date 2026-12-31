@@ -46,7 +46,7 @@ from qp.data.update import MissingDataError, update_day
 
 log = logging.getLogger("qp.daily")
 MIN_FREE_BYTES = 1_000_000_000
-MAX_UNCHECKED_SESSIONS = 3  # NSE check not passing this many sessions in a row fails the run
+MAX_UNCHECKED_SESSIONS = 3  # NSE check not passing this many sessions in a row is alerted
 PARTLY_VERIFIED_WARN = 5  # from this many partly verified sessions in a row, the note says so
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "config"
 
@@ -94,18 +94,20 @@ def _blocked_note(report: CheckReport) -> str:
     return f"blocked, `qp data nse-mcp-clear` to retry ({report.blocked})"[:NOTE_LENGTH]
 
 
-def _fail_if_unchecked_too_long(folder: Path, target: date, status: str, detail: str) -> None:
-    """Fail the run when the check has not passed for `MAX_UNCHECKED_SESSIONS` sessions in a row.
-    Not for `blocked`: only the owner can end that, and the run's note tells them (ADR 0023).
-    Partly verified sessions are passed over: they neither count nor reset (ADR 0024)."""
+def _unchecked_too_long(folder: Path, target: date, status: str, detail: str) -> str:
+    """The note when the check has not passed for `MAX_UNCHECKED_SESSIONS` sessions in a row,
+    else "". It never fails the run (ADR 0027). Not for `blocked`: the run's note already tells
+    the owner (ADR 0023). Partly verified sessions are passed over: they neither count nor reset
+    (ADR 0024)."""
     if status == "blocked":
-        return
+        return ""
     earlier = recent_statuses(folder, target, MAX_UNCHECKED_SESSIONS - 1)
     if len(earlier) == MAX_UNCHECKED_SESSIONS - 1 and not PASSING & set(earlier):
-        raise RuntimeError(
+        return (
             f"the NSE MCP check has not passed for {MAX_UNCHECKED_SESSIONS} sessions "
             f"up to {target} ({status}: {detail})"
-        )
+        )[:NOTE_LENGTH]
+    return ""
 
 
 def _expected_symbols(data_dir: Path, etfs: Sequence[str], target: date, today: int) -> int:
@@ -151,11 +153,10 @@ def _hold_suspect(
 
 def _not_passed(folder: Path, report: CheckReport, status: str, detail: str) -> str:
     """A check that did not pass and found no mismatch. On a partly verified night (ADR 0024) the
-    note for the run's result and alert; else "", after failing a run that has gone on too long."""
+    note for the run's result and alert; else a note only if it has gone on too long."""
     if not report.lag_only:
         log.warning("NSE MCP check %s for %s: %s", status, report.session, detail)
-        _fail_if_unchecked_too_long(folder, report.session, status, detail)
-        return ""
+        return _unchecked_too_long(folder, report.session, status, detail)
     unpassed, partly = since_last_pass(folder, report.session)
     note = (
         f"{report.session}: only partly verified, not a pass: {report.checked} of "
@@ -185,8 +186,8 @@ def nse_check_step(
         Scope: the daily symbols and allowed ETFs. A confirmed close mismatch fails the step and
         stays `suspect` until a later check passes and confirms every symbol that differed (e.g.
         after importing that day's bhavcopy), or the owner has accepted it.
-        `skipped` or `incomplete` do not fail the run, unless the check has not passed for
-        `MAX_UNCHECKED_SESSIONS` sessions in a row.
+        `skipped` or `incomplete` never fail the run; after `MAX_UNCHECKED_SESSIONS` sessions in
+        a row without a pass, a note alerts the owner (ADR 0027).
 
         The one exception (ADR 0024, `CheckReport.lag_only`): on a normal night where NSE's bulk
         quotes had moved on, the whole sample was confirmed and closes were held for nearly all

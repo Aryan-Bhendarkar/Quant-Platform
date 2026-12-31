@@ -32,6 +32,7 @@ import numpy as np
 from qp.decision.stops import disaster_stop_price
 from qp.risk.config import RiskConfig
 from qp.risk.killswitch import KillStatus, Observations, evaluate
+from qp.risk.marks import UNCHECKED_LIMIT
 from qp.validation.costs import CostsConfig, CostsError, charges, etf_instrument
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -137,6 +138,8 @@ class GateState:
     # completed sessions, up to and including `last_session`, that the daily run has not yet
     # processed. Buys need 0; exits go through up to the catch-up limit.
     pending_sessions: int | None
+    # sessions in a row with a held close still unchecked (`qp.risk.marks`); None is unknown
+    unchecked_sessions: int | None
     mode: str  # "paper" or "live"
     graduated: bool  # live capital may rise from the initial to the maximum
     kill: KillStatus | None  # `KillSwitch.status()`
@@ -286,6 +289,10 @@ def _order_reasons(order: Order, state: GateState, config: RiskConfig) -> list[s
     close = _fresh_close(state, order.symbol)
     if close is None:
         out.append("no_fresh_price")
+    unchecked = state.unchecked_sessions
+    checked = _count(unchecked) and unchecked < UNCHECKED_LIMIT  # type: ignore[operator]
+    if order.origin != KILL_ORIGIN and not checked:  # no buys and no sells, and no halt
+        out.append("unchecked_prices")
     band = config.orders.max_price_deviation_from_last_close
     forced = order.side == "sell" and order.origin in (KILL_ORIGIN, FORCED_ORIGIN)
     if not _money(order.limit_price):

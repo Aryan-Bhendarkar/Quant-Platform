@@ -17,6 +17,10 @@ from decimal import Decimal
 UNKNOWN_CUT = Decimal("0.35")
 ZERO_AFTER_SESSIONS = 21
 STRESS_SHARE = Decimal("0.2")
+# trading sessions in a row with a held close still unchecked, after which nothing is bought or
+# sold until it is checked (owner decision 2026-12-31). No halt: a drawdown or manual halt still
+# sells, and the disaster stops stay.
+UNCHECKED_LIMIT = 5
 
 UNKNOWN, MERGED, UNVERIFIED = "unknown", "merged", "unverified"
 

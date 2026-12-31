@@ -109,6 +109,7 @@ def market(last: date = LAST, trade: date = TRADE, **changes: Any) -> MarketCont
         trade_date=trade,
         last_session=last,
         pending_sessions=0,
+        unchecked_sessions=0,
         quotes={s: Quote(D(100), last) for s in ALL},
         instruments=instruments,
         flags=FlagCheck(trade, BLOCKING_FLAGS, frozenset(ALL), frozenset()),

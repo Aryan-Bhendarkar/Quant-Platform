@@ -32,6 +32,7 @@ log = logging.getLogger("qp.daily")
 class Outcome:
     status: str
     detail: str = ""
+    alert: bool = False  # tell the owner even of a status that is usually quiet
 
     @property
     def exit_code(self) -> int:
@@ -59,6 +60,9 @@ class RunContext:
     catch_up_all: bool = False
     # once per run; returns a note when something went wrong, and never fails the run
     news: Callable[..., str] | None = None
+    # once per run, given the latest completed session: fetch again what is still unchecked and
+    # return a note while something is; never fails the run
+    recheck: Callable[[date], str | None] | None = None
 
 
 def _news(context: RunContext, *, only_if_stale: bool = False) -> str:
@@ -72,6 +76,17 @@ def _news(context: RunContext, *, only_if_stale: bool = False) -> str:
         log.warning("news failed: %s", error)
         note = f"{type(error).__name__}: {error}"
     return f" News: {note}" if note else ""
+
+
+def _recheck(context: RunContext, latest: date) -> str:
+    if context.recheck is None:
+        return ""
+    try:
+        note = context.recheck(latest)
+    except Exception as error:
+        log.warning("price recheck failed: %s", error)
+        note = f"price recheck failed: {type(error).__name__}: {error}"
+    return f" {note}." if note else ""
 
 
 def run_daily(context: RunContext) -> Outcome:
@@ -94,7 +109,7 @@ def _locked_run(context: RunContext) -> Outcome:
             outcome = Outcome("failed", f"{type(error).__name__}: {error}")
         state.finish_run(run_id, datetime.now(IST), outcome.status, outcome.detail)
 
-    if outcome.status not in ("nothing_pending", "deferred"):
+    if outcome.alert or outcome.status not in ("nothing_pending", "deferred"):
         try:
             context.notify(f"qp daily run: {outcome.status}. {outcome.detail}")
         except Exception as error:  # an alert channel must never change the run's result
@@ -109,14 +124,16 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
     # With no history there is nothing to catch up: start from the latest completed session.
     pending = [latest] if done is None else calendar.sessions_between(done, latest)
     if not pending:
+        prices = _recheck(context, latest)
         note = _news(context, only_if_stale=True)  # weekends and holidays still collect, rarely
-        return Outcome("nothing_pending", f"up to date at {done}{note}")
+        return Outcome("nothing_pending", f"up to date at {done}{prices}{note}", alert=bool(prices))
 
     if len(pending) > context.max_pending and not context.catch_up_all:
         return Outcome(
             "halted",
             f"{len(pending)} sessions pending ({pending[0]} to {pending[-1]}), limit "
             f"{context.max_pending}. Check the data, then run: qp run daily --catch-up-all"
+            + _recheck(context, latest)
             + _news(context),
         )
 
@@ -132,11 +149,16 @@ def _process(context: RunContext, state: State, run_id: str) -> Outcome:
         except StepDeferred as wait:  # the next run does the news
             return Outcome("deferred", f"{session}: {wait}{_joined(notes)}")
         if failure:
-            return Outcome("failed", f"{session}: {failure}{_joined(notes)}{_news(context)}")
+            prices = _recheck(context, latest)
+            return Outcome(
+                "failed", f"{session}: {failure}{_joined(notes)}{prices}{_news(context)}"
+            )
         state.complete_session(run_id, session)
+    prices = _recheck(context, latest)
     return Outcome(
         "success",
-        f"processed {len(pending)} session(s) up to {pending[-1]}{_joined(notes)}{_news(context)}",
+        f"processed {len(pending)} session(s) up to {pending[-1]}{_joined(notes)}{prices}"
+        f"{_news(context)}",
     )
 
 

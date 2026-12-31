@@ -279,3 +279,50 @@ def test_news_is_asked_to_run_only_if_stale_when_nothing_is_pending(tmp_path: Pa
     log.clear()
     outcome = run_with_news(tmp_path, at(2, 21), [Step("work", Recorder())], News(log))
     assert outcome.status == "nothing_pending" and log == ["news-stale"]
+
+
+@pytest.mark.parametrize("note", ["prices not yet checked: 2030-01-02", None])
+def test_every_run_retries_unchecked_prices_and_alerts(tmp_path: Path, note: str | None) -> None:
+    asked: list[date] = []
+    alerts: list[str] = []
+
+    def recheck(latest: date) -> str | None:
+        asked.append(latest)
+        return note
+
+    def context(now: datetime) -> RunContext:
+        return RunContext(
+            data_dir=tmp_path,
+            now=now,
+            calendar=CALENDAR,
+            steps=[Step("work", Recorder())],
+            max_pending=5,
+            notify=alerts.append,
+            recheck=recheck,
+        )
+
+    assert run_daily(context(at(2))).status == "success"
+    alerts.clear()
+    outcome = run_daily(context(at(2, 21)))
+    assert outcome.status == "nothing_pending"
+    assert asked == [date(2030, 1, 2)] * 2
+    assert any("not yet checked" in a for a in alerts) == (note is not None)
+
+
+def test_a_retry_that_fails_is_alerted_and_never_fails_the_run(tmp_path: Path) -> None:
+    alerts: list[str] = []
+
+    def recheck(_: date) -> str | None:
+        raise OSError("disk")
+
+    context = RunContext(
+        data_dir=tmp_path,
+        now=at(2),
+        calendar=CALENDAR,
+        steps=[Step("work", Recorder())],
+        max_pending=5,
+        notify=alerts.append,
+        recheck=recheck,
+    )
+    assert run_daily(context).status == "success"
+    assert any("OSError" in a for a in alerts)

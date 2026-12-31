@@ -63,7 +63,15 @@ from qp.risk.killswitch import (
     KillSwitchError,
     fire_plan,
 )
-from qp.risk.marks import MERGED, UNKNOWN, UNVERIFIED, Stuck, equity_price, stressed
+from qp.risk.marks import (
+    MERGED,
+    UNCHECKED_LIMIT,
+    UNKNOWN,
+    UNVERIFIED,
+    Stuck,
+    equity_price,
+    stressed,
+)
 from qp.validation.costs import CostsConfig, Side
 
 # Statuses under which nothing is at the broker, so the same order may be tried again.
@@ -572,6 +580,7 @@ class Oms:
             last_session=market.last_session,
             holdings_session=max(sessions, default=market.last_session),
             pending_sessions=market.pending_sessions,
+            unchecked_sessions=market.unchecked_sessions,
             mode=self.mode,
             graduated=False,
             kill=self.switch.status(),
@@ -619,6 +628,18 @@ class Oms:
             else:
                 self.alert(f"order {order.client_id} is in doubt: check it by hand")
 
+    def _alert_unchecked(self, sessions: int | None) -> None:
+        if sessions == 0:
+            return
+        count = "an unknown number of" if sessions is None else str(sessions)
+        now = (
+            "no buys and no sells until they are checked; nothing is halted or sold, and the "
+            "disaster stops stay"
+            if sessions is None or sessions >= UNCHECKED_LIMIT
+            else f"trading goes on; at {UNCHECKED_LIMIT} sessions buys and sells stop"
+        )
+        self.alert(f"closing prices unchecked for {count} session(s): {now}")
+
     def submit(self, intents: Sequence[Intent], market: MarketContext) -> list[OrderRecord]:
         """Send what the gate approves of `intents`, all judged as one batch. An order already
         sent (same day, symbol, side and origin) is returned as it stands. While the switch is
@@ -634,6 +655,7 @@ class Oms:
         if pending is None or pending > self.config.data.max_pending_sessions_to_catch_up:
             self._trip("stale_data", f"{pending} sessions pending")
         self._recover()
+        self._alert_unchecked(market.unchecked_sessions)
         if not self.switch.status().halted:
             self.journal.put("firing", "")
         elif (

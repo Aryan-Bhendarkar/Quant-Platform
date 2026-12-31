@@ -320,3 +320,29 @@ def test_the_step_sits_before_market_data_and_market_data_waits_for_it(tmp_path:
     plain = default_steps(tmp_path)
     assert "official_bhavcopy" not in [s.name for s in plain]
     assert "official_bhavcopy" not in plain[[s.name for s in plain].index("market_data")].needs
+
+
+# -- the retry of sessions still without their official file (owner decision 2026-12-31) --------
+
+
+def recheck(data: Path, archive: Archive) -> str | None:
+    return official.recheck(
+        data, [DAY, NEXT], transport=lambda: web.ThrottledTransport(archive), now=lambda: NOW
+    )
+
+
+def test_a_missing_session_is_asked_for_again(tmp_path: Path) -> None:
+    missing = recheck(tmp_path, Archive(status={"20261207": 404}))
+    assert missing is not None and "2026-12-07" in missing and "2026-12-08" not in missing
+    archive = Archive()
+    assert recheck(tmp_path, archive) is None
+    assert archive.calls == ["BhavCopy_NSE_CM_0_0_0_20261207_F_0000.csv.zip"]
+
+
+def test_a_retry_never_goes_past_a_refusal(tmp_path: Path) -> None:
+    first = Archive(status={"20261208": 403})
+    note = recheck(tmp_path, first)
+    assert note is not None and "nse-clear" in note and len(first.calls) == 1
+    again = Archive()
+    assert "nse-clear" in str(recheck(tmp_path, again))
+    assert again.calls == []

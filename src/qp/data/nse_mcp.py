@@ -856,6 +856,9 @@ def since_last_pass(folder: Path, session: date) -> tuple[int, int]:
     return unpassed, partly
 
 
+NO_CLOSE = "no stored EQ close"
+
+
 @dataclass(frozen=True)
 class CloseVerification:
     """Which of the closes asked about for `session` are not verified, and why."""
@@ -908,7 +911,7 @@ def close_verification(
         if symbol in doubled:
             unverified[symbol] = "two stored closes: which one is held is not known"
         elif symbol not in held:
-            unverified[symbol] = "no stored EQ close"
+            unverified[symbol] = NO_CLOSE
         elif distrust:
             unverified[symbol] = distrust
         elif (ours := _number(held[symbol])) is None:
