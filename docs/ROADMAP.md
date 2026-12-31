@@ -145,6 +145,18 @@ Nifty 50 TRI, max drawdown, the number of trials behind the chosen strategy, eve
 line, and the holdout result opened once. The verifier signs the report. Anything the data cannot
 support is marked unverified in the report.
 
+## M11: Research paper (see docs/END-GOAL.md)
+
+Starts after the momentum verdict (rules rewrite step 6, or 6b if reached), pass or fail, and only
+while it takes no time from the later steps. Code stays outside `src/qp` and `config`; a change that
+must go there is (P). Needs Aryan's approval for a separate paper ledger (CLAUDE.md rule 4) first.
+- R-1: survivor-only research runner, and the agent run on both data sets.
+- R-2: planted-edge harness and the gate's detection rate.
+
+**Done-check:** a test proves the live path cannot enable either mode; the platform's trial count
+and code fingerprint are unchanged by paper-only work; an arXiv draft reports every result with its trial
+count.
+
 ## Standing work (any milestone)
 
 - Keep `docs/STATUS.md`, `docs/HANDOFF.md` and the ticket index current at the end of every run.

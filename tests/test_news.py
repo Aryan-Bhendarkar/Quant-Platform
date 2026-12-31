@@ -1,6 +1,7 @@
 """P0-17: collecting filings, reading them with a locked-down Claude, and never failing the run."""
 
 import ast
+import hashlib
 import json
 import subprocess
 import urllib.error
@@ -565,3 +566,47 @@ def test_a_research_note_is_invisible_before_it_was_computed(tmp_path: Path) -> 
         assert (note["session"], note["points"]) == (SESSION, body["points"])
         assert note["computed_at"] == datetime(2026, 12, 12, 2, 0)  # noqa: DTZ001 (naive UTC)
         assert store.research_as_of(computed, "v2") == []
+
+
+class BandFeed(Feed):
+    """A feed that also serves the band list; `missing` sessions answer 404."""
+
+    def __init__(self, *missing: date) -> None:
+        super().__init__([entry()])
+        self.missing = [f"sec_list_{day:%d%m%Y}.csv" for day in missing]
+        self.asked: list[str] = []
+
+    def download(self, url: str, destination: Path) -> tuple[str, int]:
+        name = url.rsplit("/", 1)[1]
+        self.asked.append(name)
+        if name in self.missing:
+            raise urllib.error.HTTPError(url, 404, "Not Found", None, None)  # type: ignore[arg-type]
+        rows = "".join(f"S{i},EQ,A LIMITED,20,-\n" for i in range(1200))
+        body = ("Symbol,Series,Security Name,Band,Remarks\n" + rows).encode()
+        destination.write_bytes(body)
+        return hashlib.sha256(body).hexdigest(), len(body)
+
+
+def held_lists(*days: date) -> list[str]:
+    return [f"sec_list_{day:%d%m%Y}.csv" for day in days]
+
+
+def with_bands(tmp_path: Path, feed: BandFeed) -> str:
+    return run_step(tmp_path, feed, Claude(), previous_session=lambda _: PREVIOUS)
+
+
+def test_the_band_lists_of_the_last_two_sessions_are_kept_once(tmp_path: Path) -> None:
+    feed = BandFeed()
+    for _ in range(2):
+        assert "bands" not in with_bands(tmp_path, feed)
+    assert feed.asked == held_lists(PREVIOUS, SESSION)
+
+
+def test_todays_list_not_being_out_yet_is_not_a_failure(tmp_path: Path) -> None:
+    feed = BandFeed(SESSION)  # SESSION is today
+    assert "bands" not in with_bands(tmp_path, feed)
+    assert feed.asked == held_lists(PREVIOUS, SESSION)
+
+
+def test_a_past_list_that_is_missing_is_reported(tmp_path: Path) -> None:
+    assert "bands failed" in with_bands(tmp_path, BandFeed(PREVIOUS))

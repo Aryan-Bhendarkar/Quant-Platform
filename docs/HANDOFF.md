@@ -72,7 +72,11 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
   **Before January's NSE files are filed:** fix how the advisor scorer dates its action coverage
   (#76, known limits), and file the 2026 and 2027 corporate-actions files together. **For build
   order step 4:** call `KillSwitch.first_start` with paths taken from the same source as the `Oms`,
-  and supply `unchecked_sessions`, `merged`, `ex_dates` and `bands` to the order system.
+  and supply `unchecked_sessions`, `merged`, `ex_dates` and `bands` to the order system
+  (`main` now keeps NSE's price band list, `qp.data.price_bands`; it is not wired to `bands`).
+- 2026-12-30 (evening): dated sector rows for 313 securities NSE's list does not label; coverage is
+  100% for every month of 2005-2024. Live money is off the table for now (owner); live size is
+  undecided. The owner started the owner-mode session for P1-12.
 - 2026-12-30 (later): imported the real Nifty Total Market list (750 symbols, fetched once through
   `nse_web`). Sector coverage is 56-89% for 2005-2019, 92% in 2020, 95-99% for 2021-2024; the rules
   need 95%, and 313 of 705 companies in the universe have no label. Owner decisions: paper at
