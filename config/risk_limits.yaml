@@ -5,6 +5,7 @@ version: 1
 capital:
   max_live_capital_inr: 100000      # hard ceiling until graduation
   initial_live_capital_inr: 25000
+  paper_capital_inr: 1000000        # backtest, validation, holdout and the paper account
 
 instruments:
   allowed_segments: [NSE_EQ]        # cash equity, delivery only

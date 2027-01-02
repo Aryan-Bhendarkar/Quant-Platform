@@ -10,6 +10,7 @@ import json
 import threading
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -225,11 +226,28 @@ def test_the_look_runs_the_strategy_on_the_holdout_and_records_it(setup: SimpleN
     rows = ledger.read(setup.book)[1:]
     assert [r["status"] for r in rows] == ["holdout", "holdout_completed"]
     assert ledger.trials_in(rows) == 2
+    assert "at capital 1000000" in rows[-1]["notes"]
     assert {r["strategy_version"] for r in rows} == {trials.code_version()}
     assert setup.marker.is_file()
     assert not guard.opened()
     assert holdout.research_prices(setup.data).collect()["date"].max() < START
     assert not (setup.data / "features").exists()  # computed in memory, nothing left behind
+
+
+def test_the_look_runs_at_the_paper_capital(
+    setup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = bt.backtest
+    capitals: list[Decimal] = []
+
+    def spy(name: str, data: bt.MarketData, **kwargs: Any) -> bt.BacktestRun:
+        run = real(name, data, **kwargs)
+        capitals.append(run.capital)
+        return run
+
+    monkeypatch.setattr(bt, "backtest", spy)
+    _open(setup)
+    assert capitals == [Decimal(1_000_000)] * 2  # the rehearsal and the look
 
 
 def test_the_look_is_recorded_before_any_holdout_row_is_read(

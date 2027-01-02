@@ -31,17 +31,21 @@ from qp.execution.types import (
     SentOrder,
     SessionData,
 )
+from qp.risk import config as risk_config
 from qp.validation.costs import CostsConfig, settlement_charges
 
 
 class PaperAdapter:
     dedupes_client_ids = True
 
-    def __init__(self, path: Path, initial_cash: Decimal, costs: CostsConfig) -> None:
+    def __init__(self, path: Path, initial_cash: Decimal | None, costs: CostsConfig) -> None:
+        """A new account starts with `initial_cash`, or the protected paper capital if None."""
         self.path, self.costs = path, costs
         if path.exists():
             self._state: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
         else:
+            if initial_cash is None:
+                initial_cash = risk_config.load().config.capital.paper()
             self._state = {
                 "cash": str(initial_cash),
                 "positions": {},

@@ -54,6 +54,15 @@ Count = Annotated[int, Field(gt=0)]
 class Capital(_Model):
     max_live_capital_inr: Money
     initial_live_capital_inr: Money
+    # None only in a version committed before this setting existed: that version is still the one
+    # in force for `DELAY` after the commit that adds it, and must keep loading.
+    paper_capital_inr: Money | None = None
+
+    def paper(self) -> Decimal:
+        """The starting cash of the paper account, or `ConfigError`: there is no default."""
+        if self.paper_capital_inr is None:
+            raise ConfigError("capital.paper_capital_inr is not in the limits in force")
+        return self.paper_capital_inr
 
     @model_validator(mode="after")
     def _ordered(self) -> Self:

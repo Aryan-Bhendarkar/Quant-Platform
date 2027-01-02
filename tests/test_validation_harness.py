@@ -507,9 +507,20 @@ def test_the_cost_config_is_not_changed_by_the_stress() -> None:
 # --- golden ---------------------------------------------------------------------------------------
 
 
+def test_the_default_capital_is_the_protected_paper_capital(run: bt.BacktestRun) -> None:
+    assert run.capital == Decimal(1_000_000)
+
+
 @pytest.mark.golden
-def test_golden_backtest(run: bt.BacktestRun) -> None:
+def test_golden_backtest(data: bt.MarketData) -> None:
     """Deterministic synthetic data. A change here is a change to money math: explain it."""
+    run = bt.backtest(
+        "index_trend_filter",
+        data,
+        coverage=Coverage.FULL,
+        experiment="t",
+        capital=Decimal(100_000),
+    )
 
     def got(value: float) -> object:
         return pytest.approx(value, rel=1e-6)

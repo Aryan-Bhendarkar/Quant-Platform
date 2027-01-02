@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
@@ -26,6 +26,8 @@ from qp.execution.fills import cost_rates, limit_price, price_fill
 from qp.execution.ledger import day_settlement
 from qp.execution.paper import PaperAdapter
 from qp.execution.types import AdapterRejected, Fill, GttStop, SentOrder
+from qp.risk import config as risk_config
+from qp.risk.config import LoadedConfig
 from qp.validation.costs import charges, settlement_charges
 
 
@@ -209,3 +211,11 @@ def test_on_a_split_day_the_limit_is_in_the_new_shares(
         (fill,) = ordered
         assert fill.quantity == 10
         assert fill.price == price_fill(side, "S00", 10, level, day, COSTS).price  # type: ignore[arg-type]
+
+
+def test_a_new_paper_broker_starts_with_the_paper_capital(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loaded = LoadedConfig(CONFIG, "c", datetime.now(UTC))
+    monkeypatch.setattr(risk_config, "load", lambda: loaded)
+    assert PaperAdapter(tmp_path / "b.json", None, COSTS).cash() == D(1_000_000)

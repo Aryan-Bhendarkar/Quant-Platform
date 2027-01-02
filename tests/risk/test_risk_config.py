@@ -237,3 +237,19 @@ def test_the_limits_cannot_be_changed_at_runtime() -> None:
     cfg = parse(TEXT)
     with pytest.raises(Exception, match="frozen"):
         cfg.position.max_weight_per_stock = Decimal(1)  # type: ignore[misc]
+
+
+def test_paper_capital_is_ten_lakh_and_the_live_ceiling_is_unchanged() -> None:
+    capital = parse(TEXT).capital
+    assert capital.paper() == Decimal(1_000_000)
+    assert capital.max_live_capital_inr == Decimal(100_000)
+    assert capital.initial_live_capital_inr == Decimal(25_000)
+
+
+def test_limits_without_paper_capital_still_load_but_give_no_paper_capital() -> None:
+    """The version in force for 24 hours after this setting is added has no such key."""
+    old = yaml.safe_load(TEXT)
+    old["capital"].pop("paper_capital_inr", None)
+    capital = parse(yaml.safe_dump(old)).capital
+    with pytest.raises(ConfigError, match="paper_capital_inr"):
+        capital.paper()
