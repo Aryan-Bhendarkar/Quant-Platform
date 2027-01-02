@@ -32,6 +32,7 @@ import numpy as np
 from qp.decision.stops import disaster_stop_price
 from qp.risk.config import RiskConfig
 from qp.risk.killswitch import KillStatus, Observations, evaluate
+from qp.risk.marks import UNCHECKED_LIMIT
 from qp.validation.costs import CostsConfig, CostsError, charges, etf_instrument
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -137,6 +138,8 @@ class GateState:
     # completed sessions, up to and including `last_session`, that the daily run has not yet
     # processed. Buys need 0; exits go through up to the catch-up limit.
     pending_sessions: int | None
+    # sessions in a row with a held close still unchecked (`qp.risk.marks`); None is unknown
+    unchecked_sessions: int | None
     mode: str  # "paper" or "live"
     graduated: bool  # live capital may rise from the initial to the maximum
     kill: KillStatus | None  # `KillSwitch.status()`
@@ -158,6 +161,9 @@ class GateState:
     build: Build | None  # `None` if no plan is open
     running_share: Decimal  # the running sleeves' total `capital_share`
     rung_active: bool  # the -15% rung has latched and not yet lifted
+    # holdings with no usable quote: (last price, for the caps; marked price, for equity)
+    stuck: Mapping[str, tuple[Decimal, Decimal]]
+    stressed: bool  # too much of the book is unpriced for an unknown reason (`qp.risk.marks`)
 
 
 @dataclass(frozen=True)
@@ -283,6 +289,10 @@ def _order_reasons(order: Order, state: GateState, config: RiskConfig) -> list[s
     close = _fresh_close(state, order.symbol)
     if close is None:
         out.append("no_fresh_price")
+    unchecked = state.unchecked_sessions
+    checked = _count(unchecked) and unchecked < UNCHECKED_LIMIT  # type: ignore[operator]
+    if order.origin != KILL_ORIGIN and not checked:  # no buys and no sells, and no halt
+        out.append("unchecked_prices")
     band = config.orders.max_price_deviation_from_last_close
     forced = order.side == "sell" and order.origin in (KILL_ORIGIN, FORCED_ORIGIN)
     if not _money(order.limit_price):
@@ -305,16 +315,21 @@ class _Book:
         self.cash = state.cash if _money(state.cash, zero=True) else None
         self.value: dict[str, Decimal] = {}  # held and open buys, at close and limit
         self.priced = True
+        cut = _ZERO  # what the marks take off the last prices of stuck names
         for symbol, position in holdings.items():
             close = _fresh_close(state, symbol)
-            if close is None or not _count(position.quantity):
+            mark = close
+            if close is None and symbol in state.stuck:
+                close, mark = state.stuck[symbol]
+            if close is None or mark is None or not _count(position.quantity):
                 self.priced = False
             elif position.quantity:
                 self.value[symbol] = close * position.quantity
+                cut += (close - mark) * position.quantity
         self.equity = (
             None
             if self.cash is None or not self.priced
-            else self.cash + sum(self.value.values(), _ZERO)
+            else self.cash + sum(self.value.values(), _ZERO) - cut
         )
         self.open_buys = [o for o in open_orders if o.side == "buy"]
         for order in self.open_buys:
@@ -427,6 +442,8 @@ def _buy_reasons(
         return out  # the move to the safe ETF: only cash and the capital ceiling size it
     if book.equity is None:
         out.append("unpriced_holding")
+    if state.stressed:
+        out.append("unpriced_book")
     if not _money(state.equity_peak):
         out.append("unknown_drawdown")
     if not _money(state.turnover_used, zero=True):

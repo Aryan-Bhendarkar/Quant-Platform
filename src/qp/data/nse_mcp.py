@@ -856,6 +856,9 @@ def since_last_pass(folder: Path, session: date) -> tuple[int, int]:
     return unpassed, partly
 
 
+NO_CLOSE = "no stored EQ close"
+
+
 @dataclass(frozen=True)
 class CloseVerification:
     """Which of the closes asked about for `session` are not verified, and why."""
@@ -863,11 +866,17 @@ class CloseVerification:
     session: date
     asked: int
     unverified: dict[str, str]  # symbol -> reason
+    official_day: bool = False  # the session's official bhavcopy is stored
 
     @property
     def verified(self) -> bool:
         """True only if something was asked about and every one of them is verified."""
         return self.asked > 0 and not self.unverified
+
+    @property
+    def traded_unverified(self) -> tuple[str, ...]:
+        """Those with a stored close that is not verified: a name with no close did not trade."""
+        return tuple(s for s, why in self.unverified.items() if why != NO_CLOSE)
 
 
 def close_verification(
@@ -899,12 +908,16 @@ def close_verification(
         distrust = "the session is suspect: NSE showed a different close"
     found = report.get("confirmed")
     confirmed: dict[str, Any] = found if isinstance(found, dict) else {}
+    stored = stored_closes(rows, read_broker_prices(data_dir), session)["symbol"]
+    doubled = set(stored.filter(stored.is_duplicated()))
     asked = sorted(set(held) if symbols is None else set(symbols))
     unverified: dict[str, str] = {}
     for symbol in asked:
         agreed = _number(confirmed.get(symbol))
-        if symbol not in held:
-            unverified[symbol] = "no stored EQ close"
+        if symbol in doubled:
+            unverified[symbol] = "two stored closes: which one is held is not known"
+        elif symbol not in held:
+            unverified[symbol] = NO_CLOSE
         elif distrust:
             unverified[symbol] = distrust
         elif (ours := _number(held[symbol])) is None:
@@ -913,7 +926,7 @@ def close_verification(
             agreed is None or not abs(ours - agreed) <= CLOSE_TOLERANCE
         ):
             unverified[symbol] = "not the official bhavcopy close and not confirmed against NSE"
-    return CloseVerification(session, len(asked), unverified)
+    return CloseVerification(session, len(asked), unverified, bool(official))
 
 
 def write_report(folder: Path, report: CheckReport, status: str, detail: str = "") -> Path:

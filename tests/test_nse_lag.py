@@ -155,8 +155,7 @@ def test_a_night_where_nse_moved_on_is_degraded_and_does_not_fail(tmp_path: Path
 def test_every_other_non_pass_still_counts(tmp_path: Path, transport: Nse) -> None:
     two_skipped(tmp_path)
     stored(tmp_path)
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, transport).run(TODAY)
+    assert "3 sessions" in evening(tmp_path, transport).run(TODAY)
     assert report_of(tmp_path)["lag_only"] is False
 
 
@@ -167,8 +166,9 @@ def test_one_sampled_close_left_unverified_by_an_error_still_counts(tmp_path: Pa
     first = Nse(MOVED_ON)
     evening(tmp_path, first).run(TODAY)
     two_skipped(tmp_path)
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, Nse(MOVED_ON, broken=frozenset({first.history[-1]}))).run(TODAY)
+    assert "3 sessions" in evening(
+        tmp_path, Nse(MOVED_ON, broken=frozenset({first.history[-1]}))
+    ).run(TODAY)
     report = report_of(tmp_path)
     assert (report["checked"], len(report["unverified"]), report["lag_only"]) == (29, 1, False)
 
@@ -196,8 +196,7 @@ def test_a_moved_on_night_does_not_clear_a_suspect_session(tmp_path: Path) -> No
 def test_a_non_finite_nse_close_confirms_nothing(tmp_path: Path, close: float | str) -> None:
     two_skipped(tmp_path)
     stored(tmp_path)
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, Nse(MOVED_ON, close=close)).run(TODAY)
+    assert "3 sessions" in evening(tmp_path, Nse(MOVED_ON, close=close)).run(TODAY)
     report = report_of(tmp_path)
     assert (report["checked"], len(report["unverified"]), report["lag_only"]) == (0, 30, False)
     assert (report["confirmed"], report["mismatches"]) == ({}, {})
@@ -225,8 +224,7 @@ def test_a_gutted_store_is_not_exempt(tmp_path: Path) -> None:
     two_skipped(tmp_path)
     import_file(bhavcopy(tmp_path / "files", date(2030, 1, 2)), tmp_path)  # no file for SESSION
     broker_rows(tmp_path, SYMBOLS[:3])
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
+    assert "3 sessions" in evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
     report = report_of(tmp_path)
     assert (report["checked"], report["in_scope"], report["lag_only"]) == (3, 40, False)
 
@@ -240,8 +238,7 @@ def test_a_mostly_owner_accepted_night_is_not_exempt(tmp_path: Path, accepted: i
     (tmp_path / "checks" / "nse_mcp" / "accepted.json").write_text(
         json.dumps({SESSION.isoformat(): reasons}), encoding="utf-8"
     )
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
+    assert "3 sessions" in evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
     report = report_of(tmp_path)
     assert (report["checked"], report["lag_only"]) == (40 - accepted, False)
 
@@ -302,8 +299,7 @@ def test_a_short_bhavcopy_is_not_exempt(tmp_path: Path) -> None:
     two_skipped(tmp_path)
     full_day_before(tmp_path)
     stored(tmp_path, FULL[:3])
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
+    assert "3 sessions" in evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
     report = report_of(tmp_path)
     assert (report["held"], report["in_scope"], report["lag_only"]) == (3, 250, False)
 
@@ -314,8 +310,7 @@ def test_a_broker_night_holding_30_of_250_is_not_exempt(tmp_path: Path) -> None:
     two_skipped(tmp_path)
     full_day_before(tmp_path)
     broker_rows(tmp_path, FULL[:30])
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
+    assert "3 sessions" in evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
     report = report_of(tmp_path)
     assert (report["checked"], report["held"], report["in_scope"]) == (30, 30, 250)
     assert report["lag_only"] is False
@@ -332,8 +327,7 @@ def test_a_full_day_after_a_full_day_is_exempt(tmp_path: Path) -> None:
 def test_with_no_bhavcopy_the_scope_is_unknown_and_nothing_is_exempt(tmp_path: Path) -> None:
     two_skipped(tmp_path)
     broker_rows(tmp_path, SYMBOLS)
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
+    assert "3 sessions" in evening(tmp_path, Nse(MOVED_ON)).run(TODAY)
     assert (report_of(tmp_path)["in_scope"], report_of(tmp_path)["lag_only"]) == (0, False)
 
 
@@ -453,7 +447,7 @@ DAYS = [date(2030, 1, d) for d in (1, 2, 3, 4, 7, 8, 9, 10)]
 
 def nights(data: Path, kinds: str) -> list[str]:
     """Run one evening per letter (s: skipped, l: lag, p: passing), returning what each said:
-    the note, "" for none, or "failed"."""
+    the note, "" for none, "alerted" for the too-long alert (ADR 0027), or "failed"."""
     said = []
     for kind, target, night in zip(kinds, DAYS, DAYS[1:], strict=False):
         import_file(bhavcopy(data / "files", target), data)
@@ -462,7 +456,8 @@ def nights(data: Path, kinds: str) -> list[str]:
         if kind == "p":  # a run on a later day, not a normal night: a sample passes
             step = evening(data, transport, night=date(2030, 1, 20), target=target)
         try:
-            said.append(step.run(night) or "")
+            note = step.run(night) or ""
+            said.append("alerted" if "has not passed" in note else note)
         except RuntimeError:
             said.append("failed")
     return said
@@ -471,14 +466,14 @@ def nights(data: Path, kinds: str) -> list[str]:
 @pytest.mark.leakage
 def test_lag_nights_do_not_reset_the_count(tmp_path: Path) -> None:
     said = nights(tmp_path, "slsls")
-    assert said[:4].count("failed") == 0
-    assert said[4] == "failed"
+    assert said[:4].count("alerted") == 0
+    assert said[4] == "alerted"
 
 
 @pytest.mark.leakage
 @pytest.mark.parametrize("kinds", ["sll", "lls", "slsl", "lllll", "spls"])
 def test_lag_nights_do_not_count_towards_the_three(tmp_path: Path, kinds: str) -> None:
-    assert "failed" not in nights(tmp_path, kinds)
+    assert not {"alerted", "failed"} & set(nights(tmp_path, kinds))
 
 
 def test_partly_verified_sessions_are_counted_since_the_last_pass(tmp_path: Path) -> None:
@@ -490,7 +485,7 @@ def test_partly_verified_sessions_are_counted_since_the_last_pass(tmp_path: Path
 
 def test_from_the_fifth_partly_verified_session_the_note_asks_for_a_look(tmp_path: Path) -> None:
     said = nights(tmp_path, "llllsll")
-    assert "failed" not in said
+    assert not {"alerted", "failed"} & set(said)
     assert not any("NEEDS A LOOK" in note for note in said[:5])  # 4 partly verified, 1 skipped
     assert "5 partly verified session(s) in a row" in said[5]
     # the skipped night did not fully pass either, so it is in the number of sessions
@@ -504,8 +499,7 @@ def test_reports_written_before_the_rule_still_count(tmp_path: Path) -> None:
     for day in ("2030-01-01", "2030-01-02"):
         put_report(tmp_path, day, status="incomplete", lag_problem=True, checked=30)
     stored(tmp_path)
-    with pytest.raises(RuntimeError, match="3 sessions"):
-        evening(tmp_path, Nse(MOVED_ON, down=True)).run(TODAY)
+    assert "3 sessions" in evening(tmp_path, Nse(MOVED_ON, down=True)).run(TODAY)
 
 
 # --- many nights through the real daily run ----------------------------------------------------
@@ -704,3 +698,12 @@ def test_two_series_on_one_day_confirm_nothing(tmp_path: Path) -> None:
 
     report = check_closes(api(tmp_path, two), held, SESSION)
     assert report.unverified == ["AAA"] and not report.confirmed and not report.mismatches
+
+
+def test_a_symbol_with_two_rows_and_no_eq_is_not_verified(tmp_path: Path) -> None:
+    file = bhavcopy(tmp_path / "files", SESSION, ["AAA"])
+    text = file.read_text(encoding="utf-8").replace(",EQ,", ",BE,")
+    header, row = text.strip().split("\n")
+    file.write_text("\n".join([header, row, row.replace(",BE,", ",BZ,")]) + "\n", encoding="utf-8")
+    import_file(file, tmp_path)
+    assert not close_verification(tmp_path, SESSION, ["AAA"]).verified

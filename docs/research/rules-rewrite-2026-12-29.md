@@ -152,6 +152,9 @@ beside it, for the index too.
 - A restart with a written reason in the log does not count against `manual_overrides_allowed: 0`.
   Only the restart is exempt: a manual halt, other than the kill-switch drill, still counts, because
   it sells the book (our reading of the decision, not Aryan's words).
+- 2026-12-31, on fix 11: unchecked closing prices alert and are fetched again automatically, with
+  no halt. Still unchecked after 5 trading days: no new buys, nothing sold, until they are checked
+  (ADR 0027).
 - Live money is not being planned for now. The live starting amount is undecided.
 
 ## Build order

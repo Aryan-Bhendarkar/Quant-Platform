@@ -23,7 +23,7 @@ import shutil
 import urllib.error
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -163,3 +163,42 @@ def step(
         return None
 
     return official_bhavcopy
+
+
+def recheck(
+    data_dir: Path,
+    sessions: Sequence[date],
+    *,
+    transport: Callable[[], Any] = nse_web.nse_transport,
+    now: Callable[[], datetime] = lambda: datetime.now(IST),
+) -> str | None:
+    """Ask again for every one of `sessions` still without its official file, newest first, and
+    name those still missing. A day already held costs no request. A refusal stops it for good
+    (ADR 0021): no retry goes round one."""
+    missing: list[date] = []
+    broken: list[str] = []
+    waiting = sorted(sessions, reverse=True)
+    for index, day in enumerate(waiting):
+        try:
+            outcome = ensure_official(data_dir, day, transport=transport, now=now)
+        except nse_web.NseRecordError:
+            raise
+        except Exception as error:  # one bad file must not stop the older days being asked
+            log.warning("official bhavcopy %s failed: %s", day, error)
+            broken.append(f"{day} ({type(error).__name__})")
+            continue
+        if outcome == "blocked":
+            reason = nse_web.block_reason(data_dir, now())
+            return f"official closes: blocked, `qp data nse-clear` to retry ({reason})"[
+                :NOTE_LENGTH
+            ]
+        if outcome == "unavailable":  # nothing more is asked this run: the network may be down
+            missing += [d for d in waiting[index:] if not has_day(data_dir, d)]
+            break
+        today = day == now().date() and now().time() < FINAL_AFTER
+        if outcome == "not_published" and not today:
+            missing.append(day)
+    if not missing and not broken:
+        return None
+    named = ", ".join([str(d) for d in sorted(missing)] + sorted(broken))
+    return f"closing prices not yet checked against the official file: {named}; will retry"

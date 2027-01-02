@@ -42,6 +42,7 @@ from qp.data.nse_mcp import NseMcp
 from qp.data.store import ConflictError, import_file, scan_prices
 from qp.data.update import MissingDataError, update_day
 from qp.monitor import commands as monitor_commands
+from qp.risk.marks import UNCHECKED_LIMIT
 from qp.validation.holdout import HoldoutError, holdout_start, research_prices
 
 app = typer.Typer(help="Quant platform command-line tool.", no_args_is_help=True)
@@ -59,6 +60,17 @@ universe_app = typer.Typer(help="Point-in-time index membership (P0-06).", no_ar
 data_app.add_typer(universe_app, name="universe")
 sectors_app = typer.Typer(help="Sector labels for the sector cap.", no_args_is_help=True)
 data_app.add_typer(sectors_app, name="sectors")
+
+
+# sessions whose missing official file every daily run asks for again: the limit and one over
+RECHECK_SESSIONS = UNCHECKED_LIMIT + 1
+
+
+def _sessions_back(calendar: NseCalendar, latest: date, count: int) -> list[date]:
+    days = [latest]
+    while len(days) < count:
+        days.append(calendar.previous_session(days[-1]))
+    return days[::-1]
 
 
 def _data_dir() -> Path:
@@ -813,6 +825,9 @@ def daily(
             ),
         ),
         max_pending=max_pending_sessions(),
+        recheck=lambda day: official_bhavcopy.recheck(
+            Path(data_dir), _sessions_back(calendar, day, RECHECK_SESSIONS)
+        ),
         notify=notify.telegram,
         catch_up_all=catch_up_all,
         news=news_job(
@@ -965,12 +980,13 @@ def _market_data(data_dir: Path, name: str) -> Any:
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
+        merged=_delisted(data_dir, "merged"),
         ex_dates=ex_dates(actions, history if history.height else None),
         sectors=labels,
     )
 
 
-def _delisted(data_dir: Path) -> Any:
+def _delisted(data_dir: Path, *statuses: str) -> Any:
     """`day` to the securities known on that day to be delisted or merged."""
     folder = data_dir / "reference" / "security_master"
     if not (folder / "securities.parquet").is_file():
@@ -987,7 +1003,7 @@ def _delisted(data_dir: Path) -> Any:
 
     def on(day: date) -> frozenset[str]:
         known = security_master.securities_as_of(master, day)
-        gone = known.filter(pl.col("status").is_in(["delisted", "merged"]))
+        gone = known.filter(pl.col("status").is_in(list(statuses or ("delisted", "merged"))))
         return frozenset(gone["security_id"].to_list())
 
     return on

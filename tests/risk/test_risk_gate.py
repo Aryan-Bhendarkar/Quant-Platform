@@ -77,6 +77,7 @@ def state(**changes: Any) -> GateState:
         last_session=LAST,
         holdings_session=LAST,
         pending_sessions=0,
+        unchecked_sessions=0,
         mode="paper",
         graduated=False,
         kill=RUNNING,
@@ -96,6 +97,8 @@ def state(**changes: Any) -> GateState:
         build=None,
         running_share=D(1),
         rung_active=False,
+        stuck={},
+        stressed=False,
     )
     return replace(base, **changes)
 
@@ -985,3 +988,62 @@ def test_only_a_forced_exit_may_be_five_percent_below_the_close(
 
 def test_a_forced_buy_gets_no_wider_band() -> None:
     assert not check([buy("S00", 10, limit_price=D(105), origin="forced")], state()).approved
+
+
+# --- holdings with no usable price (rules rewrite, fix 11) ---------------------------------------
+
+
+def stuck_book(**changes: Any) -> GateState:
+    """16 names of Rs 50,000; S00 has no quote today and is marked at Rs 65."""
+    base = held(BOOK)
+    assert base.quotes is not None
+    quotes = {s: q for s, q in base.quotes.items() if s != "S00"}
+    return replace(base, **{"quotes": quotes, "stuck": {"S00": (D(100), D(65))}, **changes})
+
+
+def test_other_names_keep_trading_around_a_stuck_one() -> None:
+    assert check([buy("NEW")], stuck_book()).approved
+
+
+def test_a_stuck_holding_the_gate_is_not_told_about_still_stops_buys() -> None:
+    assert_buy_rejected(buy("NEW"), stuck_book(stuck={}), "unpriced_holding")
+
+
+def test_a_stressed_book_buys_nothing() -> None:
+    assert_buy_rejected(buy("NEW"), stuck_book(stressed=True), "unpriced_book")
+
+
+# -- prices unchecked for too long (owner decision 2026-12-31) ----------------------------------
+
+
+@pytest.mark.parametrize("unchecked", [0, 4])
+def test_four_unchecked_sessions_change_nothing(unchecked: int) -> None:
+    book = held(BOOK, unchecked_sessions=unchecked)
+    result = gate.check([buy("NEW"), sell("S00")], book)
+    assert not result.rejected
+
+
+@pytest.mark.parametrize("unchecked", [5, 30, None, -1])
+def test_after_five_unchecked_sessions_nothing_is_bought_or_sold(unchecked: int | None) -> None:
+    book = held(BOOK, unchecked_sessions=unchecked)
+    orders = [buy("NEW"), sell("S00"), sell("S01", origin=gate.FORCED_ORIGIN)]
+    result = gate.check(orders, book)
+    assert not result.approved and not result.trimmed
+    assert all("unchecked_prices" in v.reasons for v in result.rejected)
+
+
+def test_a_kill_still_sells_while_prices_are_unchecked() -> None:
+    """A drawdown or manual halt is its own rule: the backstop is not one."""
+    halted = KillStatus(True, "manual: x", "h", triggers=frozenset({"manual"}))
+    book = held(BOOK, unchecked_sessions=9, kill=halted)
+    verdict = one(gate.check([sell("S00", origin=gate.KILL_ORIGIN)], book))
+    assert verdict.quantity == 100
+
+
+def test_a_stuck_name_counts_at_its_full_price_against_caps_and_at_its_mark_in_equity() -> None:
+    """Sector0 is S00 (1,800 shares, stuck, last 100, marked 65) and S05, S10, S15. Equity is
+    Rs 937,000, so 30% is 281,100 against 270,000 held at full price: room for 111 shares."""
+    holdings = {s: Position(1800 if s == "S00" else 300, D(90)) for s in BOOK}
+    quotes = {s: Quote(D(100), LAST) for s in ALL if s != "S00"}
+    book = state(holdings=holdings, cash=D("370000"), quotes=quotes, stuck={"S00": (D(100), D(65))})
+    assert one(gate.check([buy("S05", 300)], book)).quantity == 111

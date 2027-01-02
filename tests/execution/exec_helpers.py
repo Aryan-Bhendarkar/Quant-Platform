@@ -109,6 +109,7 @@ def market(last: date = LAST, trade: date = TRADE, **changes: Any) -> MarketCont
         trade_date=trade,
         last_session=last,
         pending_sessions=0,
+        unchecked_sessions=0,
         quotes={s: Quote(D(100), last) for s in ALL},
         instruments=instruments,
         flags=FlagCheck(trade, BLOCKING_FLAGS, frozenset(ALL), frozenset()),
@@ -134,7 +135,7 @@ def session(
 ) -> SessionData:
     every = {s: bar(s) for s in ALL}
     every.update(bars or {})
-    return SessionData(day, every, check or checked(day, ALL))
+    return SessionData(day, every, check or checked(day, ALL), frozenset())
 
 
 def buys(symbols: list[str], quantity: int = 100) -> list[Intent]:

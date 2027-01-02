@@ -63,6 +63,15 @@ from qp.risk.killswitch import (
     KillSwitchError,
     fire_plan,
 )
+from qp.risk.marks import (
+    MERGED,
+    UNCHECKED_LIMIT,
+    UNKNOWN,
+    UNVERIFIED,
+    Stuck,
+    equity_price,
+    stressed,
+)
 from qp.validation.costs import CostsConfig, Side
 
 # Statuses under which nothing is at the broker, so the same order may be tried again.
@@ -95,6 +104,7 @@ class SessionReport:
     assumed: tuple[str, ...]  # cost lines priced from an assumed rate (ADR 0019)
     mismatches: tuple[str, ...]
     notes: tuple[str, ...]
+    stressed: bool  # too much of the book unpriced to trust the marks
 
 
 def _band(market: MarketContext, symbol: str) -> Decimal | None:
@@ -183,7 +193,7 @@ class Oms:
         return sorted(
             (day, Decimal(r["equity"]))
             for day, r in self.journal.sessions().items()
-            if r["equity"] is not None and not r["unverified"]
+            if r["equity"] is not None and not r.get("doubtful", bool(r["unverified"]))
         )
 
     def _sync_restarts(self) -> None:
@@ -227,6 +237,70 @@ class Oms:
     def rung(self) -> str:
         """The -15% rung: "" off, "selling" while selling down, "active" once down."""
         return self.journal.get("rung") or ""
+
+    # -- holdings with no usable price ------------------------------------------------------
+
+    def _marks(self) -> dict[str, tuple[Decimal, int, str, bool]]:
+        """symbol -> (last price, sessions without a bar, cause, whether that price was ever
+        verified) at the last session."""
+        sessions = self.journal.sessions()
+        if not sessions:
+            return {}
+        stored = sessions[max(sessions)].get("marks", {})
+        return {s: (Decimal(p), n, c, ok) for s, (p, n, c, ok) in stored.items()}
+
+    def _stuck(self, usable: Mapping[str, object]) -> dict[str, Stuck]:
+        """The holdings with no usable quote this evening."""
+        last = self._marks()
+        return {
+            s: Stuck(q, last[s][0], last[s][2] or UNVERIFIED, last[s][1])
+            for s, q in self.positions().items()
+            if s not in usable and s in last
+        }
+
+    def _usable(self, market: MarketContext) -> dict[str, gate.Quote]:
+        return {s: q for s, q in market.quotes.items() if self._unverified(market, s) is None}
+
+    def _gate_marks(self, stuck: Mapping[str, Stuck]) -> tuple[bool, dict[str, Decimal]]:
+        """Whether the book is stressed, and each stuck name's price for equity."""
+        full = self.cash() + sum((s.last * s.quantity for s in stuck.values()), Decimal(0))
+        prices = self._marks()
+        full += sum(
+            (
+                prices[s][0] * q
+                for s, q in self.positions().items()
+                if s not in stuck and s in prices
+            ),
+            Decimal(0),
+        )
+        bad = stressed(stuck, equity=full)
+        return bad, {s: equity_price(v, bad=bad) for s, v in stuck.items()}
+
+    def _last_closes(self, intents: Sequence[Intent], market: MarketContext) -> MarketContext:
+        """A kill exit may go at the last verified close when today's is not verified."""
+        if market.check.session != market.last_session:
+            return market
+        last = self._marks()
+        names = {
+            i.symbol
+            for i in intents
+            if i.origin == gate.KILL_ORIGIN
+            and i.side == "sell"
+            and i.symbol in last
+            and last[i.symbol][3]  # a close that was never verified is no fallback
+            and i.symbol in market.quotes
+            and market.check.reason(i.symbol)
+        }
+        if not names:
+            return market
+        quotes = {s: gate.Quote(last[s][0], market.last_session) for s in names}
+        self.alert(f"kill exit at the last verified close: {', '.join(sorted(names))}")
+        check = replace(
+            market.check,
+            asked=market.check.asked | names,
+            unverified={s: r for s, r in market.check.unverified.items() if s not in names},
+        )
+        return replace(market, quotes={**market.quotes, **quotes}, check=check)
 
     # -- the build plan ---------------------------------------------------------------------
 
@@ -310,17 +384,24 @@ class Oms:
     def _rung_orders(self, market: MarketContext) -> list[tuple[str, int]]:
         """This evening's sell-down, or nothing once the book is within half the running share."""
         held = self.positions()
-        prices = {s: float(q.close) for s, q in market.quotes.items()}
+        usable = self._usable(market)
+        prices = {s: float(q.close) for s, q in usable.items()}
+        stuck = self._stuck(usable)
+        _, marked = self._gate_marks(stuck)
         equity = float(self.cash()) + sum(prices.get(s, 0.0) * q for s, q in held.items())
+        equity += sum(float(marked[s] * v.quantity) for s, v in stuck.items())
         safe = self.config.kill_switch.safe_etf
         unpriced = sorted(s for s, q in held.items() if q > 0 and s != safe and s not in prices)
         if unpriced:
             self.alert(f"drawdown: no price for {', '.join(unpriced)}, still selling down")
+        cap = float(market.running_share) / 2
+        stuck_value = sum(float(v.last * v.quantity) for s, v in stuck.items() if s != safe)
+        room = max(cap * equity - stuck_value, 0.0)  # stuck names count in full against the cap
         sells = rung_sells(
-            held,
+            {s: q for s, q in held.items() if s in prices},
             prices,
-            equity=equity,
-            cap=float(market.running_share) / 2,
+            equity=room / cap if cap > 0 else 0.0,
+            cap=cap,
             safe=safe,
         )
         if not sells and not unpriced:
@@ -396,8 +477,11 @@ class Oms:
         for order in self.journal.orders():
             today = order.status in WORKING and order.trade_date == market.trade_date
             if today and order.symbol in market.ex_dates:
+                at_broker = order.status == "open" or self.adapter.lookup(order.client_id)
                 self.adapter.cancel(order.client_id)
-                self.journal.save_order(replace(order, status="cancelled", reasons=("ex_date",)))
+                if at_broker:  # one in doubt stays in doubt
+                    done = replace(order, status="cancelled", reasons=("ex_date",))
+                    self.journal.save_order(done)
 
     def _trip(self, trigger: str, detail: str, *, again: bool = False) -> None:
         """Halt and, even if the halt cannot be saved, cancel the resting strategy orders."""
@@ -484,7 +568,9 @@ class Oms:
             ),
             Decimal(0),
         )
-        usable = {s: q for s, q in market.quotes.items() if self._unverified(market, s) is None}
+        usable = self._usable(market)
+        stuck = self._stuck(usable)
+        bad, marked = self._gate_marks(stuck)
         plan, held = self.plan(), book.positions()
         build = None if plan is None else gate.Build(plan.targets, self._waives(plan, held))
         return gate.GateState(
@@ -494,6 +580,7 @@ class Oms:
             last_session=market.last_session,
             holdings_session=max(sessions, default=market.last_session),
             pending_sessions=market.pending_sessions,
+            unchecked_sessions=market.unchecked_sessions,
             mode=self.mode,
             graduated=False,
             kill=self.switch.status(),
@@ -519,6 +606,8 @@ class Oms:
             build=build,
             running_share=market.running_share,
             rung_active=bool(self.rung()),
+            stuck={s: (v.last, marked[s]) for s, v in stuck.items()},
+            stressed=bad,
         )
 
     def _unverified(self, market: MarketContext, symbol: str) -> str | None:
@@ -539,6 +628,18 @@ class Oms:
             else:
                 self.alert(f"order {order.client_id} is in doubt: check it by hand")
 
+    def _alert_unchecked(self, sessions: int | None) -> None:
+        if sessions == 0:
+            return
+        count = "an unknown number of" if sessions is None else str(sessions)
+        now = (
+            "no buys and no sells until they are checked; nothing is halted or sold, and the "
+            "disaster stops stay"
+            if sessions is None or sessions >= UNCHECKED_LIMIT
+            else f"trading goes on; at {UNCHECKED_LIMIT} sessions buys and sells stop"
+        )
+        self.alert(f"closing prices unchecked for {count} session(s): {now}")
+
     def submit(self, intents: Sequence[Intent], market: MarketContext) -> list[OrderRecord]:
         """Send what the gate approves of `intents`, all judged as one batch. An order already
         sent (same day, symbol, side and origin) is returned as it stands. While the switch is
@@ -554,6 +655,7 @@ class Oms:
         if pending is None or pending > self.config.data.max_pending_sessions_to_catch_up:
             self._trip("stale_data", f"{pending} sessions pending")
         self._recover()
+        self._alert_unchecked(market.unchecked_sessions)
         if not self.switch.status().halted:
             self.journal.put("firing", "")
         elif (
@@ -568,6 +670,7 @@ class Oms:
         if self._stopped:
             raise KillSwitchError(self._stopped)
         self._cancel_ex_dates(market)
+        market = self._last_closes(intents, market)
         halted = self.switch.status().halted
 
         records: dict[int, OrderRecord] = {}
@@ -780,7 +883,7 @@ class Oms:
         notes = [*execution.notes, *self._record_stops(data, execution.fills, stops, atr)]
 
         book = self.ledger()
-        unverified, equity = [], book.cash
+        unverified = []
         for symbol in sorted({*book.positions(), *(f.symbol for f in execution.fills)}):
             reason = (
                 data.check.reason(symbol)
@@ -789,12 +892,14 @@ class Oms:
             )
             if reason:
                 unverified.append(f"{symbol}: {reason}")
-        for symbol, quantity in book.positions().items():
-            if symbol in data.bars:
-                equity += data.bars[symbol].close * quantity
-            else:
-                unverified.append(f"{symbol}: no close, equity unknown")
-        unknown = any(s not in data.bars for s in book.positions())
+        equity, marks, bad = self._value(data, unverified)
+        # a session whose only gaps are names that did not trade still sets the peak
+        doubtful = bad or data.check.session != day
+        doubtful = doubtful or any(
+            data.check.reason(s)
+            for s in {*book.positions(), *(f.symbol for f in execution.fills)}
+            if s in data.bars
+        )
         assumed = {line for f in execution.fills for line in f.charges.assumed}
         self.journal.save_session(
             day,
@@ -802,13 +907,46 @@ class Oms:
                 "fills": [fill_to(f) for f in execution.fills],
                 "expired": dict(execution.expired),
                 "dp_charge": str(settlement.total),
-                "equity": None if unknown else str(equity),
+                "equity": str(equity),
+                "marks": marks,
+                "stressed": bad,
+                "doubtful": doubtful,
                 "unverified": unverified,
                 "assumed": sorted(assumed | set(settlement.assumed)),
                 "mismatches": list(self.reconcile()),
                 "notes": notes,
             },
         )
+
+    def _value(
+        self, data: SessionData, unverified: list[str]
+    ) -> tuple[Decimal, dict[str, tuple[str, int, str, bool]], bool]:
+        """Equity at this session's close, what each holding was priced from, and whether too much
+        of the book was unpriced to trust it. Names marked by rule are added to `unverified`."""
+        book, prior = self.ledger(), self._marks()
+        priced, stuck, marks = book.cash, {}, {}
+        for symbol, quantity in book.positions().items():
+            bar = data.bars.get(symbol)
+            old = prior.get(symbol)
+            last = old[0] / (bar.ratio if bar else Decimal(1)) if old else None
+            verified = data.check.session == data.session and data.check.reason(symbol) is None
+            if bar and verified:
+                priced += bar.close * quantity
+                marks[symbol] = (str(bar.close), 0, "", True)
+                continue
+            known = bool(old and old[3])
+            if last is None:  # never verified since it was bought: its cost is the best we have
+                last = book.average_price(symbol)
+            missed = 0 if bar else (old[1] if old else 0) + 1
+            cause = UNVERIFIED if bar else MERGED if symbol in data.merged else UNKNOWN
+            stuck[symbol] = Stuck(quantity, last, cause, missed)
+            marks[symbol] = (str(last), missed, cause, known)
+            if not bar:
+                unverified.append(f"{symbol}: no close, marked as {cause}")
+        full = priced + sum((v.last * v.quantity for v in stuck.values()), Decimal(0))
+        bad = stressed(stuck, equity=full)
+        marked = sum((equity_price(v, bad=bad) * v.quantity for v in stuck.values()), Decimal(0))
+        return priced + marked, marks, bad
 
     def _record_orders(
         self,
@@ -916,6 +1054,7 @@ class Oms:
             tuple(raw["assumed"]),  # type: ignore[arg-type]
             tuple(raw["mismatches"]),  # type: ignore[arg-type]
             tuple(raw["notes"]),  # type: ignore[arg-type]
+            bool(raw.get("stressed", False)),
         )
 
     def _after(self, report: SessionReport) -> None:
@@ -927,6 +1066,8 @@ class Oms:
             self.alert(f"UNVERIFIED {report.session}: {'; '.join(report.unverified)}")
         if report.mismatches:
             self._trip("reconciliation_mismatch", "; ".join(report.mismatches))
+        if report.stressed:  # the ladder below judges the book at those last prices
+            self.alert(f"unpriced holdings on {report.session}: last prices used, stop buys")
         if report.equity is None:
             return
         reference = self.lifetime_reference()
@@ -936,7 +1077,7 @@ class Oms:
             return
         peak = max(self.peak(), report.equity)
         rung = gate.ladder_rung(report.equity, peak, self.config)
-        if rung == "halve_exposure" and not report.unverified and not self.rung():
+        if rung == "halve_exposure" and not self.rung():
             with self.journal.transaction():
                 self.journal.put("rung", "selling")
                 self._save_plan(None)  # every risky name is being sold: none is bought back
