@@ -23,7 +23,8 @@ when they are checked.
   `unchecked_sessions` reaches it, or is unknown. It is not a kill-switch halt: nothing needs a
   restart, and the next evening with checked prices trades again.
 - `pipelines.paper.unchecked_sessions` counts back from the last session while a held close that
-  traded is unchecked, judged as known now, so a late file ends the count.
+  traded is unchecked, or a held name has no close on a session with no official file yet. It is
+  judged as known now, so a late file ends the count.
 - Every `qp run daily`, including one with nothing pending, asks again for the official file of
   each of the last 6 sessions that lacks it, and alerts while one is missing. The schedule is the
   existing task: weekdays 07:30 and 19:30, and at logon. ADR 0017 limits and ADR 0021 hold: after

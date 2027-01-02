@@ -1005,7 +1005,7 @@ class _Decider:
             last_session=day,
             holdings_session=day,
             pending_sessions=0,
-            unchecked_sessions=0,  # history is stored from official files
+            unchecked_sessions=0,  # history is assumed checked (ADR 0014)
             mode="paper",
             graduated=False,
             kill=KillStatus(halted, "drawdown_ladder" if halted else ""),

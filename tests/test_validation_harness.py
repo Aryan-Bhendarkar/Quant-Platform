@@ -23,6 +23,7 @@ from qp.decision.plan import BuildPlan
 from qp.decision.sleeve import reached, switch_target
 from qp.features.compute import compute_features
 from qp.features.store import FeatureView
+from qp.strategies.base import SIGNAL_SCHEMA
 from qp.validation import backtest as bt
 from qp.validation import gates, ledger, tearsheet, trials
 from qp.validation import validate as validation
@@ -1055,3 +1056,18 @@ def test_the_backtest_sell_down_counts_a_stuck_name_in_full() -> None:
         limits=SimpleNamespace(kill_switch=SimpleNamespace(safe_etf="SAFE")),
     )
     assert bt._Decider._rung_sells(decider) == [("A", -4)]  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("stressed", [True, False])
+def test_a_rebalance_under_stress_lifts_no_rung(
+    stressed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book, decider, days = _stuck_book(100)
+    book.stressed, decider.rung, decider.peak = stressed, "active", book.equity()
+    signals = pl.DataFrame(schema=SIGNAL_SCHEMA)
+    view = SimpleNamespace(no_view=None, signals=signals)
+    monkeypatch.setattr(decider, "due", lambda *_: True)
+    monkeypatch.setattr(decider.strategy, "evaluate", lambda *_: view)
+    monkeypatch.setattr(decider, "_make_plan", lambda *_: None)
+    decider.orders(days[600], days[601], 600)
+    assert decider.rung == ("active" if stressed else "")
