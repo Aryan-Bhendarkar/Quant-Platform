@@ -46,3 +46,10 @@ stops and gets a proposal in `docs/proposals/`.
 - The practice folder. Default proposed: `$QP_DATA_DIR/practice/<name>/`.
 - Missed evenings: piece 1 settles them all, then builds the orders, so the 5-session catch-up halt
   fires only if `Inputs` reports `pending_sessions` above 5. Piece 4 must say which count it passes.
+
+## Notes for piece 4 (from the piece 1 review)
+
+- `targets` must raise, not return None, when data is missing: None is kept as the evening's decision.
+- Targets after a kill must include `LIQUIDBEES: 0`, so the restart build can sell it first.
+- Build `Account` only through `account()`.
+

@@ -65,7 +65,8 @@ class Inputs(Protocol):
     ) -> MarketContext: ...
 
 
-# This evening's quantities to hold, or None if it is not a rebalance.
+# This evening's quantities to hold, or None if it is not a rebalance. None is kept as the evening's
+# decision, so missing data must raise instead.
 Targets = Callable[[Oms, MarketContext], Mapping[str, int] | None]
 
 
