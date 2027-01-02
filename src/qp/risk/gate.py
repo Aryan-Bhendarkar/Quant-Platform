@@ -88,6 +88,8 @@ class Quote:
 class Instrument:
     kind: str  # "share" or "etf"
     sector: str | None
+    # an ETF's sleeve's `capital_share`, its weight cap. The safe ETF has none.
+    cap: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -189,6 +191,10 @@ def _money(value: object, *, zero: bool = False) -> bool:
     if not isinstance(value, Decimal) or not value.is_finite():
         return False
     return value >= 0 if zero else value > 0
+
+
+def _share_of_book(value: object) -> bool:
+    return isinstance(value, Decimal) and value.is_finite() and 0 < value <= 1
 
 
 def _count(value: object) -> bool:
@@ -413,9 +419,10 @@ def _risk_buy_reasons(order: Order, book: _Book, rows: Mapping[str, int] | None)
         elif symbol in flags.flagged:
             out.append("surveillance_flag")
     known = book.instrument(symbol)
-    # an unlabelled share is allowed: `per_sector` counts it against every sector (fix 4)
-    if known is not None and not known.sector and not book.is_share(symbol):
-        out.append("unknown_sector")
+    # an unlabelled share is allowed: `per_sector` counts it against every sector (fix 4). An ETF
+    # has no sector, and is capped at its sleeve's share instead of the stock cap (fix 1)
+    if known is not None and not book.is_share(symbol) and not _share_of_book(known.cap):
+        out.append("no_sleeve_cap")
     atr = (state.atr or {}).get(symbol)
     if atr is None or not (math.isfinite(atr) and atr > 0):
         out.append("no_atr_for_disaster_stop")
@@ -457,11 +464,17 @@ class _Sizing:
         book = self.book
         if book.equity is None:
             return
-        most = book.config.position.max_weight_per_stock * book.equity
+        stock = book.config.position.max_weight_per_stock
         for symbol, order in self.buys.items():
-            if symbol != book.safe:
-                room = max(most - book.value.get(symbol, _ZERO), _ZERO)
-                self.cut(symbol, int(room // order.limit_price), "max_weight_per_stock")
+            if symbol == book.safe:
+                continue
+            most, reason = stock, "max_weight_per_stock"
+            if not book.is_share(symbol):
+                known = book.instrument(symbol)
+                assert known is not None and known.cap is not None  # `_risk_buy_reasons`
+                most, reason = known.cap, "max_sleeve_weight"
+            room = max(most * book.equity - book.value.get(symbol, _ZERO), _ZERO)
+            self.cut(symbol, int(room // order.limit_price), reason)
 
     def per_sector(self) -> None:
         book = self.book
@@ -473,15 +486,18 @@ class _Sizing:
             known = book.instrument(symbol)
             return (known.sector or None) if known else None
 
-        stocks = [s for s in self.buys if s != book.safe]
+        # The allowed ETFs are in no sector and count against none. Only the config says which they
+        # are: a share mislabelled "etf" still counts in its sector.
+        etfs = book.config.instruments.allowed_etfs
+        held = {s: v for s, v in book.value.items() if s not in etfs}
+        stocks = [s for s in self.buys if s not in etfs]
         unknown = [s for s in stocks if sector(s) is None]
 
         def used(*sectors: str | None) -> Decimal:
-            values = (v for s, v in book.value.items() if s != book.safe and sector(s) in sectors)
-            return sum(values, _ZERO)
+            return sum((v for s, v in held.items() if sector(s) in sectors), _ZERO)
 
         # A name with no sector could belong to any: it counts against every one, held or bought.
-        held_or_bought = {sector(s) for s in [*book.value, *stocks] if s != book.safe}
+        held_or_bought = {sector(s) for s in [*held, *stocks]}
         for name in sorted(x for x in held_or_bought if x is not None):
             members = [*(s for s in stocks if sector(s) == name), *unknown]
             self.share_out(members, most - used(name, None), "max_sector_weight")

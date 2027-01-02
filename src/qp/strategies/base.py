@@ -109,6 +109,8 @@ class StrategyConfig:
     role: frozenset[Role]
     rebalance: str | None
     params: dict[str, Any]
+    # the fraction of the portfolio a sleeve may use, in backtest, paper and live alike
+    capital_share: float | None = None
 
 
 def load_strategy_config(name: str, path: Path | None = None) -> StrategyConfig:
@@ -119,8 +121,14 @@ def load_strategy_config(name: str, path: Path | None = None) -> StrategyConfig:
         role = frozenset(entry["role"])
         params = dict(entry["params"])
         rebalance = entry.get("rebalance")
+        share = entry.get("capital_share")
+        if isinstance(share, bool):
+            raise ValueError("capital_share is a number, not true or false")
+        share = None if share is None else float(share)
     except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
         raise StrategyConfigError(f"{source}: no usable entry for {name} ({error!r})") from error
     if not role or not role <= {"sleeve", "signal", "gate"}:
         raise StrategyConfigError(f"{source}: {name} has roles {sorted(role)}")
-    return StrategyConfig(role, rebalance, params)
+    if share is not None and not 0 < share <= 1:
+        raise StrategyConfigError(f"{source}: {name} has capital_share {share}")
+    return StrategyConfig(role, rebalance, params, share)
