@@ -3,6 +3,10 @@
 A halt, however it was raised, cancels every resting strategy order before anything else is sent or
 filled; the exits (kill orders) go on being sent, with their own bounded number of errors per run.
 
+The equity peak resets to the last verified equity only at the restart of a drawdown halt. 35%
+below the lifetime reference halts for a signed review. At -15% the book is sold down to half the
+running share and held there until a rebalance finds the drawdown under 12%.
+
 A rebalance is a build plan (`qp.decision.plan`): `set_plan` once, then `work_plan` every evening
 until the plan is filled or lapses. A halt drops it; a stop fill takes its name out.
 
@@ -27,10 +31,12 @@ from typing import Protocol
 
 from qp.decision.plan import (
     FIRST_BUILD,
+    PLAN_SESSIONS,
     REBALANCE,
     RESTART,
     BuildPlan,
     limit_sells,
+    rung_sells,
     waives_turnover,
 )
 from qp.execution.fills import cost_rates, limit_price
@@ -50,7 +56,12 @@ from qp.execution.types import (
 )
 from qp.risk import gate
 from qp.risk.config import RiskConfig
-from qp.risk.killswitch import KillSwitch, KillSwitchError, fire_plan
+from qp.risk.killswitch import (
+    LIFETIME_DRAWDOWN,
+    KillSwitch,
+    KillSwitchError,
+    fire_plan,
+)
 from qp.validation.costs import CostsConfig, Side
 
 # Statuses under which nothing is at the broker, so the same order may be tried again.
@@ -161,14 +172,54 @@ class Oms:
             out.append(f"cash: ledger {book.cash}, broker {cash}")
         return (*out, *book.problems)
 
-    def _peak(self) -> Decimal:
-        """The highest equity of any session that rests on verified closes."""
-        verified = [
-            Decimal(r["equity"])
-            for r in self.journal.sessions().values()
+    def _verified(self) -> list[tuple[date, Decimal]]:
+        return sorted(
+            (day, Decimal(r["equity"]))
+            for day, r in self.journal.sessions().items()
             if r["equity"] is not None and not r["unverified"]
-        ]
-        return max([self.initial_cash, *verified])
+        )
+
+    def _sync_restarts(self) -> None:
+        """Reset the references a restart resets: the peak after a drawdown halt, and the lifetime
+        reference after a lifetime halt, both to the last verified equity."""
+        restarts = self.switch.restarts()
+        # by time, not by count: a lost state file makes the history shorter
+        seen = set(json.loads(self.journal.get("restarts_seen") or "[]"))
+        new = [r for r in restarts if r.at.isoformat() not in seen]
+        if not new:
+            return
+        verified = self._verified()
+        day, equity = verified[-1] if verified else (date.min, self.initial_cash)
+        mark = json.dumps([day.isoformat(), str(equity)])
+        with self.journal.transaction():
+            if any("drawdown_ladder" in r.triggers for r in new):
+                self.journal.put("peak_from", mark)
+                self.journal.put("rung", "")  # a peak reset clears the -15% rung
+            if any(r.lifetime for r in new):
+                self.journal.put("lifetime_from", mark)
+            times = sorted(seen | {r.at.isoformat() for r in new})
+            self.journal.put("restarts_seen", json.dumps(times))
+
+    def _highest_since(self, key: str) -> Decimal:
+        day, base = date.min, self.initial_cash
+        if raw := self.journal.get(key):
+            stored_day, stored = json.loads(raw)
+            day, base = date.fromisoformat(stored_day), Decimal(stored)
+        return max([base, *(equity for d, equity in self._verified() if d > day)])
+
+    def peak(self) -> Decimal:
+        """The highest verified equity since the last restart from a drawdown halt."""
+        self._sync_restarts()
+        return self._highest_since("peak_from")
+
+    def lifetime_reference(self) -> Decimal:
+        """The highest verified equity since the last signed review of a lifetime halt."""
+        self._sync_restarts()
+        return self._highest_since("lifetime_from")
+
+    def rung(self) -> str:
+        """The -15% rung: "" off, "selling" while selling down, "active" once down."""
+        return self.journal.get("rung") or ""
 
     # -- the build plan ---------------------------------------------------------------------
 
@@ -213,7 +264,12 @@ class Oms:
         if self.switch.status().halted:
             self.alert("no build plan while the kill switch is halted")
             return
+        self._since_halt()
+        current = self.plan()
+        if current and current.targets == dict(targets) and current.sessions_left == PLAN_SESSIONS:
+            return  # the same evening's run again: its orders stand
         self._cancel_resting("replaced")
+        self._lift_rung()
         risky = set(self.positions()) - {self.config.kill_switch.safe_etf}
         if self.journal.get("killed") and not risky:
             kind = RESTART
@@ -222,6 +278,46 @@ class Oms:
         else:
             kind = FIRST_BUILD
         self._save_plan(BuildPlan(dict(targets), kind))
+
+    def _lift_rung(self) -> None:
+        verified = self._verified()
+        sessions = self.journal.sessions()
+        if not self.rung() or not verified or verified[-1][0] != max(sessions):
+            return
+        peak, equity = self.peak(), verified[-1][1]
+        if 1 - equity / max(peak, equity) < gate.RUNG_LIFT:
+            self.journal.put("rung", "")
+            self.alert("drawdown: under 12%, the half-exposure limit is lifted")
+
+    def _since_halt(self) -> None:
+        """Cancel orders left resting from before a halt this OMS never saw."""
+        status = self.switch.status()
+        if status.halt_id is None:
+            return
+        seen = self.journal.get("halt_seen")
+        if seen and seen != status.halt_id:
+            self._cancel_resting("kill_switch")
+        self.journal.put("halt_seen", status.halt_id)
+
+    def _rung_orders(self, market: MarketContext) -> list[tuple[str, int]]:
+        """This evening's sell-down, or nothing once the book is within half the running share."""
+        held = self.positions()
+        prices = {s: float(q.close) for s, q in market.quotes.items()}
+        equity = float(self.cash()) + sum(prices.get(s, 0.0) * q for s, q in held.items())
+        safe = self.config.kill_switch.safe_etf
+        unpriced = sorted(s for s, q in held.items() if q > 0 and s != safe and s not in prices)
+        if unpriced:
+            self.alert(f"drawdown: no price for {', '.join(unpriced)}, still selling down")
+        sells = rung_sells(
+            held,
+            prices,
+            equity=equity,
+            cap=float(market.running_share) / 2,
+            safe=safe,
+        )
+        if not sells and not unpriced:
+            self.journal.put("rung", "active")
+        return [(s, -q) for s, q in sells.items()]
 
     def _waives(self, plan: BuildPlan, held: Mapping[str, int]) -> bool:
         return waives_turnover(
@@ -241,6 +337,10 @@ class Oms:
     def work_plan(self, market: MarketContext) -> list[OrderRecord]:
         """This evening's orders towards the plan, sells first. Running it twice for one trade date
         sends nothing new."""
+        self._since_halt()
+        selling = self.rung() == "selling" and not self.switch.status().halted
+        if selling and (forced := self._rung_orders(market)):  # exempt from the turnover limit
+            return self.submit([Intent(s, "sell", -q) for s, q in forced], market)
         plan = self.plan()
         if plan is None:
             return self.submit([], market)
@@ -280,11 +380,11 @@ class Oms:
             if at_broker:  # one in doubt stays in doubt
                 self.journal.save_order(replace(order, status="cancelled", reasons=(why,)))
 
-    def _trip(self, trigger: str, detail: str) -> None:
+    def _trip(self, trigger: str, detail: str, *, again: bool = False) -> None:
         """Halt and, even if the halt cannot be saved, cancel the resting strategy orders."""
         status = self.switch.status()
         try:
-            if not (status.halted and trigger in status.reason):
+            if again or not (status.halted and trigger in status.reason):
                 self.switch.trip(trigger, detail, now=self.clock())
                 self.alert(f"KILL SWITCH ({trigger}): {detail}")
         except KillSwitchError as error:
@@ -336,13 +436,14 @@ class Oms:
             self.config,
             holdings,
             [gate.Order(o.symbol, o.side, o.quantity, o.limit_price) for o in working],
+            self.switch.status().triggers,
         )
         self.alert(plan.alert)
         if plan.sell:
             self.journal.put("killed", "1")
         intents = [Intent(s, "sell", q, gate.KILL_ORIGIN) for s, q in plan.sell.items()]
-        quote = market.quotes.get(plan.buy)
-        if quote is not None:
+        quote = market.quotes.get(plan.buy) if plan.buy else None
+        if plan.buy and quote is not None:
             limit = limit_price(quote.close, "buy", self.config)
             quantity = int(book.cash / (limit * (1 + cost_rates()[1])))
             if quantity > 0:
@@ -380,7 +481,7 @@ class Oms:
             reconciled=not self.reconcile(),
             order_errors=self._errors(),
             cash=book.cash,
-            equity_peak=self._peak(),
+            equity_peak=self.peak(),
             holdings={
                 s: gate.Position(q, book.average_price(s)) for s, q in book.positions().items()
             },
@@ -397,6 +498,8 @@ class Oms:
             covariance=market.covariance,
             costs=self.costs,
             build=build,
+            running_share=market.running_share,
+            rung_active=bool(self.rung()),
         )
 
     def _unverified(self, market: MarketContext, symbol: str) -> str | None:
@@ -425,6 +528,7 @@ class Oms:
         if self._stopped:
             raise KillSwitchError(self._stopped)
         self._errors()
+        self._since_halt()
         if problems := self.reconcile():
             self._trip("reconciliation_mismatch", "; ".join(problems))
         pending = market.pending_sessions
@@ -586,6 +690,8 @@ class Oms:
             ]:
                 raise ValueError(f"settle the earlier session first: {late}")
             self._errors()
+            self._since_halt()
+            self._sync_restarts()  # before this session is recorded: a reset takes the one before
             if self._stopped or self.switch.status().halted:
                 self._cancel_strategy_orders()  # nothing of a strategy fills under a halt
             execution = self.adapter.execute(data)
@@ -778,8 +884,18 @@ class Oms:
             self._trip("reconciliation_mismatch", "; ".join(report.mismatches))
         if report.equity is None:
             return
-        peak = max(self._peak(), report.equity)
+        reference = self.lifetime_reference()
+        if report.equity <= (1 - LIFETIME_DRAWDOWN) * reference:
+            detail = f"lifetime: equity {report.equity}, reference {reference}: needs a review"
+            self._trip("drawdown_ladder", detail, again=not self.switch.status().lifetime)
+            return
+        peak = max(self.peak(), report.equity)
         rung = gate.ladder_rung(report.equity, peak, self.config)
+        if rung == "halve_exposure" and not report.unverified and not self.rung():
+            with self.journal.transaction():
+                self.journal.put("rung", "selling")
+                self._save_plan(None)  # every risky name is being sold: none is bought back
+            self.alert(f"drawdown: selling down to half the running share (equity {report.equity})")
         if rung == "kill_switch":
             self._trip("drawdown_ladder", f"equity {report.equity} from a peak of {peak}")
         elif rung:

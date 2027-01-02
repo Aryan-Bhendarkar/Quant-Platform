@@ -137,6 +137,11 @@ def error_halt_with_holdings(tmp_path: Path) -> Book:
     return book
 
 
+def exits_wanted(book: Book) -> None:
+    """Order errors only freeze (fix 9): a person's halt on top asks for the exits."""
+    book.kill.trip("manual", "sell it", now=book.clock())
+
+
 def test_after_an_order_error_halt_the_same_run_sends_nothing_more(tmp_path: Path) -> None:
     book = error_halt_with_holdings(tmp_path)
     Failing.good = 1000
@@ -147,6 +152,7 @@ def test_after_an_order_error_halt_the_same_run_sends_nothing_more(tmp_path: Pat
 
 def test_a_later_run_sends_the_exits_after_an_order_error_halt(tmp_path: Path) -> None:
     book = error_halt_with_holdings(tmp_path)
+    exits_wanted(book)
     Failing.good = 1000  # the broker is well again
     book.oms.settle(session(TRADE + timedelta(days=1)), atr=ATR)
     book.clock.now = evening(NEXT)
@@ -161,6 +167,7 @@ def test_a_later_run_sends_the_exits_after_an_order_error_halt(tmp_path: Path) -
 
 def test_failing_exits_are_retried_each_run_a_bounded_number_of_times(tmp_path: Path) -> None:
     book = error_halt_with_holdings(tmp_path)
+    exits_wanted(book)
     book.oms.settle(session(NEXT), atr=ATR)
     days = [NEXT, AFTER, date(2026, 12, 31)]
     for last, trade in itertools.pairwise(days):

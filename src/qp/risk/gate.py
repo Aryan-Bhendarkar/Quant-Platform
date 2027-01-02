@@ -56,6 +56,7 @@ BLOCKING_FLAGS = frozenset(
     }
 )
 _ZERO = Decimal(0)
+RUNG_LIFT = Decimal("0.12")  # the -15% rung lifts at a rebalance under this (rules rewrite, fix 7)
 PSD_ERROR = 1e-9  # annualised variance: floating-point noise in an estimate
 
 
@@ -150,6 +151,8 @@ class GateState:
     covariance: Covariance | None
     costs: CostsConfig | None
     build: Build | None  # `None` if no plan is open
+    running_share: Decimal  # the running sleeves' total `capital_share`
+    rung_active: bool  # the -15% rung has latched and not yet lifted
 
 
 @dataclass(frozen=True)
@@ -193,6 +196,16 @@ def ladder_rung(equity: Decimal, peak: Decimal, config: RiskConfig) -> str | Non
     drawdown = 1 - equity / max(peak, equity)
     reached = [r.action for r in config.drawdown_ladder if drawdown >= r.drawdown]
     return reached[-1] if reached else None
+
+
+def rung_on(state: GateState, book_equity: Decimal | None, config: RiskConfig) -> bool:
+    """Whether exposure is held to half the running share: latched, or reached just now."""
+    if state.rung_active:
+        return True
+    if book_equity is None or not _money(state.equity_peak):
+        return False
+    assert state.equity_peak is not None
+    return ladder_rung(book_equity, state.equity_peak, config) == "halve_exposure"
 
 
 def _money(value: object, *, zero: bool = False) -> bool:
@@ -536,10 +549,12 @@ class _Sizing:
             waived = state.build is not None and state.build.waive_turnover
             limited = [s for s in everything if not (waived and book.planned(self.buys[s]))]
             self.share_out(limited, room, "max_daily_turnover")
-            if ladder_rung(book.equity, state.equity_peak, config) == "halve_exposure":
+            if rung_on(state, book.equity, config):
                 risky = sum((v for s, v in book.value.items() if s != book.safe), _ZERO)
                 members = [s for s in everything if s != book.safe]
-                self.share_out(members, book.equity / 2 - risky, "drawdown_halve_exposure")
+                share = state.running_share if _share_of_book(state.running_share) else _ZERO
+                room = book.equity * share / 2 - risky
+                self.share_out(members, room, "drawdown_halve_exposure")
         if state.mode == "live":
             capital = config.capital
             ceiling = (
@@ -631,7 +646,9 @@ def _size(
     if book.state.build is not None:  # the names still to be bought count too
         targets = book.state.build.targets
         held |= {s for s, q in targets.items() if _count(q) and q and book.is_share(s)}
-    if len(held) >= least or not any(sizing.quantity[s] for s in shares):
+    # the minimum of names is suspended while the -15% rung holds the book down
+    suspended = rung_on(book.state, book.equity, book.config)
+    if suspended or len(held) >= least or not any(sizing.quantity[s] for s in shares):
         return sizing
     rest = _Sizing(book, {s: o for s, o in buys.items() if s not in shares}, halted)
     rest.run(rows)

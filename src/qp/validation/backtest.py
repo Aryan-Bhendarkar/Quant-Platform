@@ -12,8 +12,10 @@ pre-trade gate (`qp.risk.gate`) and `qp.decision.stops`. Per session, in order:
 5. on a rebalance session the strategy is asked and its target quantities become the build plan,
    which is worked for up to five sessions. Every order passes the gate, as in paper.
 
-With `ladder` (the default) a drawdown to the kill rung sells to the safe ETF, and the sleeve
-restarts 21 sessions later with its peak reset. Validation judges the run without it.
+With `ladder` (the default) a drawdown to -15% sells down to half the running share until a
+rebalance finds it under 12%, a drawdown to the kill rung sells to the safe ETF, and the sleeve
+restarts 21 sessions later with its peak reset. 35% below the lifetime high stops it for good:
+nobody is there to sign the review. Validation judges the run without any of this.
 
 Every fill pays `qp.validation.costs.charges()` and slippage, topped up to
 `costs.conservative_total_per_side` of its value (spec section 15), plus the DP charge per ISIN
@@ -53,6 +55,7 @@ from qp.decision.plan import (
     RESTART,
     BuildPlan,
     limit_sells,
+    rung_sells,
     waives_turnover,
 )
 from qp.decision.portfolio import (
@@ -68,7 +71,7 @@ from qp.features.compute import known_after
 from qp.features.store import FeatureView
 from qp.risk import config as risk_config
 from qp.risk import gate
-from qp.risk.killswitch import KillStatus
+from qp.risk.killswitch import LIFETIME_DRAWDOWN, KillStatus
 from qp.strategies.base import SIGNAL_SCHEMA, load_strategy_config
 from qp.strategies.index_trend_filter import IndexTrendFilter
 from qp.strategies.nifty200_momentum import Nifty200Momentum
@@ -598,7 +601,10 @@ class _Decider:
         self.limits = risk_config.parse(RISK_LIMITS_FILE.read_text(encoding="utf-8"))
         self.plan: BuildPlan | None = None
         self.peak = book.run.capital  # the highest equity at a close since the last restart
+        self.highest = book.run.capital  # the lifetime reference: no restart resets it
         self.halted_at: int | None = None
+        self.stopped_for_good = False
+        self.rung = ""  # the -15% rung: "", "selling" or "active"
         self.restart = False
         self.basket = strategy.name in _BASKETS
         self.config = PortfolioConfig.load()
@@ -652,18 +658,10 @@ class _Decider:
     def orders(self, day: date, following: date, index: int) -> list[Order]:
         """Decided on the close of `day` for the open of `following`."""
         equity = self.book.equity()
-        self.peak = max(self.peak, equity)
-        forced = False
+        restarted = self._halting(equity, index)
         if self.halted_at is not None:
-            if index - self.halted_at < RESTART_SESSIONS:
-                return self._kill_orders(day, following)
-            self.halted_at, self.peak, self.restart, forced = None, equity, True, True
-            self.book.run.notes["restart"] += 1
-        elif self.ladder and self.peak > 0 and self._tripped(equity):
-            self.halted_at, self.plan, self.signals = index, None, None
-            self.book.run.notes["kill_switch_halt"] += 1
             return self._kill_orders(day, following)
-        if forced or self.due(day, following):
+        if restarted or self.due(day, following):
             result = self.strategy.evaluate(
                 known_after(day), self._universe(day), self.data.features
             )
@@ -674,9 +672,60 @@ class _Decider:
             self.signals = result.signals
             if self.signals is not None:
                 self.plan = None  # a new rebalance replaces the plan
+            if self.signals is not None and self.rung and 1 - equity / self.peak < gate.RUNG_LIFT:
+                self.rung = ""
+        if self.ladder and not self.rung and self._halves(equity):
+            self.rung, self.plan = "selling", None
+            self.book.run.notes["rung_sell_down"] += 1
         if self.signals is not None and equity > 0:
             self._make_plan(day, following, float(equity))
+        if self.rung == "selling":
+            held = {k: p.qty for k, p in self.book.held.items() if p.qty > 0}
+            priced = all(
+                day in self.data.bars[k] for k in held if k != self.limits.kill_switch.safe_etf
+            )
+            if sells := self._rung_orders(day, following):
+                if self.plan:
+                    self.plan = self.plan.worked()  # a plan ages every session, as in paper
+                return sells
+            if priced:
+                self.rung = "active"
         return self._work(day, following)
+
+    def _halting(self, equity: Decimal, index: int) -> bool:
+        """Raise or lift the simulated halt. True on the session it restarts."""
+        self.peak = max(self.peak, equity)
+        self.highest = max(self.highest, equity)
+        lifetime = self.ladder and equity <= (1 - LIFETIME_DRAWDOWN) * self.highest
+        if lifetime and not self.stopped_for_good:
+            self.stopped_for_good = True
+            self.book.run.notes["lifetime_halt"] += 1
+        if self.halted_at is not None:
+            if self.stopped_for_good or index - self.halted_at < RESTART_SESSIONS:
+                return False
+            self.halted_at, self.peak, self.restart, self.rung = None, equity, True, ""
+            self.book.run.notes["restart"] += 1
+            return True
+        if self.ladder and (lifetime or (self.peak > 0 and self._tripped(equity))):
+            self.halted_at, self.plan, self.signals = index, None, None
+            self.book.run.notes["kill_switch_halt"] += 1
+        return False
+
+    def _halves(self, equity: Decimal) -> bool:
+        return self.peak > 0 and 1 - equity / self.peak >= self.limits.drawdown_ladder[1].drawdown
+
+    def _rung_orders(self, day: date, following: date) -> list[Order]:
+        held = {k: p.qty for k, p in self.book.held.items()}
+        prices = {k: bar.close for k in held if (bar := self.data.bars[k].get(day))}
+        sells = rung_sells(
+            held,
+            prices,
+            equity=float(self.book.equity()),
+            cap=self.share / 2,
+            safe=self.limits.kill_switch.safe_etf,
+        )
+        orders = [(k, -q) for k, q in sells.items()]
+        return self._gated(orders, day, following, build=None, reason="rung")
 
     def _tripped(self, equity: Decimal) -> bool:
         return 1 - equity / self.peak >= self.limits.drawdown_ladder[-1].drawdown
@@ -866,6 +915,8 @@ class _Decider:
             if buys
             else None,
             costs=book.config,
+            running_share=Decimal(str(self.share)),
+            rung_active=self.ladder and bool(self.rung),
             build=None
             if build is None
             else gate.Build({symbols[k]: q for k, q in build[0].items() if k in symbols}, build[1]),

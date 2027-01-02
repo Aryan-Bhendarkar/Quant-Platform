@@ -77,6 +77,7 @@ def pass_result(halt_id: str | None, covered: tuple[str, ...], **changes: Any) -
         "halt_id": halt_id,
         "completed_at": (NOW + timedelta(days=1)).isoformat(),
         "triggers": list(covered),
+        "reconciled": True,
     }
     return json.dumps({**record, **changes})
 
@@ -499,7 +500,8 @@ def test_restart_when_not_halted_is_refused(tmp_path: Path) -> None:
 
 def test_there_is_no_other_way_to_clear() -> None:
     public = {name for name in vars(KillSwitch) if not name.startswith("_")}
-    assert public == {"status", "trip", "observe", "restart"}
+    # `restart_practice` refuses unless the switch was made for practice; `restarts` only reads
+    assert public == {"status", "trip", "observe", "restart", "restarts", "restart_practice"}
 
 
 def test_times_must_be_aware(tmp_path: Path) -> None:
@@ -514,8 +516,175 @@ def test_the_fire_plan_cancels_sells_and_moves_to_the_safe_etf() -> None:
         "OLD": Position(0, None),
     }
     orders = (Order("XYZ", "buy", 1, Decimal(10)),)
-    plan = fire_plan(CONFIG, holdings, orders)
+    plan = fire_plan(CONFIG, holdings, orders, frozenset({"manual"}))
     assert plan.cancel == orders
     assert plan.sell == {"ABC": 10}
     assert plan.buy == "LIQUIDBEES"
     assert plan.stop_strategies and "ABC" in plan.alert
+
+
+@pytest.mark.parametrize(
+    "triggers", [(), ("stale_data",), ("reconciliation_mismatch", "order_errors")]
+)
+def test_the_fire_plan_of_a_freeze_only_cancels(triggers: tuple[str, ...]) -> None:
+    holdings = {"ABC": Position(10, None)}
+    orders = (Order("XYZ", "buy", 1, Decimal(10)),)
+    plan = fire_plan(CONFIG, holdings, orders, frozenset(triggers))
+    assert plan.cancel == orders and plan.sell == {} and plan.buy is None
+
+
+def test_the_status_names_every_trigger_of_the_halt(tmp_path: Path) -> None:
+    switch = KillSwitch(tmp_path)
+    switch.trip("stale_data", "x", now=NOW)
+    switch.trip("drawdown_ladder", "y", now=NOW)
+    assert {"stale_data", "drawdown_ladder"} <= switch.status().triggers
+
+
+# --- restarts: reconciled pass, second kill, lifetime halt, practice (rules rewrite) ------------
+
+
+def signed(tmp_path: Path, halt_id: str | None, human: str = "Aryan") -> Path:
+    review = tmp_path / "review.md"
+    review.write_text(f"Halt {halt_id}: reviewed.\nSigned: {human}\n", encoding="utf-8")
+    return review
+
+
+def test_a_pass_that_did_not_end_reconciled_is_refused(tmp_path: Path) -> None:
+    switch, post_mortem, paper = tripped(tmp_path)
+    halt_id = switch.status().halt_id
+    paper.write_text(pass_result(halt_id, ("manual",), reconciled=False), encoding="utf-8")
+    with pytest.raises(RestartRefused, match="reconciled"):
+        switch.restart("Aryan", post_mortem, paper, now=LATER)
+
+
+@pytest.mark.parametrize(("days", "needed"), [(100, True), (400, False)])
+def test_a_second_kill_within_a_year_needs_a_signed_review(
+    tmp_path: Path, days: int, needed: bool
+) -> None:
+    switch, post_mortem, paper = tripped(tmp_path)
+    switch.restart("Aryan", post_mortem, paper, now=LATER)
+    at = LATER + timedelta(days=days)
+    switch.trip("manual", "again", now=at)
+    halt_id = switch.status().halt_id
+    post_mortem, paper = documents(tmp_path, halt_id, ("manual",))
+    paper.write_text(
+        pass_result(halt_id, ("manual",), completed_at=(at + timedelta(hours=1)).isoformat()),
+        encoding="utf-8",
+    )
+    when = at + timedelta(days=1)
+    if needed:
+        with pytest.raises(RestartRefused, match="review"):
+            switch.restart("Aryan", post_mortem, paper, now=when)
+        with pytest.raises(RestartRefused, match="review"):  # not signed by this person
+            switch.restart(
+                "Aryan", post_mortem, paper, now=when, review=signed(tmp_path, halt_id, "x")
+            )
+        switch.restart("Aryan", post_mortem, paper, now=when, review=signed(tmp_path, halt_id))
+    else:
+        switch.restart("Aryan", post_mortem, paper, now=when)
+    assert not switch.status().halted
+    assert [r.reviewed for r in switch.restarts()][-1] is needed
+
+
+def test_a_lifetime_halt_needs_a_signed_review_and_is_remembered(tmp_path: Path) -> None:
+    switch = started(tmp_path)
+    switch.trip("drawdown_ladder", "lifetime: 36% below", now=LATER)
+    status = switch.status()
+    assert status.lifetime and status.triggers == {"drawdown_ladder"}
+    post_mortem, paper = documents(tmp_path, status.halt_id, ("drawdown_ladder",))
+    done = (LATER + timedelta(hours=1)).isoformat()
+    paper.write_text(
+        pass_result(status.halt_id, ("drawdown_ladder",), completed_at=done), encoding="utf-8"
+    )
+    when = LATER + timedelta(days=1)
+    with pytest.raises(RestartRefused, match="review"):
+        switch.restart("Aryan", post_mortem, paper, now=when)
+    switch.restart("Aryan", post_mortem, paper, now=when, review=signed(tmp_path, status.halt_id))
+    last = switch.restarts()[-1]
+    assert last.lifetime and "drawdown_ladder" in last.triggers
+
+
+def test_a_practice_switch_restarts_with_a_person_and_a_reason(tmp_path: Path) -> None:
+    switch = KillSwitch(tmp_path, practice=True)
+    switch.trip("manual", "drill", now=NOW)
+    for human, reason in (("", "why"), ("Aryan", " ")):
+        with pytest.raises(RestartRefused):
+            switch.restart_practice(human, reason, now=LATER)
+    switch.restart_practice("Aryan", "tried the drill", now=LATER)
+    assert not switch.status().halted
+    assert KillSwitch(tmp_path).status().halted  # the gate and live switch do not accept it
+
+
+def test_the_practice_restart_is_refused_outside_practice(tmp_path: Path) -> None:
+    switch = KillSwitch(tmp_path)
+    switch.trip("manual", "x", now=NOW)
+    with pytest.raises(RestartRefused):
+        switch.restart_practice("Aryan", "no", now=LATER)
+
+
+def manual_halt(tmp_path: Path, switch: KillSwitch, at: datetime) -> tuple[str | None, Path, Path]:
+    switch.trip("manual", "x", now=at)
+    halt_id = switch.status().halt_id
+    post_mortem, paper = documents(tmp_path, halt_id, ("manual",))
+    done = (at + timedelta(hours=1)).isoformat()
+    paper.write_text(pass_result(halt_id, ("manual",), completed_at=done), encoding="utf-8")
+    return halt_id, post_mortem, paper
+
+
+def test_the_year_runs_from_kill_to_kill_not_to_the_late_restart(tmp_path: Path) -> None:
+    switch = started(tmp_path)
+    _, post_mortem, paper = manual_halt(tmp_path, switch, LATER)
+    switch.restart("Aryan", post_mortem, paper, now=LATER + timedelta(days=1))
+    again = LATER + timedelta(days=360)
+    _, post_mortem, paper = manual_halt(tmp_path, switch, again)
+    with pytest.raises(RestartRefused, match="review"):
+        switch.restart("Aryan", post_mortem, paper, now=again + timedelta(days=30))
+
+
+def test_a_halt_tripped_while_restarting_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    switch = started(tmp_path)
+    _, post_mortem, paper = manual_halt(tmp_path, switch, LATER)
+    real = switch._review
+
+    def late(*args: Any) -> Any:
+        other = switch.path.parent / f"halt--stale_data--{int(LATER.timestamp() * 1e6)}--x.marker"
+        other.write_bytes(b"")
+        return real(*args)
+
+    monkeypatch.setattr(switch, "_review", late)
+    switch.restart("Aryan", post_mortem, paper, now=LATER + timedelta(days=1))
+    status = switch.status()
+    assert status.halted and "stale_data" in status.triggers
+
+
+def test_a_practice_switch_cannot_clear_a_gate_folder(tmp_path: Path) -> None:
+    KillSwitch(tmp_path).trip("drawdown_ladder", "lifetime: x", now=NOW)
+    with pytest.raises(RestartRefused, match="practice"):
+        KillSwitch(tmp_path, practice=True).restart_practice("Aryan", "no", now=LATER)
+    assert KillSwitch(tmp_path).status().lifetime
+
+
+def test_a_restart_after_the_history_was_lost_needs_a_review(tmp_path: Path) -> None:
+    switch = started(tmp_path)
+    switch.path.write_text("not json", encoding="utf-8")
+    _, post_mortem, paper = manual_halt(tmp_path, switch, LATER)
+    with pytest.raises(RestartRefused, match="review"):
+        switch.restart("Aryan", post_mortem, paper, now=LATER + timedelta(days=1))
+
+
+def test_the_post_mortem_is_not_its_own_review(tmp_path: Path) -> None:
+    switch = started(tmp_path)
+    switch.trip("drawdown_ladder", "lifetime: x", now=LATER)
+    halt_id = switch.status().halt_id
+    post_mortem, paper = documents(tmp_path, halt_id, ("drawdown_ladder",))
+    post_mortem.write_text(f"{halt_id} drawdown_ladder\nSigned: Aryan\n", encoding="utf-8")
+    done = (LATER + timedelta(hours=1)).isoformat()
+    paper.write_text(
+        pass_result(halt_id, ("drawdown_ladder",), completed_at=done), encoding="utf-8"
+    )
+    with pytest.raises(RestartRefused, match="same file"):
+        switch.restart(
+            "Aryan", post_mortem, paper, now=LATER + timedelta(days=1), review=post_mortem
+        )

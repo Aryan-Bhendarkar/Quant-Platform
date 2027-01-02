@@ -779,3 +779,51 @@ def test_a_split_rescales_a_planned_name_not_yet_held() -> None:
     for day in days[1:]:  # once, on the day of the split, not again after it
         bt._Decider.split(decider, day)  # type: ignore[arg-type]
     assert decider.plan.targets == {"AAA": 20}
+
+
+def _slide_data(fall: float, *, no_bar: date | None = None) -> bt.MarketData:
+    """A long rise, then `fall` over 25 sessions, then flat."""
+    days = _sessions(date(2006, 1, 2), 700)
+    drift = np.full(700, 0.001)
+    drift[500:525] = np.log(1 - fall) / 25
+    drift[525:] = 0.0
+    close = 100 * np.exp(np.cumsum(drift))
+    prices = pl.concat([_bars(ON, days, close), _bars(OFF, days, np.full(700, 1000.0))])
+    view = FeatureView(compute_features(prices, days))
+    if no_bar:
+        prices = prices.filter(~((pl.col("symbol") == ON) & (pl.col("date") == no_bar)))
+    return bt.market_data(prices, view, days)
+
+
+def test_at_15_percent_down_the_book_is_sold_to_half_the_running_share(all_in: None) -> None:
+    run = bt.backtest(
+        "index_trend_filter", _slide_data(0.18), coverage=Coverage.FULL, experiment="t"
+    )
+    assert run.notes["rung_sell_down"] == 1 and not run.notes["kill_switch_halt"]
+    assert [f for f in run.fills if f.side == "sell" and f.reason == "rung"]
+
+
+def test_the_judged_run_has_no_rung(all_in: None) -> None:
+    run = bt.backtest(
+        "index_trend_filter",
+        _slide_data(0.18),
+        coverage=Coverage.FULL,
+        experiment="t",
+        ladder=False,
+    )
+    assert not run.notes["rung_sell_down"]
+    assert not [f for f in run.fills if f.reason == "rung"]
+
+
+def test_a_session_with_no_price_does_not_end_the_backtest_sell_down(all_in: None) -> None:
+    data = _slide_data(0.18)
+    run = bt.backtest("index_trend_filter", data, coverage=Coverage.FULL, experiment="t")
+    filled = next(f.date for f in run.fills if f.reason == "rung")
+    decided = data.sessions[data.sessions.index(filled) - 1]
+    gap = bt.backtest(
+        "index_trend_filter",
+        _slide_data(0.18, no_bar=decided),
+        coverage=Coverage.FULL,
+        experiment="t",
+    )
+    assert [f for f in gap.fills if f.reason == "rung"]

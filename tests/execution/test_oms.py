@@ -36,7 +36,9 @@ from qp.execution.types import (
     AdapterUnknown,
     CloseCheck,
     Intent,
+    Quote,
     SentOrder,
+    SessionData,
 )
 from qp.risk.killswitch import KillSwitchError
 
@@ -596,3 +598,186 @@ def test_setting_the_restart_plan_twice_keeps_it_a_restart(tmp_path: Path) -> No
         book.oms.set_plan(FIRST_SIXTEEN)
         plan = book.oms.plan()
         assert plan is not None and plan.kind == "restart"
+
+
+# --- which halts sell (rules rewrite, fix 9) -----------------------------------------------------
+
+
+@pytest.mark.parametrize("trigger", ["stale_data", "reconciliation_mismatch", "order_errors"])
+def test_a_halt_other_than_drawdown_or_manual_freezes_the_book(
+    tmp_path: Path, trigger: str
+) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    results = book.oms.kill(trigger, "test", market(last, trade))
+    assert results == [] and book.kill.status().halted
+    book.oms.submit([], market(last, trade))
+    book.oms.settle(session(trade), atr=ATR)
+    assert set(book.oms.positions()) == set(STOCKS[:16])
+    assert any("frozen" in a for a in book.alerts)
+
+
+def test_a_drawdown_added_to_a_freeze_sells(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    book.oms.kill("stale_data", "test", market(last, trade))
+    results = book.oms.kill("drawdown_ladder", "test", market(last, trade))
+    assert {r.symbol for r in results} == {*STOCKS[:16], SAFE}
+
+
+def test_a_switch_that_cannot_be_read_freezes(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.filled()
+    last, trade = book.next_day()
+    book.kill.path.write_text("not json", encoding="utf-8")
+    book.oms.submit([], market(last, trade))
+    assert not [o for o in book.oms.orders() if o.origin == "kill_switch"]
+
+
+# --- carried over from the fix 2 reviews ----------------------------------------------------------
+
+
+def test_setting_the_same_plan_twice_the_same_evening_keeps_its_orders(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    for _ in range(2):  # the daily run stopped after sending and was run again
+        book.oms.set_plan(FIRST_SIXTEEN)
+        book.oms.work_plan(market())
+    book.oms.settle(session(), atr=ATR)
+    assert book.oms.positions() == FIRST_SIXTEEN
+
+
+def test_orders_resting_across_a_halt_and_restart_are_cancelled(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    book.oms.submit(buys(STOCKS[:16]), market())
+    book.kill.trip("manual", "ui", now=book.clock.now)
+    restart(book.kill, tmp_path, book.clock.now)
+    assert book.oms.settle(session(), atr=ATR).fills == ()
+    assert book.oms.positions() == {}
+
+
+# --- the peak, the lifetime reference and the -15% rung (rules rewrite, fixes 7, 8) ---------------
+
+
+def crash(day: date, price: str) -> SessionData:
+    return session(day, bars={s: bar(s, price, price) for s in STOCKS})
+
+
+def big(book: Book) -> None:
+    """16 names, 88% of the account. A wide ATR puts the disaster stops out of the way."""
+    book.oms.set_plan({s: 550 for s in STOCKS[:16]})
+    book.oms.work_plan(market())
+    book.oms.settle(session(), atr={s: 10.0 for s in ALL})
+
+
+def test_the_peak_resets_only_after_a_drawdown_halt(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    first = book.oms.peak()
+    book.oms.kill("manual", "x", market(*book.next_day()))
+    restart(book.kill, tmp_path, book.clock.now)
+    assert book.oms.peak() == first
+    book.kill.trip("drawdown_ladder", "x", now=book.clock.now + timedelta(minutes=2))
+    restart(book.kill, tmp_path, book.clock.now + timedelta(minutes=3))
+    assert book.oms.peak() < first  # the last verified equity, after the costs of the first buys
+
+
+def test_35_percent_below_the_lifetime_reference_halts_for_review(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    report = book.oms.settle(crash(TRADE + timedelta(days=1), "20"), atr=ATR)
+    assert report.equity is not None and report.equity < D(650000)
+    status = book.kill.status()
+    assert status.lifetime and "drawdown_ladder" in status.triggers
+
+
+def test_the_rung_sells_to_half_the_running_share_and_lifts_below_12_percent(
+    tmp_path: Path,
+) -> None:
+    book = Book(tmp_path)
+    big(book)  # 96% in shares
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    report = book.oms.settle(crash(day, "82"), atr=ATR)  # about -16%
+    assert report.equity is not None and book.oms.rung() == "selling"
+    assert not book.kill.status().halted
+    last, trade = day, day + timedelta(days=1)
+    quotes = {s: Quote(D(82), last) for s in STOCKS} | {SAFE: Quote(D(100), last)}
+    results = book.oms.work_plan(market(last, trade, quotes=quotes, running_share=D("0.6")))
+    assert results and {r.side for r in results} == {"sell"}
+    book.oms.settle(crash(trade, "82"), atr=ATR)
+    worth = sum(q * 82 for q in book.oms.positions().values())
+    assert worth <= D("0.3") * (book.oms.cash() + worth)
+    quotes = {s: Quote(D(82), trade) for s in STOCKS} | {SAFE: Quote(D(100), trade)}
+    book.clock.now = evening(trade)
+    book.oms.work_plan(market(trade, trade + timedelta(days=1), quotes=quotes))
+    assert book.oms.rung() == "active"
+    book.oms.set_plan(FIRST_SIXTEEN)  # still 16% under the peak
+    assert book.oms.rung() == "active"
+
+
+def test_missing_prices_do_not_end_the_sell_down(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    book.oms.settle(crash(day, "82"), atr=ATR)
+    nothing: dict[str, Quote] = {}
+    book.oms.work_plan(market(day, day + timedelta(days=1), quotes=nothing))
+    assert book.oms.rung() == "selling"
+    assert any("no price" in a for a in book.alerts)
+
+
+def test_the_peak_resets_to_the_equity_before_the_restart(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    before = book.oms.peak()
+    book.kill.trip("drawdown_ladder", "x", now=book.clock.now)
+    restart(book.kill, tmp_path, book.clock.now)
+    book.oms.settle(crash(TRADE + timedelta(days=1), "82"), atr=ATR)  # -16% after the restart
+    assert book.oms.peak() > before * D("0.99") and book.oms.rung() == "selling"
+
+
+def test_a_lifetime_halt_that_cannot_be_saved_stops_the_oms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = Book(tmp_path)
+    big(book)
+
+    def broken(*_: object, **__: object) -> None:
+        raise KillSwitchError("DO NOT TRADE")
+
+    monkeypatch.setattr(book.kill, "trip", broken)
+    with pytest.raises(KillSwitchError):
+        book.oms.settle(crash(TRADE + timedelta(days=1), "20"), atr=ATR)
+    assert any(a.startswith("STOP") for a in book.alerts)
+
+
+def test_a_restart_is_seen_even_when_the_history_got_shorter(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    for _ in range(2):  # two restarts the OMS has seen
+        book.kill.trip("drawdown_ladder", "x", now=book.clock.now)
+        restart(book.kill, tmp_path, book.clock.now)
+        book.oms.peak()
+        book.clock.now += timedelta(hours=1)
+    book.kill.path.write_text("not json", encoding="utf-8")
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    book.kill.trip("drawdown_ladder", "x", now=book.clock.now)
+    book.oms.settle(crash(day, "82"), atr=ATR)
+    restart(book.kill, tmp_path, book.clock.now)
+    assert book.oms.peak() < D("900000")
+
+
+def test_the_rung_does_not_lift_on_an_unverified_session(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    book.oms.journal.put("rung", "active")
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    stale = replace(crash(day, "99"), check=checked(day, ()))
+    book.oms.settle(stale, atr=ATR)
+    book.oms.set_plan({})
+    assert book.oms.rung() == "active"

@@ -69,6 +69,7 @@ def started_switch(folder: Path) -> KillSwitch:
                 "halt_id": halt,
                 "completed_at": (now + timedelta(days=1)).isoformat(),
                 "triggers": [],
+                "reconciled": True,
             }
         ),
         encoding="utf-8",
@@ -84,10 +85,12 @@ def restart(switch: KillSwitch, folder: Path, now: datetime) -> None:
     report, result = folder / "post_mortem.md", folder / "paper_pass.json"
     triggers = ["manual", "drawdown_ladder", "stale_data", "order_errors"]
     report.write_text(f"{halt} {' '.join(triggers)}", encoding="utf-8")
-    done = {"result": "pass", "halt_id": halt, "triggers": triggers}
+    done = {"result": "pass", "halt_id": halt, "triggers": triggers, "reconciled": True}
     done["completed_at"] = (now + timedelta(seconds=30)).isoformat()
     result.write_text(json.dumps(done), encoding="utf-8")
-    switch.restart("test", report, result, now=now + timedelta(minutes=1))
+    review = folder / "review.md"  # needed for a second kill within a year
+    review.write_text(f"{halt}\nSigned: test\n", encoding="utf-8")
+    switch.restart("test", report, result, now=now + timedelta(minutes=1), review=review)
 
 
 def checked(session: date, symbols: list[str], bad: Mapping[str, str] | None = None) -> CloseCheck:
@@ -112,6 +115,7 @@ def market(last: date = LAST, trade: date = TRADE, **changes: Any) -> MarketCont
         atr={s: 2.0 for s in ALL},
         covariance=Covariance(last, names, matrix),
         check=checked(last, ALL),
+        running_share=D("0.6"),
     )
     return replace(base, **changes)
 

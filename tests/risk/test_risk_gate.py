@@ -94,6 +94,8 @@ def state(**changes: Any) -> GateState:
         covariance=covariance(),
         costs=COSTS,
         build=None,
+        running_share=D(1),
+        rung_active=False,
     )
     return replace(base, **changes)
 
@@ -939,3 +941,24 @@ def test_the_turnover_limit_is_waived_only_for_planned_buys_of_a_waiving_plan() 
     assert not check(orders, kept).approved
     beyond = state(build=plan_of(STOCKS[:15], 200, waive=True))  # asked for more than planned
     assert not check(orders, beyond).approved
+
+
+# --- the -15% rung (rules rewrite, fix 7) --------------------------------------------------------
+
+
+def test_the_latched_rung_holds_buys_to_half_the_running_share() -> None:
+    latched = held(BOOK, rung_active=True, running_share=D("0.6"))  # recovered, not yet lifted
+    assert_buy_rejected(buy("NEW"), latched, "drawdown_halve_exposure")
+    empty = state(rung_active=True, running_share=D("0.6"))
+    result = check([buy(s, 300) for s in STOCKS[:15]], empty)
+    bought = sum(v.quantity for v in (*result.approved, *result.trimmed)) * 100
+    assert 0 < bought <= 300_000
+
+
+def test_the_minimum_of_names_is_suspended_while_the_rung_is_on() -> None:
+    assert not check([buy("S00", 100)], state()).approved  # one name: too few
+    assert check([buy("S00", 100)], state(rung_active=True)).approved
+
+
+def test_an_unknown_running_share_buys_nothing_under_the_rung() -> None:
+    assert not check([buy("S00", 100)], state(rung_active=True, running_share=D(0))).approved

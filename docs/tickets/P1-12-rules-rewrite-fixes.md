@@ -31,7 +31,11 @@ only, so check each fix against the code first and record any disagreement inste
       inside the backtest), then fixes 5 and 6 (15% volatility target, one `capital_share` and the
       21% drawdown gate). Done as two pull requests: 5, 6 and 1 first, then 2 and 3. Nothing calls
       `Oms.set_plan` yet (the daily run is build order step 3).
-- [ ] PR C, ladder and halts: fixes 7 to 9, and the practice restart rule in the limits table
+- [x] PR C, ladder and halts: fixes 7 to 9, and the practice restart rule in the limits table. Readings
+      taken where the text was silent: order-error and unreadable halts freeze like stale data (only
+      drawdown and manual halts sell); the second-kill review applies to the gate and live switch,
+      not the practice one; the backtest never restarts from a lifetime halt, as nobody signs. The
+      practice stage that uses `KillSwitch(practice=True)` is build order step 4.
 - [ ] PR D, orders and holdings: fixes 10 to 13
 - [ ] PR E, first start and tracking: fix 14. Fix 15 and the restart rule have no code yet (nothing
       reads `paper_gate`): record both beside those keys in `config/validation.yaml` and add their
