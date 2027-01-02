@@ -302,3 +302,31 @@ def test_a_file_the_table_was_not_built_from_covers_nothing(tmp_path: Path) -> N
     newer.write_text("SYMBOL\n", encoding="utf-8")
     _dated(newer, DAYS[-1])
     waits(tmp_path)
+
+
+def also_filed(data: Path, name: str, downloaded: date, built: date) -> None:
+    """A second NSE file the table was built from."""
+    table = data / "reference" / corporate_actions.TABLE_NAME
+    frame = pl.read_parquet(table)
+    extra = frame.tail(1).with_columns(source=pl.lit(name), ex_date=pl.lit(DAYS[1]))
+    corporate_actions.write_actions(pl.concat([frame, extra]), data)
+    _dated(table, built)
+    raw = data.joinpath(*corporate_actions.RAW_FOLDER) / name
+    raw.write_text("SYMBOL\n", encoding="utf-8")
+    _dated(raw, downloaded)
+
+
+def test_a_gap_between_two_files_ends_the_coverage(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
+    actions(tmp_path, downloaded=DAYS[1])  # 2026, fetched before the window ends
+    later = "CF-CA-equities-01-01-2027-to-31-12-2027.csv"
+    also_filed(tmp_path, later, date(2027, 1, 19), date(2027, 1, 20))
+    waits(tmp_path)
+
+
+def test_a_file_newer_than_the_table_covers_nothing(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
+    actions(tmp_path)
+    folder = tmp_path.joinpath(*corporate_actions.RAW_FOLDER)
+    _dated(folder / "CF-CA-equities-01-01-2026-to-31-12-2026.csv", date(2027, 1, 21))
+    waits(tmp_path)
