@@ -17,6 +17,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from qp.coverage import Coverage, SurvivorOnlyError
+from qp.decision.plan import BuildPlan
 from qp.decision.sleeve import reached, switch_target
 from qp.features.compute import compute_features
 from qp.features.store import FeatureView
@@ -551,7 +552,7 @@ def test_every_gate_rule_is_shown_pass_or_fail(report: tearsheet.Report) -> None
     assert {g.name for g in report.gates} == RULES
     assert all(g.status in (gates.PASS, gates.PASS_ASSUMED, gates.FAIL) for g in report.gates)
     by_name = {g.name: g for g in report.gates}
-    assert "10 trials" in by_name["deflated_sharpe"].detail
+    assert "11 trials" in by_name["deflated_sharpe"].detail
     assert by_name["min_history_years"].status == gates.FAIL
     assert report.exit_code == 1
 
@@ -610,6 +611,7 @@ def test_the_tear_sheet_is_written_as_json_and_html(
     report: tearsheet.Report, tmp_path: Path
 ) -> None:
     json_file, html_file = tearsheet.write(report, tmp_path)
+    assert "With the drawdown ladder and kill switch" in html_file.read_text(encoding="utf-8")
     loaded = json.loads(json_file.read_text(encoding="utf-8"))
     assert {g["name"] for g in loaded["gates"]} == RULES
     assert loaded["coverage"] == "full"
@@ -663,7 +665,9 @@ def test_golden_backtest(data: bt.MarketData) -> None:
 
 # Changed by P1-12 fix 6 (was 67 fills, 94535.0373, 1023.69): the sleeve now holds its 40%
 # capital share and no more, the rest in cash, so it trades less money and loses less in the fall.
-GOLDEN = {"fills": 60, "final_equity": 97857.2135, "tax_paid": 605.85}
+# Changed again by fixes 2 and 3 (was 60, 97857.2135, 605.85): every order now passes the gate. The
+# first build goes in one day, and a buy is sized at its limit price, so its last shares follow.
+GOLDEN = {"fills": 66, "final_equity": 97812.5422, "tax_paid": 605.39}
 
 
 @pytest.mark.parametrize(("drawdown", "status"), [(0.30, gates.FAIL), (0.20, gates.PASS)])
@@ -675,3 +679,103 @@ def test_the_index_drawdown_is_scaled_by_the_capital_share(drawdown: float, stat
         share=0.6,
     )
     assert validation._Judged._benchmark_gate(judged).status == status  # type: ignore[arg-type]
+
+
+# --- the build plan and the gate inside the backtest (rules rewrite, fixes 2 and 3) -------------
+
+
+def _bought_names(run: bt.BacktestRun, through: int) -> set[str]:
+    first = min(f.date for f in run.fills)
+    days = [d for d, _ in run.equity if d >= first][:through]
+    return {f.symbol for f in run.fills if f.side == "buy" and f.date in days}
+
+
+def test_a_first_build_reaches_fifteen_names_within_the_plan() -> None:
+    run = bt.backtest("nifty200_momentum", make_momentum(), coverage=Coverage.FULL, experiment="t")
+    assert len(_bought_names(run, 5) - {ON, OFF}) >= 15
+    assert run.notes["buy_without_surveillance_history"] > 0
+
+
+def test_be_shares_are_not_bought() -> None:
+    data = make_momentum()
+    barred = ["S00", "S01", "S02"]
+    prices = data.prices.drop("key").with_columns(
+        pl.when(pl.col("symbol").is_in(barred))
+        .then(pl.lit("BE"))
+        .otherwise(pl.col("series"))
+        .alias("series")
+    )
+    be = bt.market_data(
+        prices, data.features, data.sessions, universe=data.universe, sectors=data.sectors
+    )
+    run = bt.backtest("nifty200_momentum", be, coverage=Coverage.FULL, experiment="t")
+    assert not {f.symbol for f in run.fills if f.side == "buy"} & set(barred)
+    assert run.notes["gate:surveillance_flag"] > 0
+
+
+def _crash_data() -> bt.MarketData:
+    """A long rise, then a fall too fast for the trend filter: 40% in 25 sessions."""
+    days = _sessions(date(2006, 1, 2), 700)
+    drift = np.full(700, 0.001)
+    drift[500:525] = -0.02
+    close = 100 * np.exp(np.cumsum(drift))
+    prices = pl.concat([_bars(ON, days, close), _bars(OFF, days, np.full(700, 1000.0))])
+    return bt.market_data(prices, FeatureView(compute_features(prices, days)), days)
+
+
+@pytest.fixture
+def all_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole book in the index ETF and no disaster stop, so the ladder is what acts."""
+    monkeypatch.setattr(bt, "capital_share", lambda _name: 1.0)
+    real = bt._Book.__init__
+
+    def no_stops(self: Any, *args: Any) -> None:
+        real(self, *args)
+        self.stops_on = False
+
+    monkeypatch.setattr(bt._Book, "__init__", no_stops)
+    monkeypatch.setattr(bt._Decider, "_etf_budget", lambda self, chosen, day: 1.0)
+
+
+def test_the_kill_switch_sells_moves_to_cash_funds_and_restarts(all_in: None) -> None:
+    data = _crash_data()
+    run = bt.backtest("index_trend_filter", data, coverage=Coverage.FULL, experiment="t")
+    assert run.notes["kill_switch_halt"] >= 1 and run.notes["restart"] >= 1
+    sold = next(f for f in run.fills if f.side == "sell" and f.symbol == ON and f.reason == "kill")
+    at = data.sessions.index(sold.date)
+    parked = [f for f in run.fills if f.side == "buy" and f.symbol == OFF and f.date >= sold.date]
+    assert parked and parked[0].reason == "kill"
+    # nothing of the strategy is bought for 21 sessions after the halt
+    bought = [
+        f.date for f in run.fills if f.side == "buy" and f.symbol == ON and f.date > sold.date
+    ]
+    assert not bought or data.sessions.index(bought[0]) - at >= 20
+
+
+def test_the_judged_run_has_no_ladder_and_no_kill(all_in: None) -> None:
+    run = bt.backtest(
+        "index_trend_filter", _crash_data(), coverage=Coverage.FULL, experiment="t", ladder=False
+    )
+    assert not run.notes["kill_switch_halt"]
+    assert not [f for f in run.fills if f.reason == "kill"]
+
+
+def test_validate_judges_without_the_ladder_and_reports_the_run_with_it(
+    report: tearsheet.Report,
+) -> None:
+    found = report.data["with_ladder"]
+    assert set(found) >= {"sharpe", "max_drawdown", "cagr"}
+
+
+def test_a_split_rescales_a_planned_name_not_yet_held() -> None:
+    days = _sessions(date(2006, 1, 2), 3)
+    bars = {
+        d: bt.Bar("AAA", 100, 101, 99, 100, 100, factor)
+        for d, factor in zip(days, (1, 2, 2), strict=True)
+    }
+    decider = SimpleNamespace(
+        plan=BuildPlan({"AAA": 10}), data=SimpleNamespace(bars={"AAA": bars}, days={"AAA": days})
+    )
+    for day in days[1:]:  # once, on the day of the split, not again after it
+        bt._Decider.split(decider, day)  # type: ignore[arg-type]
+    assert decider.plan.targets == {"AAA": 20}

@@ -17,10 +17,9 @@ from qp.validation.backtest import BacktestRun
 _LIMITS = (
     "No dividends are credited (the benchmark is total return).",
     "Sharpe ratios use a zero risk-free rate; cash earns nothing.",
-    "The live drawdown ladder (halve exposure at 15% from the peak, kill switch at 20%) is not "
-    "applied.",
-    "The ETF sleeve skips the 15% annual volatility target.",
-    "No averaging down is not enforced.",
+    "The judged run has no drawdown ladder or kill switch; the run with them is shown beside it.",
+    "Surveillance history is missing: only BE and BZ shares are barred, other buys are counted.",
+    "A held name with no price today is counted at its last close.",
     "Tax: no surcharge, no loss carried forward, charges not deducted from gains.",
 )
 
@@ -177,6 +176,7 @@ def render(report: Report) -> str:
         _pairs("Probability of backtest overfitting", data.get("pbo")),
         _table("Walk-forward folds (calendar years)", data["folds"]),
         _table("Capital-gains tax by financial year", data["taxes"]),
+        _pairs("With the drawdown ladder and kill switch", data.get("with_ladder")),
         _pairs("At 0.50% brokerage before 2019-10-01", data["brokerage_stress"]),
         _pairs("Notes (counts)", data["notes"]),
         _table("Not modelled", [{"limit": text} for text in data["not_modelled"]]),

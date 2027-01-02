@@ -78,6 +78,18 @@ def started_switch(folder: Path) -> KillSwitch:
     return switch
 
 
+def restart(switch: KillSwitch, folder: Path, now: datetime) -> None:
+    """A valid restart of a halted switch, a minute after `now`."""
+    halt = switch.status().halt_id
+    report, result = folder / "post_mortem.md", folder / "paper_pass.json"
+    triggers = ["manual", "drawdown_ladder", "stale_data", "order_errors"]
+    report.write_text(f"{halt} {' '.join(triggers)}", encoding="utf-8")
+    done = {"result": "pass", "halt_id": halt, "triggers": triggers}
+    done["completed_at"] = (now + timedelta(seconds=30)).isoformat()
+    result.write_text(json.dumps(done), encoding="utf-8")
+    switch.restart("test", report, result, now=now + timedelta(minutes=1))
+
+
 def checked(session: date, symbols: list[str], bad: Mapping[str, str] | None = None) -> CloseCheck:
     return CloseCheck(session, frozenset(symbols), dict(bad or {}))
 

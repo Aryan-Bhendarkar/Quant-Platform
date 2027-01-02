@@ -125,7 +125,7 @@ class _Judged:
         # the idle cash of a sleeve makes its drawdown smaller: the limit and the index's
         # drawdown are scaled with it (fix 6)
         self.share = bt.capital_share(name)
-        self.run = bt.backtest(name, data, **run_args)
+        self.run = bt.backtest(name, data, ladder=False, **run_args)
         self.metrics = gates.metrics(self.run.equity)
         start = self.metrics.start
         trial.sharpes.append(self.metrics.sharpe)
@@ -145,7 +145,7 @@ class _Judged:
         self.curves = [self.run.equity]  # the base, then each perturbation
         for variant in changed:
             moved, strategy = _perturbed(name, data, variant)
-            run = bt.backtest(name, moved, strategy=strategy, **run_args)
+            run = bt.backtest(name, moved, strategy=strategy, ladder=False, **run_args)
             found = gates.metrics([p for p in run.equity if p[0] >= start])
             trial.sharpes.append(found.sharpe)
             self.curves.append(run.equity)
@@ -317,7 +317,9 @@ def validate(
         "data_from": str(data.sessions[0]) if data.sessions else "",
         "data_to": str(data.sessions[-1]) if data.sessions else "",
     }
-    trial = log.start(name, params, Coverage(coverage).value, trials=1 + len(changed))
+    trial = log.start(
+        name, params, Coverage(coverage).value, trials=2 + len(changed)
+    )  # and the run with the ladder
     try:
         report = _judge_run(
             name,
@@ -428,6 +430,15 @@ def _judge_run(
         stress=stress,
         generated=datetime.now(UTC),
     )
+    # the gates above are on the run without the ladder; this one is what paper is tracked against
+    tracked = bt.backtest(name, data, config=config, **args)
+    measured = gates.metrics(tracked.equity)
+    report.data["with_ladder"] = {
+        "sharpe": measured.sharpe,
+        "max_drawdown": measured.max_drawdown,
+        "cagr": measured.cagr,
+        "halts": tracked.notes["kill_switch_halt"],
+    }
     report.data["run_id"] = trial.run_id
     report.data["deflated_sharpe"] = _deflated_data(found, trial)
     report.data["pbo"] = base.overfitting()
