@@ -65,6 +65,15 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
+- 2026-12-31: **P1-12 built, waiting on the owner's review and merge** (nine stacked PRs, merge in
+  this order: #65, #68, #69, #70, #71, #72, #74, #75, #76, then this record). Each code PR carries
+  the verifier's and the risk reviewer's sign-off. Owner decision (ADR 0027): unchecked closing
+  prices alert and are retried, with no halt; after 5 trading days buys stop and nothing is sold.
+  **Before January's NSE files are filed:** fix how the advisor scorer dates its action coverage
+  (#76, known limits), and file the 2026 and 2027 corporate-actions files together. **For build
+  order step 4:** call `KillSwitch.first_start` with paths taken from the same source as the `Oms`,
+  and supply `unchecked_sessions`, `merged`, `ex_dates` and `bands` to the order system
+  (`main` now keeps NSE's price band list, `qp.data.price_bands`; it is not wired to `bands`).
 - 2026-12-30 (evening): dated sector rows for 313 securities NSE's list does not label; coverage is
   100% for every month of 2005-2024. Live money is off the table for now (owner); live size is
   undecided. The owner started the owner-mode session for P1-12.
