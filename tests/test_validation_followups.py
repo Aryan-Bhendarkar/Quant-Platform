@@ -151,6 +151,7 @@ def _momentum_with(
         base.sessions,
         universe=table(universe) if table else universe,  # type: ignore[operator]
         delisted=delisted,  # type: ignore[arg-type]
+        sectors=base.sectors,
     )
     return data, bt.backtest(MOMENTUM, data, coverage=Coverage.FULL, experiment="t")
 

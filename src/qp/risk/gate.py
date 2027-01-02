@@ -413,7 +413,8 @@ def _risk_buy_reasons(order: Order, book: _Book, rows: Mapping[str, int] | None)
         elif symbol in flags.flagged:
             out.append("surveillance_flag")
     known = book.instrument(symbol)
-    if known is not None and not known.sector:
+    # an unlabelled share is allowed: `per_sector` counts it against every sector (fix 4)
+    if known is not None and not known.sector and not book.is_share(symbol):
         out.append("unknown_sector")
     atr = (state.atr or {}).get(symbol)
     if atr is None or not (math.isfinite(atr) and atr > 0):
@@ -473,14 +474,18 @@ class _Sizing:
             return (known.sector or None) if known else None
 
         stocks = [s for s in self.buys if s != book.safe]
-        for name in sorted({x for s in stocks if (x := sector(s))}):
-            # a held name with no sector could belong to this one
-            used = sum(
-                (v for s, v in book.value.items() if s != book.safe and sector(s) in (name, None)),
-                _ZERO,
-            )
-            members = [s for s in stocks if sector(s) == name]
-            self.share_out(members, most - used, "max_sector_weight")
+        unknown = [s for s in stocks if sector(s) is None]
+
+        def used(*sectors: str | None) -> Decimal:
+            values = (v for s, v in book.value.items() if s != book.safe and sector(s) in sectors)
+            return sum(values, _ZERO)
+
+        # A name with no sector could belong to any: it counts against every one, held or bought.
+        held_or_bought = {sector(s) for s in [*book.value, *stocks] if s != book.safe}
+        for name in sorted(x for x in held_or_bought if x is not None):
+            members = [*(s for s in stocks if sector(s) == name), *unknown]
+            self.share_out(members, most - used(name, None), "max_sector_weight")
+        self.share_out(unknown, most - used(None), "max_sector_weight")
 
     def whole_book(self) -> None:
         """Turnover, the halved exposure of the ladder, the live capital ceiling."""

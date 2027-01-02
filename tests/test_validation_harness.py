@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -311,7 +313,21 @@ def test_changing_the_future_does_not_change_past_returns(
 # --- the momentum path ----------------------------------------------------------------------------
 
 
-def make_momentum(count: int = 700) -> bt.MarketData:
+class Labels:
+    """A sector lookup: `S00`..`S31` in eight sectors, `missing` names unlabelled."""
+
+    def __init__(self, missing: int = 0) -> None:
+        self.missing = {f"S{i:02d}" for i in range(missing)}
+        self.asked: list[tuple[str, date]] = []
+
+    def of(self, symbol: str, day: date, *, security_id: str | None = None) -> str | None:
+        self.asked.append((symbol, day))
+        if symbol in self.missing or not symbol.startswith("S"):
+            return None
+        return f"sector{int(symbol[1:]) % 8}"
+
+
+def make_momentum(count: int = 700, sectors: Labels | None = None) -> bt.MarketData:
     days = _sessions(date(2006, 1, 2), count)
     rng = np.random.default_rng(3)
     frames = [
@@ -334,7 +350,11 @@ def make_momentum(count: int = 700) -> bt.MarketData:
         ]
     )
     return bt.market_data(
-        prices, FeatureView(compute_features(prices, days)), days, universe=universe
+        prices,
+        FeatureView(compute_features(prices, days)),
+        days,
+        universe=universe,
+        sectors=sectors or Labels(),
     )
 
 
@@ -345,6 +365,55 @@ def test_the_momentum_sleeve_runs_through_construct() -> None:
     held = {f.symbol for f in result.fills if f.side == "buy"}
     assert len(held - {ON, OFF}) >= 15
     assert all(f.charges.total > 0 for f in result.fills)
+
+
+def test_the_momentum_backtest_passes_dated_sector_labels_to_construct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = bt.construct
+    given: list[tuple[date, dict[str, str | None]]] = []
+    labels = Labels()
+
+    def spy(asof: Any, *args: Any, **kwargs: Any) -> Any:
+        given.append((kwargs["last_session"], dict(args[3])))
+        # the labels of this decision were looked up for its own day, never a later one
+        if args[3]:  # no names yet, so nothing was looked up
+            assert {day for _, day in labels.asked[-len(args[3]) :]} == {kwargs["last_session"]}
+        return real(asof, *args, **kwargs)
+
+    monkeypatch.setattr(bt, "construct", spy)
+    bt.backtest(
+        "nifty200_momentum", make_momentum(sectors=labels), coverage=Coverage.FULL, experiment="t"
+    )
+    assert given
+    assert all(sectors[s] is not None for _, sectors in given for s in sectors if s.startswith("S"))
+
+
+def test_a_momentum_backtest_without_sector_labels_is_refused() -> None:
+    data = dataclasses.replace(make_momentum(300), sectors=None)
+    with pytest.raises(bt.BacktestError, match="sector"):
+        bt.backtest("nifty200_momentum", data, coverage=Coverage.FULL, experiment="t")
+
+
+@pytest.mark.parametrize(("missing", "refused"), [(1, False), (2, True)])
+def test_a_month_under_95_percent_labelled_is_refused(missing: int, refused: bool) -> None:
+    # 31 of 32 is 96.9%, 30 of 32 is 93.8%
+    data = make_momentum(sectors=Labels(missing))
+    if refused:
+        with pytest.raises(bt.BacktestError, match="95%"):
+            bt.backtest("nifty200_momentum", data, coverage=Coverage.FULL, experiment="t")
+    else:
+        bt.backtest("nifty200_momentum", data, coverage=Coverage.FULL, experiment="t")
+
+
+def test_the_label_check_reads_neither_earlier_months_nor_the_holdout() -> None:
+    data = make_momentum(sectors=Labels())
+    assert data.universe is not None
+    unlabelled = data.universe.head(1).with_columns(
+        pl.lit("ZZZ").alias("symbol"), pl.lit(date(2026, 1, 30)).alias("asof")
+    )
+    table = pl.concat([data.universe, unlabelled])  # a holdout month, not one label
+    bt._check_labels(dataclasses.replace(data, universe=table), "t")
 
 
 def test_a_survivor_only_universe_table_is_refused() -> None:
