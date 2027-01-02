@@ -29,6 +29,7 @@ from qp.risk.killswitch import KillSwitch
 from qp.validation.costs import CostsConfig
 
 ALGO_TAG = "qp-practice"
+_DECIDED = "practice_decided"  # journal key: the evening whose rebalance decision is taken
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
@@ -71,7 +72,7 @@ Targets = Callable[[Oms, MarketContext], Mapping[str, int] | None]
 @dataclass(frozen=True)
 class Evening:
     reports: list[SessionReport]  # the sessions newly settled, the latest last
-    orders: list[OrderRecord]
+    orders: list[OrderRecord]  # all recorded for the next session: kill exits and refused too
 
 
 def account(root: Path, name: str) -> Account:
@@ -163,6 +164,21 @@ def _symbols(oms: Oms) -> frozenset[str]:
     return frozenset(oms.positions()) | resting
 
 
+def _decide(oms: Oms, last: date, market: MarketContext, targets: Targets) -> None:
+    """Take the evening's decision once. A new plan cancels resting orders, a sell-down's too, and
+    a cancelled order is never sent again, so a rerun keeps the first decision. A halt since then
+    changes the key; an evening decided while halted is not kept."""
+    status = oms.switch.status()
+    key = f"{last.isoformat()} {status.halt_id}"
+    if oms.journal.get(_DECIDED) == key:
+        return
+    if (wanted := targets(oms, market)) is not None:
+        oms.set_plan(wanted)
+    # after the plan: a crash in between has sent nothing, so deciding again is safe
+    if not status.halted:
+        oms.journal.put(_DECIDED, key)
+
+
 def advance(
     oms: Oms,
     sessions: Sequence[date],
@@ -173,16 +189,16 @@ def advance(
     """Catch up on `sessions` (completed, oldest first), then send the latest evening's orders.
 
     Each unsettled session is settled in order. The latest settled one is settled again, which
-    changes nothing but finishes a run that died after booking it. Only the last session of the
-    list gets orders, so a missed evening's orders are never sent late. Running it twice on one
-    evening sends nothing new.
+    changes nothing but finishes a run that died after booking it, so the list must include it.
+    Only the last session of the list gets orders, so a missed evening's orders are never sent late.
+    Running it twice on one evening sends nothing new and `targets` is not asked again.
     """
     if not sessions:
         raise ValueError("no completed session to advance to")
     last = sessions[-1]
     settled = max(oms.journal.sessions(), default=date.min)
-    if last < settled:
-        raise ValueError(f"the journal has settled a session after {last}")
+    if settled != date.min and (settled not in sessions or last < settled):
+        raise ValueError(f"the sessions must end at or after {settled} and include that session")
     reports = []
     for day in sessions:
         if day >= settled:
@@ -190,6 +206,6 @@ def advance(
             if day > settled:
                 reports.append(report)
     market = inputs.context(last, next_session(last), _symbols(oms))
-    if (wanted := targets(oms, market)) is not None:
-        oms.set_plan(wanted)
-    return Evening(reports, oms.work_plan(market))
+    _decide(oms, last, market, targets)
+    oms.work_plan(market)
+    return Evening(reports, [o for o in oms.orders() if o.trade_date == market.trade_date])

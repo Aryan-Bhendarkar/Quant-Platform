@@ -241,7 +241,11 @@ def test_injected_falls_reach_the_sell_down_then_the_kill_and_restart_rebuilds(
     assert status.halted
     assert status.triggers == {"drawdown_ladder"}
     assert any(a.startswith("KILL SWITCH") for a in run.alerts)
-    assert killed.orders == []  # the exits are the switch's, not the plan's
+    assert {(o.origin, o.status) for o in killed.orders} == {("kill_switch", "open")}
+    assert {(o.symbol, o.side) for o in killed.orders} == {
+        *((s, "sell") for s in NAMES),
+        (SAFE, "buy"),
+    }
     run.evening(6)
     with run.open() as oms:
         assert set(oms.positions()) == {SAFE}
@@ -250,12 +254,18 @@ def test_injected_falls_reach_the_sell_down_then_the_kill_and_restart_rebuilds(
         with pytest.raises(RestartRefused):
             practice.restart(run.acct, "aryan", reason, run.clock())
     practice.restart(run.acct, "aryan", "drill: injected falls", run.clock())
-    run.targets = {s: 100 for s in NAMES}
-    run.evening(7)
+    run.targets = {**{s: 100 for s in NAMES}, SAFE: 0}
+    funding = run.evening(7)  # the money is in the safe ETF: it is sold first
+    assert (SAFE, "sell", "open") in {(o.symbol, o.side, o.status) for o in funding.orders}
     with run.open() as oms:
         plan = oms.plan()
         assert plan is not None
         assert plan.kind == "restart"
+    run.targets = None
+    rebuild = run.evening(8)
+    assert {(o.symbol, o.side, o.status) for o in rebuild.orders} == {
+        (s, "buy", "open") for s in NAMES
+    }
 
 
 def test_the_lock_refuses_a_second_writer(tmp_path: Path) -> None:
@@ -275,6 +285,82 @@ def test_sessions_behind_the_journal_are_refused(tmp_path: Path) -> None:
     run = Run(tmp_path)
     run.evening(1)
     with run.open() as oms:
-        for sessions in ([], DAYS[:1]):
+        # behind the journal, and without the latest settled day (DAYS[1])
+        for sessions in ([], DAYS[:1], [DAYS[0], DAYS[2]], [DAYS[2]]):
             with pytest.raises(ValueError, match="session"):
                 practice.advance(oms, sessions, run.inputs, next_session, lambda *_: None)
+
+
+class DiedError(Exception):
+    pass
+
+
+def die(*_: object, **__: object) -> None:
+    raise DiedError
+
+
+def test_a_rerun_with_other_targets_changes_nothing(tmp_path: Path) -> None:
+    run = Run(tmp_path)
+    first = run.evening(0)
+    broker = run.acct.broker.read_text(encoding="utf-8")
+    run.targets = {s: 100 for s in NAMES}
+    assert run.evening(0).orders == first.orders
+    assert run.acct.broker.read_text(encoding="utf-8") == broker
+
+
+def test_a_rerun_with_targets_keeps_the_sell_down_orders(tmp_path: Path) -> None:
+    run = Run(tmp_path)
+    run.evening(0)
+    run.targets = None
+    run.evening(1)
+    run.inputs.price.update({DAYS[2]: "130", DAYS[3]: "105"})
+    run.evening(2)
+    first = run.evening(3)
+    assert {(o.origin, o.status) for o in first.orders} == {("forced", "open")}
+    run.targets = dict(PLAN)
+    assert run.evening(3).orders == first.orders
+
+
+def test_a_run_that_died_after_booking_is_finished_by_the_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = Run(tmp_path)
+    run.evening(0)
+    run.targets = None
+    run.evening(1)
+    run.inputs.price.update({DAYS[2]: "130", DAYS[3]: "105"})
+    run.evening(2)
+    with monkeypatch.context() as patch:
+        patch.setattr(Oms, "_after", die)  # the session is booked, the ladder has not run
+        with pytest.raises(DiedError):
+            run.evening(3)
+    with run.open() as oms:
+        assert DAYS[3] in oms.journal.sessions()
+        assert oms.rung() == ""
+    again = run.evening(3)
+    assert {(o.side, o.origin, o.status) for o in again.orders} == {("sell", "forced", "open")}
+
+
+def test_a_run_that_died_after_the_plan_still_sends_the_first_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = Run(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(Oms, "work_plan", die)
+        with pytest.raises(DiedError):
+            run.evening(0)
+    run.targets = {s: 100 for s in NAMES}
+    again = run.evening(0)
+    assert {(o.symbol, o.quantity, o.status) for o in again.orders} == {
+        (s, 590, "open") for s in NAMES
+    }
+
+
+def test_a_halted_evening_decides_nothing_so_a_restart_the_same_evening_can(
+    tmp_path: Path,
+) -> None:
+    run = Run(tmp_path)
+    KillSwitch(run.acct.folder, practice=True).trip("manual", "drill", now=run.clock())
+    assert run.evening(0).orders == []
+    practice.restart(run.acct, "aryan", "drill over", run.clock())
+    assert {o.status for o in run.evening(0).orders} == {"open"}
