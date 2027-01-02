@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 import re
+import sys
 from collections.abc import Callable, Collection, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -22,7 +24,14 @@ from typing import Final
 
 import polars as pl
 
-from qp.data import corporate_actions, price_bands, risk_flags, sectors, security_master
+from qp.data import (
+    corporate_actions,
+    price_bands,
+    quality,
+    risk_flags,
+    sectors,
+    security_master,
+)
 from qp.data.calendar import IST, CalendarError, NseCalendar
 from qp.data.nse_mcp import HELD_SERIES, close_verification
 from qp.data.smartapi import read_broker_prices
@@ -35,7 +44,8 @@ from qp.risk import gate
 from qp.risk.config import RiskConfig
 from qp.risk.marks import UNCHECKED_LIMIT
 from qp.validation.backtest import with_stuck
-from qp.validation.guard import require_operational
+from qp.validation.guard import OPERATIONAL, opened, require_operational
+from qp.validation.holdout import HoldoutError
 
 # An ex-date list this many sessions old may miss an announcement made since. Unverified: it
 # rests on companies having to give at least three working days' notice of a record date.
@@ -44,6 +54,12 @@ _LOOKBACK: Final = timedelta(days=460)  # over the covariance window of 252 sess
 _RANGE: Final = re.compile(r"(\d{2}-\d{2}-\d{4})-to-(\d{2}-\d{2}-\d{4})")
 _PRICES: Final = ("open", "high", "low", "close")
 _COLUMNS: Final = ("date", "symbol", "series", "isin", *_PRICES, "volume")
+# an owner's row of this purpose in `corporate_actions_recorded.csv`: no split or bonus that day,
+# whatever NSE's file or the price move says
+NO_ACTION: Final = "NO ACTION"
+# a factor further from 1 than a day's price band must be nearer the price move than no change is
+_TELLING: Final = 0.2
+_PRACTICE: Final = os.path.normcase(os.path.realpath(Path(__file__).with_name("practice.py")))
 _READ_ERRORS: Final = (OSError, ValueError, KeyError, csv.Error, pl.exceptions.PolarsError)
 
 
@@ -83,6 +99,20 @@ def unchecked_sessions(
     return count
 
 
+def _require_caller(what: str) -> None:
+    """For a `LiveInputs` method: whoever called it must be operational. `pipelines/practice.py`
+    only drives the instance it is handed, so the file that called into it is the one judged."""
+    if opened():
+        return
+    frame = sys._getframe(2)
+    name = os.path.normcase(os.path.realpath(frame.f_code.co_filename))
+    while name == _PRACTICE and frame.f_back is not None:
+        frame = frame.f_back
+        name = os.path.normcase(os.path.realpath(frame.f_code.co_filename))
+    if name not in OPERATIONAL:
+        raise HoldoutError(f"{what} would load the locked holdout, and {name} may not")
+
+
 # -- corporate actions ------------------------------------------------------------------------
 
 
@@ -100,7 +130,8 @@ def _downloaded(data_dir: Path) -> dict[str, date]:
     if manifest.exists():
         with manifest.open(encoding="utf-8-sig", newline="") as handle:
             for row in csv.DictReader(handle):
-                if row["path"].startswith(folder):
+                # a row whose file has since gone proves nothing
+                if row["path"].startswith(folder) and (data_dir / row["path"]).is_file():
                     when = datetime.fromisoformat(row["retrieved_at"]).astimezone(IST).date()
                     got[row["path"].removeprefix(folder)] = when
     return got
@@ -115,12 +146,45 @@ def _covers(name: str, day: date) -> bool:
     return first <= day <= last
 
 
+def _newest_listing(raw: pl.DataFrame, got: dict[str, date]) -> pl.DataFrame:
+    """Where files disagree the newest covering one wins: a row goes if a file downloaded later
+    covers its ex-date, whether or not that file still lists it. A file with no download record
+    (the hand-filed history) gives way only where a dated one lists that symbol and ex-date."""
+    ranges = []
+    for name, when in got.items():
+        if found := _RANGE.search(name):
+            first, last = (datetime.strptime(x, "%d-%m-%Y").date() for x in found.groups())  # noqa: DTZ007
+            ranges.append((first, last, when))
+    newest = {
+        day: max((when for first, last, when in ranges if first <= day <= last), default=date.min)
+        for day in raw["ex_date"].unique().to_list()
+    }
+    listed: set[tuple[str, date]] = set()
+    keep = []
+    for name, symbol, day in raw.select("source", "symbol", "ex_date").iter_rows():
+        had = got.get(name)
+        keep.append(had is None or had >= newest[day])
+        if had is not None and keep[-1]:
+            listed.add((symbol, day))
+    for i, (name, symbol, day) in enumerate(raw.select("source", "symbol", "ex_date").iter_rows()):
+        if name not in got and (symbol, day) in listed:
+            keep[i] = False
+    return raw.filter(pl.Series(keep, dtype=pl.Boolean))
+
+
 def _actions_covering(
-    data_dir: Path, day: date, calendar: NseCalendar, *, before: date | None = None
+    data_dir: Path,
+    day: date,
+    calendar: NseCalendar,
+    *,
+    before: date | None = None,
+    newest: bool = True,
 ) -> pl.DataFrame:
     """The rows of the filed and hand-recorded actions, less any file downloaded on or after
     `before`. Raises unless a file covering ex-date `day` was downloaded recently enough. A file
-    with no download record proves no coverage, but what it lists still counts."""
+    with no download record proves no coverage, but what it lists still counts. With `newest`,
+    only what the newest covering file says (`_newest_listing`)."""
+    require_operational("_actions_covering")
     try:
         got = _downloaded(data_dir)
         late = [name for name, when in got.items() if before is not None and when >= before]
@@ -133,6 +197,8 @@ def _actions_covering(
                 f"(one saved on or after {oldest}) and run `qp data inbox`"
             )
         raw = corporate_actions.read_nse_files(data_dir).filter(~pl.col("source").is_in(late))
+        if newest:
+            raw = _newest_listing(raw, {n: w for n, w in got.items() if n not in late})
         return pl.concat([raw, corporate_actions.read_recorded()])
     except (corporate_actions.ActionsError, CalendarError, *_READ_ERRORS) as error:
         raise InputsUnavailable(f"ex-date files cannot be read: {error}") from error
@@ -140,11 +206,22 @@ def _actions_covering(
 
 def ex_dates(data_dir: Path, trade_date: date, calendar: NseCalendar) -> frozenset[str]:
     """The stocks whose ex-date is `trade_date`, as announced in files held before it. It does not
-    stop at the holdout, so only an operational caller may ask. Every purpose counts."""
+    stop at the holdout, so only an operational caller may ask. Every purpose and every file
+    counts. NSE files a row under the company's latest symbol, so every symbol the security master
+    has for that company is returned; without a master, only the symbol filed."""
     require_operational("ex_dates")
-    rows = _actions_covering(data_dir, trade_date, calendar, before=trade_date)
+    rows = _actions_covering(data_dir, trade_date, calendar, before=trade_date, newest=False)
     due = rows.filter((pl.col("ex_date") == trade_date) & pl.col("series").is_in(HELD_SERIES))
-    return frozenset(due["symbol"].to_list())
+    found = set(due["symbol"].to_list())
+    path = data_dir / "reference" / "security_master" / "symbol_history.parquet"
+    try:
+        history = pl.read_parquet(path, columns=["security_id", "symbol"])
+    except _READ_ERRORS:
+        return frozenset(found)
+    ids = history.filter(pl.col("symbol").is_in(sorted(found)))["security_id"]
+    return frozenset(
+        found | set(history.filter(pl.col("security_id").is_in(ids.implode()))["symbol"])
+    )
 
 
 # -- the practice account's data --------------------------------------------------------------
@@ -152,6 +229,7 @@ def ex_dates(data_dir: Path, trade_date: date, calendar: NseCalendar) -> frozens
 
 def _rows(data_dir: Path, symbols: Collection[str], first: date, last: date) -> pl.DataFrame:
     """Stored daily rows as traded: the bhavcopy's (EQ, else BE or BZ), else the broker's."""
+    require_operational("_rows")
     wanted = (
         pl.col("symbol").is_in(sorted(symbols))
         & pl.col("date").is_between(first, last)
@@ -216,6 +294,7 @@ class LiveInputs:
 
     def _history(self) -> pl.DataFrame | None:
         """The security master's symbol spells, or None (renames are then not linked)."""
+        _require_caller("_history")
         path = self.data_dir / "reference" / "security_master" / "symbol_history.parquet"
         try:
             return pl.read_parquet(path)
@@ -225,9 +304,11 @@ class LiveInputs:
 
     def _adjusted(
         self, names: Collection[str], day: date, actions: pl.DataFrame
-    ) -> tuple[pl.DataFrame, pl.DataFrame]:
+    ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, list[date]]]:
         """(prices of `names` up to `day`, adjusted as of `day` and filed under today's symbol;
-        the split and bonus rows that could not be read, likewise)."""
+        the split and bonus rows that could not be read, likewise; each name's `NO_ACTION`
+        days)."""
+        _require_caller("_adjusted")
         history = self._history()
         aliases: dict[str, set[str]] = {name: {name} for name in names}
         if history is not None:
@@ -238,9 +319,9 @@ class LiveInputs:
         every = set().union(*aliases.values())
         rows = _rows(self.data_dir, every, day - _LOOKBACK, day)
         try:
-            table = corporate_actions.build_actions(
-                actions.filter(pl.col("symbol").is_in(sorted(every))), history, rows
-            ).frame
+            mine = actions.filter(pl.col("symbol").is_in(sorted(every)))
+            mine, said_none = self._overridden(mine, aliases, history, rows)
+            table = corporate_actions.build_actions(mine, history, rows).frame
             adjusted = corporate_actions.adjusted_prices(rows, table, day, history, keep_key=True)
         except (corporate_actions.ActionsError, *_READ_ERRORS) as error:
             raise InputsUnavailable(f"prices cannot be adjusted: {error}") from error
@@ -248,6 +329,8 @@ class LiveInputs:
             pl.col("kind").is_in(corporate_actions.FACTOR_KINDS)
             & (pl.col("status") == corporate_actions.REJECTED)
             & (pl.col("reason") != corporate_actions.MISDATED)
+            # a bonus of preference shares, debentures or DVRs leaves the share count alone
+            & ~pl.col("reason").str.starts_with("bonus of ")
         )
         prices, bad = [adjusted.clear()], [unread.clear()]
         for name in sorted(names):
@@ -266,11 +349,49 @@ class LiveInputs:
                     pl.lit(name).alias("symbol")
                 )
             )
-        return pl.concat(prices), pl.concat(bad)
+        none_days = {
+            name: [day for symbol, day in said_none if symbol in aliases[name]] for name in names
+        }
+        return pl.concat(prices), pl.concat(bad), none_days
+
+    def _overridden(
+        self,
+        actions: pl.DataFrame,
+        aliases: dict[str, set[str]],
+        history: pl.DataFrame | None,
+        rows: pl.DataFrame,
+    ) -> tuple[pl.DataFrame, set[tuple[str, date]]]:
+        """The way past a wrong or unreadable NSE row: where a hand-recorded split or bonus is
+        shown by the prices, or a row says `NO_ACTION`, NSE's rows for that symbol and ex-date are
+        left out. Also returns the `NO_ACTION` (symbol, day) pairs."""
+        _require_caller("_overridden")
+        ours = pl.col("source") == corporate_actions.RECORDED_FILE.name
+        recorded = actions.filter(ours)
+        table = corporate_actions.build_actions(recorded, history, rows).frame
+        shown = table.filter(
+            pl.col("kind").is_in(corporate_actions.FACTOR_KINDS)
+            & (pl.col("status") == corporate_actions.APPLIED)
+        )
+        none = recorded.filter(pl.col("purpose").str.strip_chars().str.to_uppercase() == NO_ACTION)
+        said_none = set(none.select("symbol", "ex_date").iter_rows())
+        settled = said_none | set(shown.select("symbol", "ex_date").iter_rows())
+        wanted = {
+            (other, day)
+            for symbol, day in settled
+            for found in aliases.values()
+            if symbol in found
+            for other in found
+        }
+        drop = [
+            source != corporate_actions.RECORDED_FILE.name and (symbol, day) in wanted
+            for source, symbol, day in actions.select("source", "symbol", "ex_date").iter_rows()
+        ]
+        return actions.filter(~pl.Series(drop, dtype=pl.Boolean)), said_none
 
     def _merged(self, symbols: frozenset[str], day: date) -> frozenset[str]:
         """Those the security master knew on `day` to be merged. Unknown is "not merged", which
         marks a name that stops trading down: the cautious reading."""
+        _require_caller("_merged")
         folder = self.data_dir / "reference" / "security_master"
         history = self._history()
         if history is None:
@@ -297,12 +418,14 @@ class LiveInputs:
     # -- the protocol ---------------------------------------------------------------------------
 
     def session(self, day: date, symbols: frozenset[str]) -> SessionData:
-        """The bars of `day`. Booking a session cannot be undone, so it raises rather than guess."""
+        """The bars of `day`. Booking a session cannot be undone, so it raises rather than guess
+        about a name held or with a resting order; another name with bad data gets no bar."""
+        _require_caller("session")
         names = self._names(symbols)
         self._asked[day] = names
         found = close_verification(self.data_dir, day, names)
         actions = _actions_covering(self.data_dir, day, self.calendar)
-        prices, unread = self._adjusted(names, day, actions)
+        prices, unread, none_days = self._adjusted(names, day, actions)
         today = {r["symbol"]: r for r in prices.filter(pl.col("date") == day).to_dicts()}
         missing = sorted(symbols - set(today))
         if not today or (missing and not found.official_day):
@@ -313,7 +436,10 @@ class LiveInputs:
         bars = {}
         for symbol, row in today.items():
             if not all(_usable(row[c]) for c in _PRICES):
-                raise InputsUnavailable(f"{symbol}: bad prices on {day}")
+                if symbol in symbols:
+                    raise InputsUnavailable(f"{symbol}: bad prices on {day}")
+                self.alert(f"{symbol}: bad prices on {day}, left out")
+                continue
             own = prices.filter((pl.col("symbol") == symbol) & (pl.col("date") < day))
             ratio = Decimal(1)
             previous = date.min
@@ -331,6 +457,9 @@ class LiveInputs:
                     f"{symbol}: a split or bonus on {split['ex_date'][0]} cannot be read "
                     f"({split['reason'][0]})"
                 )
+            said_none = any(previous < d <= day for d in none_days[symbol])
+            if symbol in symbols and previous != date.min and not said_none:
+                self._believe(symbol, prices, unread.clear(), previous, day, ratio)
             isins = own["isin"].drop_nulls()
             isin = row["isin"] or (isins[-1] if not isins.is_empty() else symbol)
             opened, high, low, close = (_money(row[c]) for c in _PRICES)
@@ -338,8 +467,46 @@ class LiveInputs:
         check = CloseCheck(day, names, dict(found.unverified))
         return SessionData(day, bars, check, self._merged(symbols, day))
 
+    def _believe(  # noqa: PLR0917 (one booking's facts)
+        self,
+        symbol: str,
+        prices: pl.DataFrame,
+        no_actions: pl.DataFrame,
+        previous: date,
+        day: date,
+        ratio: Decimal,
+    ) -> None:
+        """Raise unless the price move from `previous` to `day` agrees with the ratio to be
+        booked: a ratio it contradicts, or a move like a split with none on file."""
+        pair = prices.filter((pl.col("symbol") == symbol) & pl.col("date").is_in([previous, day]))
+        before, after = pair.sort("date")["close"].to_list()
+        way_out = (
+            f"if it is a split or bonus, record it in {corporate_actions.RECORDED_FILE.name}; "
+            f"if not, add a row there for {symbol} on {day} with purpose {NO_ACTION}"
+        )
+        if ratio == 1:
+            moves = quality.big_moves(pair)
+            guessed = quality.inferred_actions(quality.explain_moves(moves, no_actions))
+            if guessed.height:
+                raise InputsUnavailable(
+                    f"{symbol}: {guessed['reason'][0]} on {day}, no action on file; {way_out}"
+                )
+            return
+        if not _usable(before):
+            raise InputsUnavailable(f"{symbol}: no usable close on {previous} to check {ratio}")
+        factor, move = 1 / float(ratio), after / before
+        nearer_none = abs(math.log(move / factor)) > abs(math.log(move))
+        if abs(move / factor - 1) > quality.EXPLAIN_TOLERANCE or (
+            abs(factor - 1) > _TELLING and nearer_none
+        ):
+            raise InputsUnavailable(
+                f"{symbol}: the price moved {move:.3f}x on {day}, which contradicts the ratio "
+                f"{ratio} on file; {way_out}"
+            )
+
     def atr(self, day: date) -> dict[str, float]:
         """For the names of `day`'s session, in that day's prices."""
+        _require_caller("atr")
         names = self._asked.get(day, self._names(frozenset()))
         actions = _actions_covering(self.data_dir, day, self.calendar)
         return self._atr(self._adjusted(names, day, actions)[0])
@@ -366,6 +533,7 @@ class LiveInputs:
         self, last_session: date, trade_date: date, symbols: frozenset[str]
     ) -> MarketContext:
         """The evening of `last_session`. `symbols` are the holdings and resting orders."""
+        _require_caller("context")
         due = ex_dates(self.data_dir, trade_date, self.calendar)
         names = self._names(symbols)
         shares = names - self.etfs
@@ -404,6 +572,7 @@ class LiveInputs:
         )
 
     def _instruments(self, names: frozenset[str], day: date) -> dict[str, gate.Instrument]:
+        _require_caller("_instruments")
         history = self._history()
         labels = None
         if history is not None:
@@ -423,6 +592,7 @@ class LiveInputs:
     def _flags(self, trade_date: date, shares: frozenset[str]) -> gate.FlagCheck | None:
         """A share the snapshot does not list is left out of the check, so the gate reads it as
         unknown; anything else wrong leaves every flag unknown."""
+        _require_caller("_flags")
         try:
             flags = risk_flags.load(self.data_dir)
             asked = set(shares)
@@ -446,6 +616,7 @@ class LiveInputs:
         return gate.FlagCheck(trade_date, gate.BLOCKING_FLAGS, frozenset(asked), frozenset(flagged))
 
     def _bands(self, trade_date: date) -> dict[str, Decimal]:
+        _require_caller("_bands")
         try:
             return price_bands.load(self.data_dir, trade_date)
         except (price_bands.PriceBandError, *_READ_ERRORS) as error:
@@ -461,6 +632,12 @@ class LiveInputs:
         frame = prices.filter(pl.col("symbol").is_in(sorted(names))).select(
             "symbol", "date", "adj_close"
         )
+        usable = (pl.col("adj_close").is_finite() & (pl.col("adj_close") > 0)).fill_null(False)
+        broken = set(frame.filter(~usable)["symbol"])
+        if broken:  # one bad price must cost that name its estimate, not every name's
+            self.alert(f"no volatility estimate, bad prices: {', '.join(sorted(broken))}")
+            names = names - broken
+            frame = frame.filter(~pl.col("symbol").is_in(sorted(broken)))
         unpriced = frozenset(names) - set(frame.filter(pl.col("date") == day)["symbol"])
         try:
             found, matrix = ewma_covariance(

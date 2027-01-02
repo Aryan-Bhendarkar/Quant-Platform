@@ -14,7 +14,7 @@ from exec_helpers import CONFIG, COSTS
 
 from pipelines import paper, practice
 from pipelines.paper import InputsUnavailable, LiveInputs, ex_dates
-from qp.data import risk_flags
+from qp.data import corporate_actions, risk_flags
 from qp.data.bhavcopy import SCHEMA
 from qp.data.calendar import IST, NseCalendar
 from qp.data.store import write_year
@@ -22,6 +22,7 @@ from qp.risk.gate import BLOCKING_FLAGS
 from qp.validation.holdout import HoldoutError
 
 ROOT = Path(__file__).resolve().parents[2]
+_READ_RECORDED = corporate_actions.read_recorded
 CALENDAR = NseCalendar.load()
 LAST = date(2026, 12, 24)
 TRADE = date(2026, 12, 28)
@@ -38,7 +39,27 @@ def _run_as(name: str, code: str, **names: object) -> dict[str, object]:
     return scope
 
 
-def live(data: Path, **changes: Any) -> LiveInputs:
+class AsDailyRun:
+    """A `LiveInputs` called from an operational file; `raw` is the instance itself."""
+
+    def __init__(self, raw: LiveInputs) -> None:
+        self.raw = raw
+
+    def _call(self, method: str, *args: object) -> Any:
+        scope = _run_as("pipelines/steps.py", "out = f(*a)", f=getattr(self.raw, method), a=args)
+        return scope["out"]
+
+    def session(self, *args: object) -> Any:
+        return self._call("session", *args)
+
+    def atr(self, *args: object) -> Any:
+        return self._call("atr", *args)
+
+    def context(self, *args: object) -> Any:
+        return self._call("context", *args)
+
+
+def live(data: Path, **changes: Any) -> AsDailyRun:
     given: dict[str, Any] = {
         "data_dir": data,
         "calendar": CALENDAR,
@@ -50,7 +71,7 @@ def live(data: Path, **changes: Any) -> LiveInputs:
         **changes,
     }
     scope = _run_as("pipelines/steps.py", "made = cls(**kw)", cls=LiveInputs, kw=given)
-    return scope["made"]  # type: ignore[return-value]
+    return AsDailyRun(scope["made"])  # type: ignore[arg-type]
 
 
 def close_of(symbol: str, n: int) -> float:
@@ -110,13 +131,22 @@ def actions(
         writer.writerow(["SYMBOL", "SERIES", "PURPOSE", "FACE VALUE", "EX-DATE"])
         for symbol, purpose, ex in rows:
             writer.writerow([symbol, "EQ", purpose, "10", f"{ex:%d-%b-%Y}"])
-    if got is None:
-        (data / "raw" / "manifest_manual.csv").unlink(missing_ok=True)
-        return
-    when = datetime(got.year, got.month, got.day, 18, 0, tzinfo=IST).isoformat()
-    (data / "raw" / "manifest_manual.csv").write_text(
-        f"path,retrieved_at\nraw/corporate_actions/equity/{name},{when}\n", encoding="utf-8"
-    )
+    manifest = data / "raw" / "manifest_manual.csv"
+    path = f"raw/corporate_actions/equity/{name}"
+    held = manifest.read_text(encoding="utf-8").splitlines()[1:] if manifest.exists() else []
+    held = [line for line in held if not line.startswith(f"{path},")]
+    if got is not None:
+        when = datetime(got.year, got.month, got.day, 18, 0, tzinfo=IST).isoformat()
+        held.append(f"{path},{when}")
+    manifest.write_text("\n".join(["path,retrieved_at", *held, ""]), encoding="utf-8")
+
+
+def recorded(data: Path, monkeypatch: pytest.MonkeyPatch, *rows: tuple[str, date, str]) -> None:
+    """The hand-recorded actions are these (symbol, ex-date, purpose)."""
+    path = data / "corporate_actions_recorded.csv"
+    body = "".join(f"{s},{d},{purpose},test\n" for s, d, purpose in rows)
+    path.write_text(f"symbol,ex_date,purpose,evidence\n{body}", encoding="utf-8")
+    monkeypatch.setattr(paper.corporate_actions, "read_recorded", lambda: _READ_RECORDED(path))
 
 
 def flags(data: Path, symbols: list[str], flagged: tuple[str, ...] = ()) -> None:
@@ -163,6 +193,7 @@ def no_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     empty = tmp_path / "overrides.csv"
     empty.write_text("symbol,sector,from,to\n", encoding="utf-8")
     monkeypatch.setattr(paper.sectors, "OVERRIDES_FILE", empty)
+    recorded(tmp_path, monkeypatch)
 
 
 @pytest.fixture
@@ -238,6 +269,8 @@ def test_a_split_that_cannot_be_read_stops_the_settlement(data: Path) -> None:
     ],
 )
 def test_ex_dates_not_covered_stops_the_evening(data: Path, file: dict[str, Any]) -> None:
+    for held in (data / "raw" / "corporate_actions" / "equity").glob("*.csv"):
+        held.unlink()  # the fixture's file would cover the day
     actions(data, [], **file)
     with pytest.raises(InputsUnavailable, match="ex-date"):
         context(data)
@@ -395,13 +428,11 @@ def test_the_practice_account_runs_an_evening_on_these_inputs(data: Path, tmp_pa
         previous_session=CALENDAR.previous_session,
         clock=lambda: now,
     ) as oms:
-        evening = practice.advance(
-            oms,
-            [LAST],
-            inputs,
-            CALENDAR.next_session,
-            lambda *_: {"NIFTYBEES": 100},
-        )
+        given = (oms, [LAST], inputs.raw, CALENDAR.next_session, lambda *_: {"NIFTYBEES": 100})
+        with pytest.raises(HoldoutError):  # a caller handed the instance gets nothing
+            _run_as("research/notebook.py", "f(*a)", f=practice.advance, a=given)
+        scope = _run_as("pipelines/steps.py", "out = f(*a)", f=practice.advance, a=given)
+        evening = scope["out"]
     assert [(o.symbol, o.status) for o in evening.orders] == [("NIFTYBEES", "open")], alerts
 
 
@@ -415,3 +446,120 @@ def test_a_split_in_a_hand_filed_file_with_no_download_record_still_counts(data:
         encoding="utf-8",
     )
     assert live(data).session(LAST, HELD).bars["AAA"].ratio == 5
+
+
+# -- one input must not wedge the account -----------------------------------------------------
+
+SPLIT = "Face Value Split From Rs 10/- To Rs 2/-"  # five new shares for one
+
+
+def test_a_bad_price_on_a_name_not_held_skips_only_that_name(data: Path) -> None:
+    prices(data, DAYS, BBB=(LAST, 0.0))
+    alerts: list[str] = []
+    assert "BBB" not in live(data, alert=alerts.append).session(LAST, HELD).bars
+    assert any("BBB" in a for a in alerts)
+    market = context(data)
+    assert "BBB" not in market.quotes
+    assert market.covariance is not None
+    assert "BBB" not in market.covariance.symbols
+    assert "AAA" in market.covariance.symbols
+    with pytest.raises(InputsUnavailable, match="BBB"):  # held: booking would be a guess
+        live(data).session(LAST, HELD | {"BBB"})
+
+
+def test_a_bonus_of_something_else_is_not_an_unreadable_bonus(data: Path) -> None:
+    actions(data, [("AAA", "Bonus NCRPS 4:1", LAST)])
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 1
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [["Face Value Split"], [SPLIT, "Face Value Split From Rs 10/- To Rs 5/-"]],
+    ids=["unreadable", "conflicting"],
+)
+def test_a_recorded_row_the_prices_show_gets_past_bad_nse_rows(
+    data: Path, monkeypatch: pytest.MonkeyPatch, rows: list[str]
+) -> None:
+    prices(data, DAYS, AAA=(LAST, 0.2))
+    actions(data, [("AAA", purpose, LAST) for purpose in rows])
+    with pytest.raises(InputsUnavailable, match="AAA"):
+        live(data).session(LAST, HELD)
+    recorded(data, monkeypatch, ("AAA", LAST, SPLIT))
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 5
+
+
+# -- no phantom split -------------------------------------------------------------------------
+
+
+def test_the_newest_covering_file_wins(data: Path) -> None:
+    older = {"got": date(2026, 12, 22), "last": date(2026, 12, 31)}
+    actions(data, [("AAA", SPLIT, LAST)], **older)  # withdrawn: the newer file does not list it
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 1
+
+
+@pytest.mark.parametrize(
+    ("purpose", "moved"),
+    [(SPLIT, 1.0), (SPLIT, 0.5), ("Bonus 1:3", 1.0)],
+    ids=["price flat", "wrong ratio", "small bonus, price flat"],
+)
+def test_a_ratio_the_price_contradicts_is_not_booked(
+    data: Path, purpose: str, moved: float
+) -> None:
+    prices(data, DAYS, AAA=(LAST, moved))
+    actions(data, [("AAA", purpose, LAST)])
+    with pytest.raises(InputsUnavailable, match=r"AAA.*contradicts"):
+        live(data).session(LAST, HELD)
+
+
+def test_a_phantom_split_is_cleared_by_a_no_action_row(
+    data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    actions(data, [("AAA", SPLIT, LAST)])
+    recorded(data, monkeypatch, ("AAA", LAST, "NO ACTION"))
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 1
+
+
+def test_a_split_like_move_with_no_action_stops_a_held_name_until_said(
+    data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prices(data, DAYS, AAA=(LAST, 0.5))
+    with pytest.raises(InputsUnavailable, match=r"AAA.*no action"):
+        live(data).session(LAST, HELD)
+    assert live(data).session(LAST, frozenset()).bars["AAA"].ratio == 1  # not held
+    recorded(data, monkeypatch, ("AAA", LAST, "NO ACTION"))  # a real crash
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 1
+    recorded(data, monkeypatch, ("AAA", LAST, "Face Value Split From Rs 10/- To Rs 5/-"))
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 2  # a split NSE's file lacks
+
+
+# -- who may ask ------------------------------------------------------------------------------
+
+
+@pytest.mark.leakage
+def test_a_caller_handed_the_inputs_gets_nothing(data: Path) -> None:
+    inputs = live(data).raw
+    calls: list[tuple[Any, tuple[Any, ...]]] = [
+        (inputs.session, (LAST, HELD)),
+        (inputs.atr, (LAST,)),
+        (inputs.context, (LAST, TRADE, HELD)),
+        (inputs._adjusted, (NAMES, LAST, pl.DataFrame())),
+        (inputs._merged, (HELD, LAST)),
+        (inputs._history, ()),
+        (inputs._instruments, (HELD, LAST)),
+        (inputs._flags, (TRADE, HELD)),
+        (inputs._bands, (TRADE,)),
+        (paper._rows, (data, NAMES, DAYS[0], LAST)),
+        (paper._actions_covering, (data, LAST, CALENDAR)),
+    ]
+    for function, args in calls:
+        with pytest.raises(HoldoutError):
+            _run_as("research/notebook.py", "f(*a)", f=function, a=args)
+
+
+def test_an_ex_date_filed_under_a_new_name_reaches_the_held_one(data: Path) -> None:
+    path = data / "reference" / "security_master" / "symbol_history.parquet"
+    history = pl.read_parquet(path)
+    renamed = history.head(1).with_columns(pl.lit("AAANEW").alias("symbol"))
+    pl.concat([history, renamed]).write_parquet(path)
+    actions(data, [("AAANEW", "Dividend - Rs 2 Per Share", TRADE)])
+    assert context(data).ex_dates == {"AAA", "AAANEW"}
