@@ -30,3 +30,6 @@ Rules:
   inbox. You do not promote anything.
 
 End with a summary: hypotheses tried, passed, failed, and the trial count now in the ledger.
+
+Never read `reports/advisor/` in the data folder: the advisor's scores are returns on
+holdout-period prices (CLAUDE.md rule 5).

@@ -24,7 +24,7 @@ Read `docs/architecture/system-spec.md` before your first task in a session. Wor
    onward is never loaded during research. Only `qp.validation.holdout.open_once()` reads it, and it
    records the opening in the ledger.
 6. **The protected zone is read-only for you.** Never edit: `src/qp/risk/`, `src/qp/validation/`,
-   `config/`, `docs/research/trial_ledger.csv`, `.claude/hooks/`, `.claude/settings.json`, any
+   `src/qp/decision/limits.py`, `src/qp/decision/stops.py`, `config/`, `docs/research/trial_ledger.csv`, `.claude/hooks/`, `.claude/settings.json`, any
    `.env` file. A hook blocks these edits. If a change there is needed, write a proposal in
    `docs/proposals/` and stop. Do not try to get around the hook.
    Exception: a ticket marked `protected: owner-mode` builds a protected module. Work on it only

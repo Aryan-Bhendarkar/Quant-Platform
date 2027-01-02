@@ -33,6 +33,8 @@ def run_hook(event: dict[str, object], owner: bool = False) -> int:
     "path",
     [
         "src/qp/risk/gate.py",
+        "src/qp/decision/limits.py",
+        "src/qp/decision/stops.py",
         "src/qp/validation/costs.py",
         "config/risk_limits.yaml",
         "docs/research/trial_ledger.csv",
@@ -130,3 +132,66 @@ def test_blocks_risky_powershell(command: str) -> None:
 )
 def test_allows_normal_powershell(command: str) -> None:
     assert run_hook({"tool_name": "PowerShell", "tool_input": {"command": command}}) == 0
+
+
+def test_the_rest_of_the_decision_engine_is_not_protected() -> None:
+    path = str(ROOT / "src/qp/decision/portfolio.py")
+    assert run_hook({"tool_name": "Write", "tool_input": {"file_path": path}}) == 0
+
+
+@pytest.mark.parametrize("name", ["limits", "stops"])
+def test_the_shell_and_the_code_owners_cover_the_two_rule_files(name: str) -> None:
+    path = f"src/qp/decision/{name}.py"
+    event = {"tool_name": "Bash", "tool_input": {"command": f"rm {path}"}}
+    assert run_hook(event) == BLOCKED
+    owners = (ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8").split()
+    assert f"/{path}" in owners
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "src/qp/decision/limits/__init__.py",  # a package would shadow limits.py
+        "src/qp/decision/stops/__init__.py",
+        "src/qp/decision/limits.py.",
+        "src/qp/decision/limits.py ",
+        "src/qp/decision/stops.py::$DATA",
+    ],
+)
+def test_the_two_rule_files_cannot_be_reached_sideways(path: str) -> None:
+    event = {"tool_name": "Write", "tool_input": {"file_path": str(ROOT / path)}}
+    assert run_hook(event) == BLOCKED
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd src/qp/decision && rm limits.py",
+        "rm src/qp/decision/*.py",
+        "rm -rf src/qp/decision",
+        "git restore src/qp/decision/",
+        "git checkout main -- src/qp/decision",
+    ],
+)
+def test_a_command_on_the_decision_folder_is_blocked(command: str) -> None:
+    assert run_hook({"tool_name": "Bash", "tool_input": {"command": command}}) == BLOCKED
+
+
+def test_a_command_on_another_decision_file_is_allowed() -> None:
+    command = "cp src/qp/decision/portfolio.py /tmp/x.py"
+    assert run_hook({"tool_name": "Bash", "tool_input": {"command": command}}) == 0
+
+
+@pytest.mark.parametrize(
+    "tool, path",
+    [
+        ("Write", "docs/x::$a/../../src/qp/risk/gate.py"),
+        ("Write", "docs/x::$a/../../config/risk_limits.yaml"),
+        ("Read", "x::$a/../.env"),
+        ("Write", "src/qp/risk./gate.py"),
+        ("Write", "src/qp/decision /limits.py"),
+    ],
+)
+def test_windows_spellings_do_not_hide_a_protected_path(tool: str, path: str) -> None:
+    for spelled in (path, str(ROOT / path)):
+        assert run_hook({"tool_name": tool, "tool_input": {"file_path": spelled}}) == BLOCKED

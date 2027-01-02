@@ -19,10 +19,11 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Final
 
-from pipelines import advisor
+from pipelines import advisor, advisor_score
 from qp.data import announcements, nse_web, price_bands, regulator_feeds
 from qp.data.calendar import IST
 from qp.llm import claude, news
+from qp.validation.guard import require_operational
 
 log = logging.getLogger("qp.daily")
 
@@ -58,6 +59,8 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
     run_age: Callable[[], float] | None = None,
     previous_session: Callable[[date], date] | None = None,
 ) -> Callable[..., str]:
+    if advise:  # advising also scores the picks on recent prices (CLAUDE.md rule 5)
+        require_operational("news_job")
     built = time.monotonic()  # the job is built as the daily run starts
     age = run_age or (lambda: time.monotonic() - built)
 
@@ -202,6 +205,9 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
             too_late=age() > LATEST_ADVICE_SECONDS, runner=runner,
         )  # fmt: skip
 
+    def scoring(_: announcements.NewsStore, __: float) -> str:
+        return advisor_score.run(data_dir)
+
     def job(*, only_if_stale: bool = False) -> str:
         deadline = clock() + BUDGET_SECONDS
         troubles: list[str] = []
@@ -220,7 +226,7 @@ def news_job(  # noqa: PLR0915 (three small closures share one data folder and b
                     *((name, feed(name)) for name in regulator_feeds.FEEDS),
                     ("read", read),
                     ("research", research),
-                    *((("advisor", opinion),) if advise else ()),
+                    *((("advisor", opinion), ("advisor_score", scoring)) if advise else ()),
                 )
                 for name, part in steps:
                     try:

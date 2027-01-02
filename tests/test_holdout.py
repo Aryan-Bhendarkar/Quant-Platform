@@ -42,6 +42,8 @@ UNCAPPED = (
     "src/qp/data/universe_membership.py",
     "pipelines/daily.py",
     "pipelines/steps.py",
+    # Scores the advisor's picks on live prices (proposal 2026-12-30); hands out no price or return.
+    "pipelines/advisor_score.py",
     # News ingestion (ADR 0018): imports data helpers (calendar, nse_web), reads no prices.
     "src/qp/data/announcements.py",
     # P1-11: downloads NSE's price band list through nse_web; symbols and bands, no prices.
@@ -152,9 +154,9 @@ def _absolute(node: ast.ImportFrom, path: str) -> str:
 
 
 def _guarded(module: str) -> bool:
-    # pipelines.paper reads recent closes, so research code may not name it either
+    # these pipelines read recent prices, so research code may not name them either
     return (
-        module in ("qp.data", "pipelines.paper")
+        module in ("qp.data", "pipelines.paper", "pipelines.news", "pipelines.advisor_score")
         or module.startswith("qp.data.")
         or module in ALLOWED
     )
@@ -191,6 +193,15 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
             found.append("allow_holdout")
         elif isinstance(node, ast.Name) and node.id == "__import__":
             found.append("__import__")
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and (
+                # the advisor's returns on holdout prices: for the owner only
+                node.value.endswith("scores.csv") or "reports/advisor" in node.value
+            )
+        ):
+            found.append(node.value)
         elif isinstance(node, ast.Constant) and node.value in (
             "prices_daily",
             "QP_CONFIG_DIR",
@@ -253,6 +264,13 @@ def _holdout_bypasses(source: str, path: str = "src/qp/features/x.py") -> list[s
         "from pipelines.paper import close_check",
         "from pipelines import paper",
         "import pipelines.paper as paper",
+        "from pipelines import advisor_score",
+        "from pipelines.advisor_score import run",
+        "import pipelines.advisor_score as scoring",
+        "from pipelines import news",
+        "from pipelines.news import news_job",
+        'open(folder / "scores.csv")',
+        'open("reports/advisor/scores.csv")',
     ],
 )
 def test_the_bypass_check_catches(source: str) -> None:

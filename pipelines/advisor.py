@@ -2,9 +2,8 @@
 
 It writes what it would buy or avoid and what to research next, and keeps every pick with its
 date. It places no orders and feeds no strategy. It reads no prices: `score` is a pure function,
-and feeding it live prices needs the owner-mode change in
-docs/proposals/2026-12-30-advisor-scoring.md. Its scores describe 2025-and-later prices, so they
-are for the owner, not for research.
+and `pipelines.advisor_score` feeds it live ones. Its scores describe 2025-and-later prices, so
+they are for the owner, not for research.
 
 The model knows the past, so only forward results mean anything: a pick is entered at the open of
 the first session after the day it was made.
@@ -174,20 +173,32 @@ def _write(data_dir: Path, body: dict[str, Any]) -> None:
     _replace(folder(data_dir) / "latest.md", "\n".join(lines) + "\n")
 
 
-def score(notes: Sequence[dict[str, Any]], prices: pl.DataFrame) -> pl.DataFrame:
+def score(
+    notes: Sequence[dict[str, Any]], prices: pl.DataFrame, *, known_to: date | None = None
+) -> pl.DataFrame:
     """Every buy and avoid whose horizon has passed, against the median of the list it came from.
     A pick that cannot be scored is listed with why, so that bad outcomes do not just vanish.
 
-    `prices` holds symbol, date, open and close, adjusted for splits and bonuses."""
+    `prices` holds symbol, date, open and close, adjusted for splits and bonuses, and may hold
+    `price_break` (true on the first session after a demerger). `known_to` is the last day whose
+    corporate actions are known: a window ending later is not scored."""
     sessions: list[date] = sorted(set(prices["date"].to_list()))
     bars: dict[str, dict[date, tuple[float, float]]] = {}
     for symbol, day, opened, closed in prices.select("symbol", "date", "open", "close").iter_rows():
-        bars.setdefault(symbol, {})[day] = (opened, closed)
+        if opened is not None and closed is not None and opened > 0 and closed > 0:
+            bars.setdefault(symbol, {})[day] = (opened, closed)
+    broken: set[tuple[str, date]] = set()
+    if "price_break" in prices.columns:
+        broken = set(prices.filter("price_break").select("symbol", "date").iter_rows())
 
     def moved(symbol: str, days: list[date]) -> tuple[float | None, str]:
         held = bars.get(symbol, {})
+        if known_to is not None and days[-1] > known_to:
+            return None, "actions_out_of_date"
         if any(day not in held for day in days):
             return None, "missing_price"
+        if any((symbol, day) in broken for day in days[1:]):
+            return None, "corporate_action"
         for before, after in pairwise(days):
             if abs(held[after][0] / held[before][1] - 1) > SUSPECT_MOVE:
                 return None, "suspect_move"
@@ -195,6 +206,7 @@ def score(notes: Sequence[dict[str, Any]], prices: pl.DataFrame) -> pl.DataFrame
 
     rows = []
     for note in notes:
+        medians: dict[int, float | None] = {}  # one per horizon: the list is the same for each pick
         made = date.fromisoformat(note["date"])
         later = [day for day in sessions if day > made]
         for pick in note["picks"]:
@@ -202,8 +214,11 @@ def score(notes: Sequence[dict[str, Any]], prices: pl.DataFrame) -> pl.DataFrame
             if pick["stance"] == "watch" or len(window) < pick["horizon_sessions"]:
                 continue
             own, status = moved(pick["symbol"], window)
-            others = [r for s in note["symbols"] if (r := moved(s, window)[0]) is not None]
-            median = float(pl.Series(others).median()) if others else None  # type: ignore[arg-type]
+            horizon = pick["horizon_sessions"]
+            if horizon not in medians:
+                others = [r for s in note["symbols"] if (r := moved(s, window)[0]) is not None]
+                medians[horizon] = float(pl.Series(others).median()) if others else None  # type: ignore[arg-type]
+            median = medians[horizon]
             net = None
             if own is not None and median is not None:
                 excess = own - median

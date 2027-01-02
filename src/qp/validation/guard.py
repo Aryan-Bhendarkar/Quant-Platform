@@ -59,6 +59,8 @@ OPERATIONAL = frozenset(
         "src/qp/monitor/status.py",
         "src/qp/validation/holdout.py",  # research_prices, which filters
         "pipelines/daily.py",
+        # scores the advisor's picks (proposal 2026-12-30). It hands back a count, never a price.
+        "pipelines/advisor_score.py",
         "pipelines/news.py",
         # close_check (ADR 0024, P1-09): live gating of paper orders. It applies
         # require_operational to its own caller, so it is no way round for research.

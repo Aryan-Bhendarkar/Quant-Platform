@@ -1,6 +1,10 @@
 # The owner must review every change to the protected zone (ADR 0005).
 /src/qp/risk/        @Aryan-Bhendarkar
 /src/qp/validation/  @Aryan-Bhendarkar
+/src/qp/decision/limits.py  @Aryan-Bhendarkar
+/src/qp/decision/stops.py  @Aryan-Bhendarkar
+/src/qp/decision/limits/  @Aryan-Bhendarkar
+/src/qp/decision/stops/  @Aryan-Bhendarkar
 /config/             @Aryan-Bhendarkar
 /docs/research/trial_ledger.csv @Aryan-Bhendarkar
 /.claude/            @Aryan-Bhendarkar
