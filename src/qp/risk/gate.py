@@ -40,6 +40,11 @@ SESSION_OPEN = time(9, 15)
 MAX_GAP_DAYS = 10  # calendar days; NSE is never shut this long
 SEGMENT, CHARGES_SEGMENT, DELIVERY, VARIETY = "NSE_EQ", "NSE_EQ_DELIVERY", "CNC", "AMO"
 KILL_ORIGIN = "kill_switch"
+FORCED_ORIGIN = "forced"  # a hard exit or the -15% sell-down
+# A forced sell may be limited this far below the close (rules rewrite, fix 12), or the stock's
+# band if tighter; 2% is the retry when the band is unknown and the broker rejects the first.
+FORCED_BAND = Decimal("0.05")
+FORCED_RETRY_BAND = Decimal("0.02")
 # REG_IND flag names (`qp.data.risk_flags`) that bar a buy. Which of the others should is the
 # owner's decision.
 BLOCKING_FLAGS = frozenset(
@@ -70,7 +75,7 @@ class Order:
     segment: str = SEGMENT
     product: str = DELIVERY
     variety: str = VARIETY
-    origin: str = "strategy"  # or "kill_switch"
+    origin: str = "strategy"  # or "kill_switch" or "forced"
 
 
 @dataclass(frozen=True)
@@ -278,12 +283,14 @@ def _order_reasons(order: Order, state: GateState, config: RiskConfig) -> list[s
     close = _fresh_close(state, order.symbol)
     if close is None:
         out.append("no_fresh_price")
+    band = config.orders.max_price_deviation_from_last_close
+    forced = order.side == "sell" and order.origin in (KILL_ORIGIN, FORCED_ORIGIN)
     if not _money(order.limit_price):
         out.append("bad_limit_price")
-    elif close is not None and abs(order.limit_price - close) > (
-        close * config.orders.max_price_deviation_from_last_close
-    ):
-        out.append("price_outside_band")
+    elif close is not None:
+        below = max(band, FORCED_BAND) if forced else band
+        if not close * (1 - below) <= order.limit_price <= close * (1 + band):
+            out.append("price_outside_band")
     return out
 
 

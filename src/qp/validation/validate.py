@@ -85,6 +85,7 @@ def _perturbed(name: str, data: bt.MarketData, variant: Variant) -> tuple[bt.Mar
             data.sessions,
             universe=data.universe,
             delisted=data.delisted,
+            ex_dates=data.ex_dates,
             sectors=data.sectors,
         ),
         strategy,

@@ -29,6 +29,7 @@ from exec_helpers import (
     started_switch,
 )
 
+from qp.execution.journal import OrderRecord
 from qp.execution.oms import Oms
 from qp.execution.paper import PaperAdapter
 from qp.execution.types import (
@@ -40,7 +41,7 @@ from qp.execution.types import (
     SentOrder,
     SessionData,
 )
-from qp.risk.killswitch import KillSwitchError
+from qp.risk.killswitch import KillSwitch, KillSwitchError
 
 ATR = {s: 2.0 for s in ALL}
 
@@ -781,3 +782,125 @@ def test_the_rung_does_not_lift_on_an_unverified_session(tmp_path: Path) -> None
     book.oms.settle(stale, atr=ATR)
     book.oms.set_plan({})
     assert book.oms.rung() == "active"
+
+
+# --- forced exits and ex-dates (rules rewrite, fixes 12, 13) -------------------------------------
+
+
+def rung_evening(tmp_path: Path, **changes: Any) -> tuple[Book, list[OrderRecord]]:
+    book = Book(tmp_path)
+    big(book)
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    book.oms.settle(crash(day, "82"), atr=ATR)
+    quotes = {s: Quote(D(82), day) for s in ALL}
+    later = replace(market(day, day + timedelta(days=1), quotes=quotes), **changes)
+    return book, book.oms.work_plan(later)
+
+
+def test_a_forced_sell_is_five_percent_below_the_close(tmp_path: Path) -> None:
+    _, orders = rung_evening(tmp_path)
+    assert orders and all(o.status == "open" for o in orders)
+    assert {o.limit_price for o in orders} == {D(82) * D("0.95")}
+    assert all("-F-" in o.client_id for o in orders)
+
+
+def test_a_tighter_exchange_band_is_used(tmp_path: Path) -> None:
+    _, orders = rung_evening(tmp_path, bands={s: D("0.03") for s in STOCKS})
+    assert {o.limit_price for o in orders} == {D(82) * D("0.97")}
+
+
+def test_a_rejected_forced_sell_with_an_unknown_band_is_retried_at_2_percent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = PaperAdapter.send
+
+    def narrow(self: PaperAdapter, order: SentOrder) -> None:
+        if order.side == "sell" and order.limit_price < D(82) * D("0.98"):
+            raise AdapterRejected("outside the circuit band")
+        real(self, order)
+
+    monkeypatch.setattr(PaperAdapter, "send", narrow)
+    book, orders = rung_evening(tmp_path)
+    assert orders and all(o.status == "open" for o in orders)
+    assert {o.limit_price for o in orders} == {D(82) * D("0.98")}
+    assert not book.kill.status().halted  # the first try is not counted as an order error
+
+
+def test_no_order_is_sent_for_a_stock_on_its_ex_date(tmp_path: Path) -> None:
+    book, orders = rung_evening(tmp_path, ex_dates=frozenset({STOCKS[0]}))
+    first = next(o for o in orders if o.symbol == STOCKS[0])
+    assert first.status == "refused" and first.reasons == ("ex_date",)
+    assert [o for o in orders if o.status == "open"]
+    assert book.oms.rung() == "selling"
+
+
+def test_a_kill_exit_is_forced_and_skips_the_ex_date(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    book.oms.settle(session(day), atr={s: 10.0 for s in ALL})
+    calm = market(day, day + timedelta(days=1), ex_dates=frozenset({STOCKS[0]}))
+    orders = book.oms.kill("manual", "drill", calm)
+    by_symbol = {o.symbol: o for o in orders if o.side == "sell"}
+    assert by_symbol[STOCKS[0]].status == "refused"
+    assert by_symbol[STOCKS[1]].limit_price == D(95)
+
+
+def test_work_plan_sees_a_restart_before_it_reads_the_rung(tmp_path: Path) -> None:
+    book = Book(tmp_path)
+    big(book)
+    day = TRADE + timedelta(days=1)
+    book.clock.now = evening(day)
+    book.oms.settle(crash(day, "82"), atr=ATR)
+    book.kill.trip("drawdown_ladder", "x", now=book.clock.now)
+    restart(book.kill, tmp_path, book.clock.now)
+    quotes = {s: Quote(D(82), day) for s in ALL}
+    book.clock.now += timedelta(minutes=5)
+    assert not book.oms.work_plan(market(day, day + timedelta(days=1), quotes=quotes))
+    assert book.oms.rung() == ""
+
+
+def test_a_practice_folder_does_not_reset_the_gate_books_drawdown(tmp_path: Path) -> None:
+    drill = KillSwitch(tmp_path / "drill", practice=True)
+    drill.trip("drawdown_ladder", "drill", now=evening(TRADE))
+    drill.restart_practice("test", "drill", now=evening(TRADE))
+    assert KillSwitch(tmp_path / "drill").restarts() == []
+    assert drill.restarts()
+
+
+def test_the_2_percent_retry_is_not_sent_after_a_halt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = PaperAdapter.send
+    halted: list[bool] = []
+
+    def narrow(self: PaperAdapter, order: SentOrder) -> None:
+        if order.side == "sell" and order.limit_price < D(82) * D("0.98"):
+            if not halted:
+                KillSwitch(tmp_path / "kill").trip("stale_data", "x", now=evening(TRADE))
+                halted.append(True)
+            raise AdapterRejected("outside the circuit band")
+        real(self, order)
+
+    monkeypatch.setattr(PaperAdapter, "send", narrow)
+    _, orders = rung_evening(tmp_path)
+    assert orders and not [o for o in orders if o.status == "open"]
+
+
+def test_an_ex_date_learned_later_cancels_the_resting_order(tmp_path: Path) -> None:
+    book, orders = rung_evening(tmp_path)
+    name = orders[0].symbol
+    day = TRADE + timedelta(days=1)
+    quotes = {s: Quote(D(82), day) for s in ALL}
+    again = market(day, day + timedelta(days=1), quotes=quotes, ex_dates=frozenset({name}))
+    book.oms.work_plan(again)
+    stored_order = book.oms.journal.order(orders[0].client_id)
+    assert stored_order is not None and stored_order.status == "cancelled"
+    assert book.adapter.lookup(orders[0].client_id) is None
+
+
+def test_a_band_of_zero_or_less_is_unknown(tmp_path: Path) -> None:
+    _, orders = rung_evening(tmp_path, bands={s: D("-0.01") for s in STOCKS})
+    assert {o.limit_price for o in orders} == {D(82) * D("0.95")}

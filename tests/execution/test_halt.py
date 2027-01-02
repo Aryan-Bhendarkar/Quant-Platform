@@ -176,7 +176,7 @@ def test_failing_exits_are_retried_each_run_a_bounded_number_of_times(tmp_path: 
         tried = Failing.tried
         book.oms.submit([], market(last, trade))
         book.oms.submit([], market(last, trade))
-        assert Failing.tried - tried == 3
+        assert Failing.tried - tried == 6  # 3 failed orders, each at 5% and then 2%
         book.oms.settle(session(trade), atr=ATR)
 
 

@@ -688,3 +688,25 @@ def test_the_post_mortem_is_not_its_own_review(tmp_path: Path) -> None:
         switch.restart(
             "Aryan", post_mortem, paper, now=LATER + timedelta(days=1), review=post_mortem
         )
+
+
+def test_a_deleted_state_file_is_lost_history(tmp_path: Path) -> None:
+    switch = started(tmp_path)
+    switch.path.unlink()
+    _, post_mortem, paper = manual_halt(tmp_path, switch, LATER)
+    with pytest.raises(RestartRefused):
+        switch.restart("Aryan", post_mortem, paper, now=LATER + timedelta(days=1))
+    with pytest.raises(RestartRefused, match="review"):
+        switch.restart("Aryan", post_mortem, paper, now=LATER + timedelta(days=1))
+
+
+def test_a_gate_switch_reads_a_practice_folder_as_halted_and_leaves_it_practice(
+    tmp_path: Path,
+) -> None:
+    practice = KillSwitch(tmp_path, practice=True)
+    practice.trip("manual", "drill", now=NOW)
+    practice.restart_practice("Aryan", "drill", now=NOW)
+    assert KillSwitch(tmp_path).status().halted
+    KillSwitch(tmp_path).trip("manual", "qp kill", now=LATER)
+    practice.restart_practice("Aryan", "drill over", now=LATER)
+    assert not practice.status().halted

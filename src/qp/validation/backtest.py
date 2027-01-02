@@ -106,6 +106,7 @@ _BASKETS = ("nifty200_momentum",)
 MIN_LABELLED = 0.95
 # A triggered stop goes to market, and the last session's book is marked out at its close.
 _UNLIMITED = ("stop", "final")
+_FORCED = ("kill", "rung")  # their sells may be limited 5% below the close
 RESTART_SESSIONS = 21  # after a drawdown halt (rules rewrite, fix 3)
 _BARRED_SERIES = ("BE", "BZ", "SZ")  # the surveillance bar that the price series itself shows
 _DECIDED_AT = time(18, 0)  # IST, after the close is known
@@ -150,6 +151,7 @@ class MarketData:
     days: dict[str, list[date]]
     keys: dict[tuple[str, date], str]
     sectors: SectorLookup | None = None
+    ex_dates: frozenset[tuple[str, date]] = frozenset()  # (symbol, ex-date)
 
 
 def _refuse(last: object, what: str) -> None:
@@ -166,12 +168,16 @@ def market_data(
     *,
     universe: pl.DataFrame | None = None,
     delisted: Callable[[date], frozenset[str]] | None = None,
+    ex_dates: frozenset[tuple[str, date]] = frozenset(),
     sectors: SectorLookup | None = None,
 ) -> MarketData:
     """`prices`: date, symbol, series, open, high, low, close, adj_close, adj_factor, turnover and
     optionally security_key (the company) and price_break. `sessions`: every day the market traded.
     `universe`: asof, as_of, symbol, coverage and optionally security_id. `delisted(day)`: the
-    keys known on `day` to be delisted or merged. `sectors`: needed by a basket strategy.
+    keys known on `day` to be delisted or merged.
+    `ex_dates`: (key, ex-date) of every corporate action; no order trades that key that day
+    (disaster stops still can).
+    `sectors`: needed by a basket strategy.
     Raises `HoldoutLeakError` rather than filter."""
     _refuse(prices["date"].max(), "prices")
     _refuse(max(sessions, default=None), "sessions")
@@ -209,6 +215,7 @@ def market_data(
         days={key: sorted(by_day) for key, by_day in bars.items()},
         keys=keys,
         sectors=sectors,
+        ex_dates=ex_dates,
     )
 
 
@@ -376,7 +383,9 @@ class _Book:
         top_up = max(_ZERO, _paisa(self.floor * price * qty - charged.total - slippage))
         return charged, slippage, top_up
 
-    def _limit_fill(self, key: str, day: date, level: float, *, buying: bool) -> float | None:
+    def _limit_fill(
+        self, key: str, day: date, level: float, *, buying: bool, band: float | None = None
+    ) -> float | None:
         """Where a limit order placed on the previous close fills on `day`, or None if it
         expires. `level` is the price the order would get unlimited (the open)."""
         days = self.data.days[key]
@@ -385,7 +394,8 @@ class _Book:
             return None  # no last close to set a limit from
         last, bar = self.data.bars[key][days[found - 1]], self.data.bars[key][day]
         close = last.close * last.adj_factor / bar.adj_factor  # in today's price basis
-        limit = close * (1 + self.band if buying else 1 - self.band)
+        band = self.band if band is None else band
+        limit = close * (1 + band if buying else 1 - band)
         price = limit_fill(level, bar.low, bar.high, limit, buying=buying)  # paper's rule too
         if price is None:
             self.run.notes["order_expired_limit"] += 1
@@ -427,7 +437,8 @@ class _Book:
         if qty <= 0:
             return
         if reason not in _UNLIMITED:
-            limited = self._limit_fill(key, day, level, buying=False)
+            band = float(gate.FORCED_BAND) if reason in _FORCED else None
+            limited = self._limit_fill(key, day, level, buying=False, band=band)
             if limited is None:
                 return
             level = limited
@@ -497,6 +508,7 @@ class _Book:
                 key: _money(bar.open) * position.qty
                 for key, position in self.held.items()
                 if (bar := self.data.bars[key].get(day)) is not None
+                and (key, day) not in self.data.ex_dates  # the rest stays owed
             }
             total = sum(open_value.values(), _ZERO)
             if total > 0:
@@ -611,6 +623,7 @@ class _Decider:
         self.share = capital_share(strategy.name)
         self.signals: pl.DataFrame | None = None  # still being worked
         self.has_viewed = False
+        self.today = date.min  # the session being decided
 
     def due(self, day: date, following: date) -> bool:
         if self.strategy.rebalance == "weekly":
@@ -657,6 +670,7 @@ class _Decider:
 
     def orders(self, day: date, following: date, index: int) -> list[Order]:
         """Decided on the close of `day` for the open of `following`."""
+        self.today = day
         equity = self.book.equity()
         restarted = self._halting(equity, index)
         if self.halted_at is not None:
@@ -684,10 +698,10 @@ class _Decider:
             priced = all(
                 day in self.data.bars[k] for k in held if k != self.limits.kill_switch.safe_etf
             )
-            if sells := self._rung_orders(day, following):
+            if sells := self._rung_sells():
                 if self.plan:
                     self.plan = self.plan.worked()  # a plan ages every session, as in paper
-                return sells
+                return self._gated(sells, day, following, build=None, reason="rung")
             if priced:
                 self.rung = "active"
         return self._work(day, following)
@@ -714,8 +728,9 @@ class _Decider:
     def _halves(self, equity: Decimal) -> bool:
         return self.peak > 0 and 1 - equity / self.peak >= self.limits.drawdown_ladder[1].drawdown
 
-    def _rung_orders(self, day: date, following: date) -> list[Order]:
+    def _rung_sells(self) -> list[tuple[str, int]]:
         held = {k: p.qty for k, p in self.book.held.items()}
+        day = self.today
         prices = {k: bar.close for k in held if (bar := self.data.bars[k].get(day))}
         sells = rung_sells(
             held,
@@ -724,8 +739,7 @@ class _Decider:
             cap=self.share / 2,
             safe=self.limits.kill_switch.safe_etf,
         )
-        orders = [(k, -q) for k, q in sells.items()]
-        return self._gated(orders, day, following, build=None, reason="rung")
+        return [(k, -q) for k, q in sells.items()]
 
     def _tripped(self, equity: Decimal) -> bool:
         return 1 - equity / self.peak >= self.limits.drawdown_ladder[-1].drawdown
@@ -804,8 +818,10 @@ class _Decider:
                 orders.append((safe, qty))
         return self._gated(orders, day, following, build=None, reason="kill")
 
-    def _limit(self, close: float, side: str) -> Decimal:
-        band = self.limits.orders.max_price_deviation_from_last_close
+    def _limit(self, close: float, side: str, *, forced: bool = False) -> Decimal:
+        band = (
+            gate.FORCED_BAND if forced else self.limits.orders.max_price_deviation_from_last_close
+        )
         return band_limit(_money(close), band, buying=side == "buy")
 
     def _covariance(self, keys: list[str], day: date) -> gate.Covariance | None:
@@ -839,6 +855,10 @@ class _Decider:
         reason: str,
     ) -> list[Order]:
         """`orders` as the gate lets them through."""
+        ex = self.data.ex_dates
+        barred = [o for o in orders if (o[0], following) in ex]
+        self.book.run.notes["skipped_ex_date"] += len(barred)
+        orders = [o for o in orders if o not in barred]
         if not orders:
             return []
         book, safe = self.book, self.limits.kill_switch.safe_etf
@@ -867,13 +887,18 @@ class _Decider:
             if position is not None:
                 cost = sum((lot.price * lot.qty for lot in position.lots), _ZERO) / position.qty
                 holdings[symbol] = gate.Position(position.qty, cost)
+        origins = {"kill": gate.KILL_ORIGIN, "rung": gate.FORCED_ORIGIN}
         batch = [
             gate.Order(
                 symbols[k],
                 "buy" if q > 0 else "sell",
                 abs(q),
-                self._limit(float(quotes[symbols[k]].close), "buy" if q > 0 else "sell"),
-                origin=gate.KILL_ORIGIN if reason == "kill" else "strategy",
+                self._limit(
+                    float(quotes[symbols[k]].close),
+                    "buy" if q > 0 else "sell",
+                    forced=q < 0 and reason in _FORCED,
+                ),
+                origin=origins.get(reason, "strategy"),
             )
             for k, q in orders
         ]

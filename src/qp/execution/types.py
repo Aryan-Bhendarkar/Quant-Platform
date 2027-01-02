@@ -113,6 +113,8 @@ class MarketContext:
     covariance: Covariance | None
     check: CloseCheck  # of `last_session`, for every symbol held or wanted
     running_share: Decimal  # the running sleeves' total `capital_share`
+    bands: Mapping[str, Decimal]  # each stock's exchange price band, where known
+    ex_dates: frozenset[str]  # the stocks whose ex-date is `trade_date`
 
 
 @dataclass(frozen=True)

@@ -962,3 +962,26 @@ def test_the_minimum_of_names_is_suspended_while_the_rung_is_on() -> None:
 
 def test_an_unknown_running_share_buys_nothing_under_the_rung() -> None:
     assert not check([buy("S00", 100)], state(rung_active=True, running_share=D(0))).approved
+
+
+# --- forced exits (rules rewrite, fix 12) --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("origin", "price", "passes"),
+    [
+        ("forced", "95", True),
+        ("kill_switch", "95", True),
+        ("forced", "94", False),
+        ("strategy", "95", False),
+    ],
+)
+def test_only_a_forced_exit_may_be_five_percent_below_the_close(
+    origin: str, price: str, passes: bool
+) -> None:
+    result = check([sell("S00", 10, limit_price=D(price), origin=origin)], held(BOOK))
+    assert bool(result.approved) is passes
+
+
+def test_a_forced_buy_gets_no_wider_band() -> None:
+    assert not check([buy("S00", 10, limit_price=D(105), origin="forced")], state()).approved

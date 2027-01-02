@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +18,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from qp.coverage import Coverage, SurvivorOnlyError
+from qp.data.corporate_actions import ex_dates
 from qp.decision.plan import BuildPlan
 from qp.decision.sleeve import reached, switch_target
 from qp.features.compute import compute_features
@@ -827,3 +829,71 @@ def test_a_session_with_no_price_does_not_end_the_backtest_sell_down(all_in: Non
         experiment="t",
     )
     assert [f for f in gap.fills if f.reason == "rung"]
+
+
+def _first_rung_sell(data: bt.MarketData) -> date:
+    run = bt.backtest("index_trend_filter", data, coverage=Coverage.FULL, experiment="t")
+    return next(f.date for f in run.fills if f.reason == "rung")
+
+
+def test_the_backtest_sends_no_order_on_an_ex_date(all_in: None) -> None:
+    data = _slide_data(0.18)
+    filled = _first_rung_sell(data)
+    run = bt.backtest(
+        "index_trend_filter",
+        replace(data, ex_dates=frozenset({(ON, filled)})),
+        coverage=Coverage.FULL,
+        experiment="t",
+    )
+    assert not [f for f in run.fills if f.date == filled and f.symbol == ON]
+    assert [f for f in run.fills if f.reason == "rung" and f.date > filled]
+
+
+def test_a_backtest_forced_sell_fills_through_a_4_percent_gap(all_in: None) -> None:
+    data = _slide_data(0.18)
+    filled = _first_rung_sell(data)
+    before = data.bars[ON][data.sessions[data.sessions.index(filled) - 1]]
+    bars = data.bars[ON]
+    gapped = before.close * 0.96
+    bars[filled] = replace(bars[filled], open=gapped, high=gapped, low=gapped)
+    assert _first_rung_sell(data) == filled
+
+
+def test_ex_dates_are_the_announced_ones_not_the_ones_guessed_from_prices() -> None:
+    rows = pl.DataFrame(
+        {
+            "symbol": ["A", "B", "C"],
+            "ex_date": [date(2020, 1, 6)] * 3,
+            "status": ["applied", "inferred", "rejected"],
+        }
+    )
+    day = date(2020, 1, 6)
+    assert ex_dates(rows, None) == {("A", day), ("C", day)}
+
+
+def test_an_ex_date_filed_under_a_companys_new_name_reaches_its_old_one() -> None:
+    history = pl.DataFrame(
+        {
+            "security_id": ["X", "X"],
+            "symbol": ["OLDNAME", "NEWNAME"],
+            "valid_from": [date(2010, 1, 1), date(2024, 1, 1)],
+            "valid_to": [date(2023, 12, 31), None],
+            "as_of": [date(2010, 1, 1), date(2024, 1, 1)],
+        }
+    )
+    rows = pl.DataFrame(
+        {"symbol": ["NEWNAME"], "ex_date": [date(2020, 1, 6)], "status": ["applied"]}
+    )
+    assert ("X", date(2020, 1, 6)) in ex_dates(rows, history)
+
+
+def test_a_tax_bill_sells_nothing_on_its_ex_date(all_in: None) -> None:
+    data = _slide_data(0.18)
+    day = data.sessions[300]
+    run = bt.BacktestRun("index_trend_filter", Coverage.FULL, "t", Decimal(1_000_000))
+    book = bt._Book(run, replace(data, ex_dates=frozenset({(ON, day)})), CostsConfig.load())
+    book.buy(ON, 100, data.sessions[299], "test")
+    book.cash, book.liability = Decimal(0), Decimal(5_000)
+    book.start_day(day)
+    assert not book.pay_tax(day) and not [f for f in run.fills if f.side == "sell"]
+    assert book.liability == Decimal(5_000)

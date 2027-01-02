@@ -917,7 +917,11 @@ def features_build() -> None:
 def _market_data(data_dir: Path, name: str) -> Any:
     """What a backtest of `name` may see: prices and features before the holdout, adjusted as of
     the last research day, the point-in-time universe and the delisted list."""
-    from qp.data.corporate_actions import adjusted_prices, read_actions  # noqa: PLC0415
+    from qp.data.corporate_actions import (  # noqa: PLC0415
+        adjusted_prices,
+        ex_dates,
+        read_actions,
+    )
     from qp.features.store import FeatureView  # noqa: PLC0415
     from qp.validation import backtest as bt  # noqa: PLC0415
 
@@ -939,9 +943,10 @@ def _market_data(data_dir: Path, name: str) -> Any:
     ).collect()
     if raw.is_empty():
         raise bt.BacktestError(f"no price rows before the holdout in {data_dir}")
+    actions = read_actions(data_dir).filter(pl.col("ex_date") < holdout_start())
     adjusted = adjusted_prices(
         raw,
-        read_actions(data_dir).filter(pl.col("ex_date") < holdout_start()),
+        actions,
         max(sessions),
         history if history.height else None,
         keep_key=True,
@@ -960,6 +965,7 @@ def _market_data(data_dir: Path, name: str) -> Any:
         sessions,
         universe=universe,
         delisted=_delisted(data_dir),
+        ex_dates=ex_dates(actions, history if history.height else None),
         sectors=labels,
     )
 
