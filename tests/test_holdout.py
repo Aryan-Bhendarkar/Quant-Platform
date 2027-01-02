@@ -62,8 +62,26 @@ UNCAPPED = (
 # paper orders on the recent closes (ADR 0024); it refuses a caller that is not operational.
 FILE_ALLOWED = {
     "pipelines/paper.py": {
+        # P1-13: `LiveInputs`, the practice account's data, and its ex-dates reader. Both apply
+        # require_operational to their caller.
+        "from qp.data import corporate_actions",
+        "from qp.data import quality",
+        "from qp.data import price_bands",
+        "from qp.data import risk_flags",
+        "from qp.data import sectors",
+        "from qp.data import security_master",
+        "from qp.data.calendar import IST",
+        "from qp.data.calendar import CalendarError",
+        "from qp.data.calendar import NseCalendar",
+        "from qp.data.nse_mcp import HELD_SERIES",
         "from qp.data.nse_mcp import close_verification",
+        "from qp.data.smartapi import read_broker_prices",
+        "from qp.data.store import scan_prices",
         "from qp.validation.guard import require_operational",
+        # who called a `LiveInputs` method, past pipelines/practice.py (which drives it)
+        "from qp.validation.guard import OPERATIONAL",
+        "from qp.validation.guard import opened",
+        "from qp.validation.holdout import HoldoutError",
     }
 }
 # The only names checked code may import from the data layer or the holdout module.
