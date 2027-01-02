@@ -563,3 +563,40 @@ def test_an_ex_date_filed_under_a_new_name_reaches_the_held_one(data: Path) -> N
     pl.concat([history, renamed]).write_parquet(path)
     actions(data, [("AAANEW", "Dividend - Rs 2 Per Share", TRADE)])
     assert context(data).ex_dates == {"AAA", "AAANEW"}
+
+
+# -- one rule for whether a ratio is believable -----------------------------------------------
+
+BEFORE = DAYS[-2]  # an ex-date on which the held name does not trade
+
+
+def test_a_no_action_row_on_another_day_does_not_waive_a_contradicted_ratio(
+    data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prices(data, DAYS, drop=(("AAA", BEFORE),))
+    actions(data, [("AAA", SPLIT, BEFORE)])
+    recorded(data, monkeypatch, ("AAA", LAST, "NO ACTION"))
+    with pytest.raises(InputsUnavailable, match=f"AAA.*contradicts.*AAA on {BEFORE}"):
+        live(data).session(LAST, HELD)
+    recorded(data, monkeypatch, ("AAA", BEFORE, "NO ACTION"))  # the day the message names
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 1
+
+
+@pytest.mark.parametrize("moved", [0.215, 0.186, 1.7])
+def test_any_big_move_with_no_action_stops_a_held_name(
+    data: Path, monkeypatch: pytest.MonkeyPatch, moved: float
+) -> None:
+    prices(data, DAYS, AAA=(LAST, moved))
+    with pytest.raises(InputsUnavailable, match=r"AAA.*no action"):
+        live(data).session(LAST, HELD)
+    recorded(data, monkeypatch, ("AAA", LAST, "NO ACTION"))
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 1
+
+
+def test_a_recorded_row_replaces_nse_and_is_judged_like_any_ratio(
+    data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prices(data, DAYS, drop=(("AAA", BEFORE),), AAA=(BEFORE, 0.25))  # 25% off the ratio
+    actions(data, [("AAA", "Face Value Split", BEFORE)])
+    recorded(data, monkeypatch, ("AAA", BEFORE, SPLIT))
+    assert live(data).session(LAST, HELD).bars["AAA"].ratio == 5

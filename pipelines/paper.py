@@ -57,6 +57,7 @@ _COLUMNS: Final = ("date", "symbol", "series", "isin", *_PRICES, "volume")
 # an owner's row of this purpose in `corporate_actions_recorded.csv`: no split or bonus that day,
 # whatever NSE's file or the price move says
 NO_ACTION: Final = "NO ACTION"
+_OWNER: Final = "owner"  # a recorded row's source here: applied unconfirmed, `_disbelief` judges
 # a factor further from 1 than a day's price band must be nearer the price move than no change is
 _TELLING: Final = 0.2
 _PRACTICE: Final = os.path.normcase(os.path.realpath(Path(__file__).with_name("practice.py")))
@@ -111,6 +112,36 @@ def _require_caller(what: str) -> None:
         name = os.path.normcase(os.path.realpath(frame.f_code.co_filename))
     if name not in OPERATIONAL:
         raise HoldoutError(f"{what} would load the locked holdout, and {name} may not")
+
+
+def _disbelief(
+    symbol: str,
+    closes: tuple[float, float],
+    ratio: Decimal,
+    ex_dates: list[date],
+    said_none: bool,
+) -> str:
+    """The one judgement of a ratio about to be booked against the move between the last two
+    closes: why it is not believable, or "". A ratio of 1 means no action on file, and there an
+    owner's `NO_ACTION` row settles it; any other ratio is always judged."""
+    before, after = closes
+    if ratio == 1 and (said_none or not _usable(before)):
+        return ""
+    if not _usable(before):
+        return f"{symbol}: no usable close to check the ratio {ratio} against"
+    factor, move = 1 / float(ratio), after / before
+    nearer_none = abs(math.log(move / factor)) > abs(math.log(move))
+    if abs(move / factor - 1) <= quality.EXPLAIN_TOLERANCE and not (
+        abs(factor - 1) > _TELLING and nearer_none
+    ):
+        return ""
+    why = "with no action on file" if ratio == 1 else f"which contradicts the ratio {ratio} on file"
+    days = ", ".join(str(d) for d in ex_dates)
+    return (
+        f"{symbol}: the price moved {move:.3f}x, {why}. In {corporate_actions.RECORDED_FILE.name} "
+        f"record the right split or bonus, or if there is none add a row for {symbol} on {days} "
+        f"with purpose {NO_ACTION}"
+    )
 
 
 # -- corporate actions ------------------------------------------------------------------------
@@ -306,8 +337,7 @@ class LiveInputs:
         self, names: Collection[str], day: date, actions: pl.DataFrame
     ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, list[date]]]:
         """(prices of `names` up to `day`, adjusted as of `day` and filed under today's symbol;
-        the split and bonus rows that could not be read, likewise; each name's `NO_ACTION`
-        days)."""
+        the split and bonus rows, applied or not, likewise; each name's `NO_ACTION` days)."""
         _require_caller("_adjusted")
         history = self._history()
         aliases: dict[str, set[str]] = {name: {name} for name in names}
@@ -320,19 +350,13 @@ class LiveInputs:
         rows = _rows(self.data_dir, every, day - _LOOKBACK, day)
         try:
             mine = actions.filter(pl.col("symbol").is_in(sorted(every)))
-            mine, said_none = self._overridden(mine, aliases, history, rows)
+            mine, said_none = self._overridden(mine, aliases, history, day)
             table = corporate_actions.build_actions(mine, history, rows).frame
             adjusted = corporate_actions.adjusted_prices(rows, table, day, history, keep_key=True)
         except (corporate_actions.ActionsError, *_READ_ERRORS) as error:
             raise InputsUnavailable(f"prices cannot be adjusted: {error}") from error
-        unread = table.filter(
-            pl.col("kind").is_in(corporate_actions.FACTOR_KINDS)
-            & (pl.col("status") == corporate_actions.REJECTED)
-            & (pl.col("reason") != corporate_actions.MISDATED)
-            # a bonus of preference shares, debentures or DVRs leaves the share count alone
-            & ~pl.col("reason").str.starts_with("bonus of ")
-        )
-        prices, bad = [adjusted.clear()], [unread.clear()]
+        factors = table.filter(pl.col("kind").is_in(corporate_actions.FACTOR_KINDS))
+        prices, filed = [adjusted.clear()], [factors.clear()]
         for name in sorted(names):
             own = adjusted.filter(pl.col("symbol").is_in(sorted(aliases[name])))
             if own.is_empty():
@@ -344,49 +368,54 @@ class LiveInputs:
                 .unique("date", keep="first", maintain_order=True)
                 .with_columns(pl.lit(name).alias("symbol"))
             )
-            bad.append(
-                unread.filter(pl.col("symbol").is_in(sorted(aliases[name]))).with_columns(
+            filed.append(
+                factors.filter(pl.col("symbol").is_in(sorted(aliases[name]))).with_columns(
                     pl.lit(name).alias("symbol")
                 )
             )
         none_days = {
             name: [day for symbol, day in said_none if symbol in aliases[name]] for name in names
         }
-        return pl.concat(prices), pl.concat(bad), none_days
+        return pl.concat(prices), pl.concat(filed), none_days
 
     def _overridden(
         self,
         actions: pl.DataFrame,
         aliases: dict[str, set[str]],
         history: pl.DataFrame | None,
-        rows: pl.DataFrame,
+        day: date,
     ) -> tuple[pl.DataFrame, set[tuple[str, date]]]:
-        """The way past a wrong or unreadable NSE row: where a hand-recorded split or bonus is
-        shown by the prices, or a row says `NO_ACTION`, NSE's rows for that symbol and ex-date are
-        left out. Also returns the `NO_ACTION` (symbol, day) pairs."""
+        """The way past a wrong or unreadable NSE row: a hand-recorded split or bonus replaces
+        NSE's rows of that symbol within `RECORDED_WINDOW_DAYS` (one event, however NSE dates
+        it), and a `NO_ACTION` row removes those of its own day. Also returns the `NO_ACTION`
+        (symbol, day) pairs."""
         _require_caller("_overridden")
         ours = pl.col("source") == corporate_actions.RECORDED_FILE.name
-        recorded = actions.filter(ours)
-        table = corporate_actions.build_actions(recorded, history, rows).frame
-        shown = table.filter(
-            pl.col("kind").is_in(corporate_actions.FACTOR_KINDS)
-            & (pl.col("status") == corporate_actions.APPLIED)
+        recorded = actions.filter(ours).with_columns(pl.lit(_OWNER).alias("source"))
+        splits = (
+            corporate_actions.build_actions(recorded, history)
+            .frame.filter(
+                pl.col("kind").is_in(corporate_actions.FACTOR_KINDS)
+                & (pl.col("status") == corporate_actions.APPLIED)
+                & (pl.col("ex_date") <= day)
+            )
+            .select("symbol", "ex_date")
         )
         none = recorded.filter(pl.col("purpose").str.strip_chars().str.to_uppercase() == NO_ACTION)
         said_none = set(none.select("symbol", "ex_date").iter_rows())
-        settled = said_none | set(shown.select("symbol", "ex_date").iter_rows())
-        wanted = {
-            (other, day)
-            for symbol, day in settled
-            for found in aliases.values()
-            if symbol in found
-            for other in found
-        }
-        drop = [
-            source != corporate_actions.RECORDED_FILE.name and (symbol, day) in wanted
-            for source, symbol, day in actions.select("source", "symbol", "ex_date").iter_rows()
+        window = corporate_actions.RECORDED_WINDOW_DAYS
+        replaced = [(symbol, ex, window) for symbol, ex in splits.iter_rows()]
+        replaced += [(symbol, ex, 0) for symbol, ex in said_none]
+        keep = [
+            not any(
+                abs((ex - other).days) <= days
+                and any(symbol in found and filed in found for found in aliases.values())
+                for filed, other, days in replaced
+            )
+            for symbol, ex in actions.select("symbol", "ex_date").iter_rows()
         ]
-        return actions.filter(~pl.Series(drop, dtype=pl.Boolean)), said_none
+        nse = actions.filter(pl.Series(keep, dtype=pl.Boolean) & ~ours)
+        return pl.concat([nse, recorded]), said_none
 
     def _merged(self, symbols: frozenset[str], day: date) -> frozenset[str]:
         """Those the security master knew on `day` to be merged. Unknown is "not merged", which
@@ -425,7 +454,7 @@ class LiveInputs:
         self._asked[day] = names
         found = close_verification(self.data_dir, day, names)
         actions = _actions_covering(self.data_dir, day, self.calendar)
-        prices, unread, none_days = self._adjusted(names, day, actions)
+        prices, factors, none_days = self._adjusted(names, day, actions)
         today = {r["symbol"]: r for r in prices.filter(pl.col("date") == day).to_dicts()}
         missing = sorted(symbols - set(today))
         if not today or (missing and not found.official_day):
@@ -447,62 +476,41 @@ class LiveInputs:
                 previous, factor = own["date"][-1], own["adj_factor"][-1]
                 if not math.isclose(factor, 1.0, rel_tol=1e-9):
                     ratio = Decimal(str(round(1 / factor, 10)))
-            split = unread.filter(
+            due = factors.filter(
                 (pl.col("symbol") == symbol)
                 & (pl.col("ex_date") > previous)
                 & (pl.col("ex_date") <= day)
             )
-            if symbol in symbols and not split.is_empty():
-                raise InputsUnavailable(
-                    f"{symbol}: a split or bonus on {split['ex_date'][0]} cannot be read "
-                    f"({split['reason'][0]})"
+            if symbol in symbols:
+                unread = due.filter(
+                    (pl.col("status") == corporate_actions.REJECTED)
+                    & (pl.col("reason") != corporate_actions.MISDATED)
+                    # a bonus of preference shares, debentures or DVRs leaves the shares alone
+                    & ~pl.col("reason").str.starts_with("bonus of ")
                 )
-            said_none = any(previous < d <= day for d in none_days[symbol])
-            if symbol in symbols and previous != date.min and not said_none:
-                self._believe(symbol, prices, unread.clear(), previous, day, ratio)
+                if not unread.is_empty():
+                    raise InputsUnavailable(
+                        f"{symbol}: a split or bonus on {unread['ex_date'][0]} cannot be read "
+                        f"({unread['reason'][0]}); record it in "
+                        f"{corporate_actions.RECORDED_FILE.name}"
+                    )
+            if symbol in symbols and not own.is_empty():
+                applied = due.filter(pl.col("status") == corporate_actions.APPLIED)["ex_date"]
+                doubt = _disbelief(
+                    symbol,
+                    (own["close"][-1], row["close"]),
+                    ratio,
+                    sorted(set(applied.to_list())) or [day],
+                    any(previous < d <= day for d in none_days[symbol]),
+                )
+                if doubt:
+                    raise InputsUnavailable(doubt)
             isins = own["isin"].drop_nulls()
             isin = row["isin"] or (isins[-1] if not isins.is_empty() else symbol)
             opened, high, low, close = (_money(row[c]) for c in _PRICES)
             bars[symbol] = DayBar(isin, opened, high, low, close, ratio)
         check = CloseCheck(day, names, dict(found.unverified))
         return SessionData(day, bars, check, self._merged(symbols, day))
-
-    def _believe(  # noqa: PLR0917 (one booking's facts)
-        self,
-        symbol: str,
-        prices: pl.DataFrame,
-        no_actions: pl.DataFrame,
-        previous: date,
-        day: date,
-        ratio: Decimal,
-    ) -> None:
-        """Raise unless the price move from `previous` to `day` agrees with the ratio to be
-        booked: a ratio it contradicts, or a move like a split with none on file."""
-        pair = prices.filter((pl.col("symbol") == symbol) & pl.col("date").is_in([previous, day]))
-        before, after = pair.sort("date")["close"].to_list()
-        way_out = (
-            f"if it is a split or bonus, record it in {corporate_actions.RECORDED_FILE.name}; "
-            f"if not, add a row there for {symbol} on {day} with purpose {NO_ACTION}"
-        )
-        if ratio == 1:
-            moves = quality.big_moves(pair)
-            guessed = quality.inferred_actions(quality.explain_moves(moves, no_actions))
-            if guessed.height:
-                raise InputsUnavailable(
-                    f"{symbol}: {guessed['reason'][0]} on {day}, no action on file; {way_out}"
-                )
-            return
-        if not _usable(before):
-            raise InputsUnavailable(f"{symbol}: no usable close on {previous} to check {ratio}")
-        factor, move = 1 / float(ratio), after / before
-        nearer_none = abs(math.log(move / factor)) > abs(math.log(move))
-        if abs(move / factor - 1) > quality.EXPLAIN_TOLERANCE or (
-            abs(factor - 1) > _TELLING and nearer_none
-        ):
-            raise InputsUnavailable(
-                f"{symbol}: the price moved {move:.3f}x on {day}, which contradicts the ratio "
-                f"{ratio} on file; {way_out}"
-            )
 
     def atr(self, day: date) -> dict[str, float]:
         """For the names of `day`'s session, in that day's prices."""
