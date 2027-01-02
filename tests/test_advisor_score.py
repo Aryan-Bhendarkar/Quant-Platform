@@ -54,7 +54,9 @@ def actions(
     demerger: str = "",
     downloaded: date | None = DAYS[-1],
     until: date = date(2026, 12, 31),
+    suffix: str = "",
 ) -> None:
+    name = f"CF-CA-equities-01-01-2026-to-{until:%d-%m-%Y}{suffix}.csv"
     rows = [
         {
             **dict.fromkeys(corporate_actions.ACTION_SCHEMA),
@@ -71,13 +73,22 @@ def actions(
                 "ex_date": DAYS[2], "status": corporate_actions.LISTED, "as_of": DAYS[0],
             }
         )  # fmt: skip
+    # the table names the file each row came from; a year's file always has rows of other stocks
+    rows.append(
+        {
+            **dict.fromkeys(corporate_actions.ACTION_SCHEMA),
+            "symbol": "ZZZ", "series": "EQ", "kind": "dividend", "ex_date": DAYS[0],
+            "amount": 1.0, "status": corporate_actions.APPLIED, "as_of": DAYS[0],
+        }
+    )  # fmt: skip
+    rows = [{**row, "source": name} for row in rows]
     frame = pl.DataFrame(rows, schema=corporate_actions.ACTION_SCHEMA)
     file = corporate_actions.write_actions(frame, data)
     _dated(file, built)
     if downloaded is not None:  # the NSE file the table was built from
         folder = data.joinpath(*corporate_actions.RAW_FOLDER)
         folder.mkdir(parents=True, exist_ok=True)
-        raw = folder / f"CF-CA-equities-01-01-2026-to-{until:%d-%m-%Y}.csv"
+        raw = folder / name
         raw.write_text("SYMBOL\n", encoding="utf-8")
         _dated(raw, downloaded)
 
@@ -257,3 +268,37 @@ def test_coverage_is_the_download_not_the_rebuild(tmp_path: Path, files: dict[st
     picked(tmp_path)
     assert advisor_score.run(tmp_path) == f"0 pick(s) scored; {WAITING}"
     assert statuses(tmp_path) == ["actions_out_of_date"]
+
+
+def waits(data: Path) -> None:
+    picked(data)
+    assert advisor_score.run(data) == f"0 pick(s) scored; {WAITING}"
+    assert statuses(data) == ["actions_out_of_date"]
+
+
+def test_a_second_copy_of_a_file_keeps_the_end_date_in_its_name(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
+    actions(tmp_path, built=date(2027, 1, 20), until=DAYS[1], suffix="-0a1b2c3d")
+    waits(tmp_path)
+
+
+def test_the_download_day_is_the_recorded_one_not_the_filing_day(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
+    actions(tmp_path)  # the filed copy is dated DAYS[-1]
+    name = "CF-CA-equities-01-01-2026-to-31-12-2026.csv"
+    (tmp_path / "raw" / "manifest_manual.csv").write_text(
+        "path,original_name,bytes,sha256,source,retrieved_at\n"
+        f"raw/corporate_actions/equity/{name},{name},1,x,nse,{DAYS[1]}T12:00:00+00:00\n",
+        encoding="utf-8",
+    )
+    waits(tmp_path)
+
+
+def test_a_file_the_table_was_not_built_from_covers_nothing(tmp_path: Path) -> None:
+    store(tmp_path, {"AAA": [90.0, 100.0, 75.0, 75.0], **FLAT})
+    actions(tmp_path, built=DAYS[-1], downloaded=DAYS[1])
+    newer = tmp_path.joinpath(*corporate_actions.RAW_FOLDER)
+    newer /= "CF-CA-equities-01-01-2027-to-31-12-2027.csv"
+    newer.write_text("SYMBOL\n", encoding="utf-8")
+    _dated(newer, DAYS[-1])
+    waits(tmp_path)

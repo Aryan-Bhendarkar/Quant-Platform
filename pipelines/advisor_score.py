@@ -22,25 +22,42 @@ from typing import Any
 import polars as pl
 
 from pipelines import advisor
-from qp.data import corporate_actions
+from qp.data import corporate_actions, inbox
 from qp.data.calendar import IST
 from qp.data.store import scan_prices
 from qp.validation.guard import require_operational
 
 SCORES = "scores.csv"
+# the end date in an NSE file name, which may carry a copy's ` (2)` or the inbox's `-<sha8>`
+_END_IN_NAME = re.compile(r"-to-(\d\d-\d\d-\d{4})(?: \(\d+\))?(?:-[0-9a-f]{8})?$")
 
 
 def _covered_to(data_dir: Path, table: Path) -> date:
     """The last day whose corporate actions the table can know. The rebuild downloads nothing, so
-    this is how far the newest NSE file goes: the earlier of its download day and the end date in
-    its name, and never past the day the table was built. `date.min` with no file."""
+    this is how far the NSE files it was built from go: for each, the earlier of its download day
+    and the end date in its name. Never past the day the table was built; `date.min` with no file.
+
+    A file counts only if the table names it as a row's source, so one filed since the rebuild
+    does not. The download day is the inbox's record of it (a filed copy is dated when filed),
+    else the file's own time."""
+    retrieved = {row.get("path"): row.get("retrieved_at") for row in inbox.read_manifest(data_dir)}
+    built_from = set(pl.read_parquet(table, columns=["source"])["source"].drop_nulls())
+    built = datetime.fromtimestamp(table.stat().st_mtime, IST)
     covered = date.min
     for file in data_dir.joinpath(*corporate_actions.RAW_FOLDER).glob("*.csv"):
-        day = datetime.fromtimestamp(file.stat().st_mtime, IST).date()
-        if named := re.search(r"-to-(\d\d-\d\d-\d{4})$", file.stem):
+        if file.name not in built_from or file.stat().st_mtime > built.timestamp():
+            continue
+        recorded = retrieved.get(file.relative_to(data_dir).as_posix())
+        got = (
+            datetime.fromisoformat(recorded)
+            if recorded
+            else datetime.fromtimestamp(file.stat().st_mtime, IST)
+        )
+        day = got.astimezone(IST).date()
+        if named := _END_IN_NAME.search(file.stem):
             day = min(day, datetime.strptime(named[1], "%d-%m-%Y").date())  # noqa: DTZ007
         covered = max(covered, day)
-    return min(covered, datetime.fromtimestamp(table.stat().st_mtime, IST).date())
+    return min(covered, built.date())
 
 
 def _usable(note: Any) -> dict[str, Any]:
