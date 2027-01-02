@@ -43,6 +43,7 @@ Tickets marked **protected** build a protected module: run them only in owner mo
 | [P1-09](P1-09-oms-and-openalgo-adapter-paper-mode.md) | OMS and OpenAlgo adapter (paper mode) | P1-08 | – | review |
 | [P1-10](P1-10-qp-command-line-tool.md) | `qp` command-line tool | P1-03 | – | review |
 | [P1-12](P1-12-rules-rewrite-fixes.md) | Build the rules rewrite (fixes 1 to 15) | P1-08, P1-09 | yes | review |
+| [P1-13](P1-13-practice-stage.md) | Practice stage | P1-12 | – | in-progress |
 
 ## Later phases (expanded into tickets when the phase starts)
 
