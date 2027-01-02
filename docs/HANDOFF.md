@@ -65,6 +65,12 @@ Protected (owner mode): P0-20, P0-23 code, P1-03, P1-04, P1-05, P1-08.
 
 ## Last session
 
+- 2027-01-02: **P1-12 merged** (#65, #68-#72, #74-#77), on Aryan's word, each after an Opus review
+  and green CI; no admin bypass was needed. `check.ps1` on merged `main`: 3012 passed, 3 skipped.
+  Holdout rules proposed (#78, `docs/proposals/2027-01-02-holdout-rules.md`). **Next:** build order
+  step 4, the practice stage. **Before filing January's NSE files:** fix the advisor scorer's
+  coverage dating; until then file fresh 2026 and 2027 corporate-actions downloads together, then
+  run `qp data actions` at once. The entry below was written before the merge.
 - 2026-12-31: **P1-12 built, waiting on the owner's review and merge** (nine stacked PRs, merge in
   this order: #65, #68, #69, #70, #71, #72, #74, #75, #76, then this record). Each code PR carries
   the verifier's and the risk reviewer's sign-off. Owner decision (ADR 0027): unchecked closing

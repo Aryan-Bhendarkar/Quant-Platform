@@ -15,9 +15,10 @@ Those are phase 1, and most of phase 1 is in the protected zone (needs owner mod
 ## Update 2026-12-31: rules rewrite (P1-12)
 
 The text below this section dates from 2026-12-21 and is out of date. P1-12 (rules rewrite fixes 1
-to 15) is in review: PRs #65, #68-#72 and #74-#76 are open, none merged, so `main` does not have it
-yet. `scripts\windows\check.ps1` on the top of the stack (29d901e): 3000 passed. Unverified: the
-advisor scorer on the real data folder, and `KillSwitch.first_start`, which no command calls yet.
+to 15) merged into `main` on 2027-01-02 (#65, #68-#72, #74-#77). Fix 15 and the restart rule are
+recorded but not enforced (P2-06). `scripts\windows\check.ps1` on merged `main` (77825fa): 3012
+passed, 3 skipped. Nothing in the daily run places orders yet. Unverified: the advisor scorer on the
+real data folder, and `KillSwitch.first_start`, which no command calls.
 
 ## Where things live (verified)
 
